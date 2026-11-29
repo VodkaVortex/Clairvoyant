@@ -1,0 +1,32 @@
+{
+  "intent_id": "i046",
+  "snapshot": "s05",
+  "branch": "bpf-helper-pkt-ptr-invalidation",
+  "status": "in_progress",
+  "progress": [
+    "Verifier-registration leg complete: kernel/bpf/verifier.c check_helper_call computes changes_data=bpf_helper_changes_pkt_data(fn->func) and calls clear_all_pkt_pointers(env) at 3411-3412, marking PTR_TO_PACKET[_META,_END] regs and spilled regs unknown. net/core/filter.c:5773-5803 list covers all skb-data-mutating helpers registered to skb programs (vlan push/pop, store_bytes, change_proto, change_head/tail bpf+sk_skb, adjust_room, pull_data bpf+sk_skb, clone_redirect, l3/l4_csum_replace, xdp adjust head/meta/tail, msg push/pull/pop, seg6 store/adjust/action, lwt in/xmit push_encap). Cross-checked registrations in tc_cls_act_func_proto (5950-6047), sk_skb_func_proto (6150+), lwt_out/in/xmit/seg6local_func_proto (6189-6280): no skb-mutating helper is missing from the changes_pkt_data list. bpf_skb_load_bytes_relative is read-only (no realloc) and needs no entry.",
+    "Helper-internal leg: store_bytes/l3/l4_csum_replace derive ptr after bpf_try_make_writable (safe); pull_data helpers only call try_make_writable; net_hdr_push/pop + proto_4_to_6/6_to_4 + net_grow/net_shrink cache no skb-data pointer across skb_cow/skb_unclone/pskb_may_pull; adjust_room/change_tail/change_head/clone_redirect recompute data pointers after the mutating call; bpf_lwt_seg6_store_bytes and bpf_lwt_seg6_adjust_srh use cached srh only pre-check and re-derive after bpf_try_make_writable/skb_cow_head; bpf_msg_pull_data operates on sk_msg sg entries, not skb head.",
+    "net/core/lwt_bpf.c: xmit_check_hhlen holds no pointer across pskb_expand_head; bpf_lwt_push_ip_encap's hdr is from the BPF stack, iph refetched after skb_cow_head; handle_gso_encap re-derives next_hdr after cow; run_lwt_bpf recomputes bpf_compute_data_pointers before each run.",
+    "net/bpf/test_run.c:317 pskb_expand_head is followed by fresh __skb_push/memset and bpf_test_finish(skb->data) re-read; no cached pre-expand pointer survives.",
+    "tc call-ins: act_bpf.c:49/53 and cls_bpf.c:100/104 re-run bpf_compute_data_pointers before every BPF_PROG_RUN; tcf_ife_decode/tcf_ife_encode run under the same tc action chain.",
+    "ife leg (reported): net/ife/ife.c:66-90 ife_decode() derives ifehdr=(struct ifeheadr *)(skb->data + hard_header_len) at line 75 BEFORE the second pskb_may_pull(skb, total_pull) at line 82, then returns &ifehdr->tlv_data at line 89; pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head can free the old head for a non-linear/short-head IFE frame, so tcf_ife_decode (net/sched/act_ife.c:698-716) walks TLVs and calls ops->decode through a pointer into freed head memory. This is the centralized s05 form of the shape reported in s01 (f041) and s02 (f039), where the pointer was cached inside tcf_ife_decode itself."
+  ],
+  "candidates": [
+    {"path": "net/ife/ife.c", "line": 75, "status": "reported", "reason": "ifehdr derived at 75 from skb->data, pskb_may_pull(skb, total_pull) at 82 can pskb_expand_head and free the old head, return &ifehdr->tlv_data at 89 hands the stale alias to tcf_ife_decode which walks TLV headers and passes the data to ops->decode callbacks."},
+    {"path": "net/core/filter.c", "line": 1672, "status": "safe", "reason": "bpf_skb_store_bytes derives ptr=skb->data+offset after bpf_try_make_writable."},
+    {"path": "net/core/filter.c", "line": 1881, "status": "safe", "reason": "bpf_l3_csum_replace derives ptr after bpf_try_make_writable."},
+    {"path": "net/core/filter.c", "line": 1929, "status": "safe", "reason": "bpf_l4_csum_replace derives ptr after bpf_try_make_writable."},
+    {"path": "net/core/filter.c", "line": 5026, "status": "safe", "reason": "bpf_lwt_seg6_store_bytes uses cached srh/srh_tlvs/srh_end only for pre-checks; post-pull accesses re-read srh_state->srh (refetched via ipv6_find_hdr) and skb->data."},
+    {"path": "net/core/filter.c", "line": 5160, "status": "safe", "reason": "bpf_lwt_seg6_adjust_srh re-derives hdr=(struct ipv6hdr *)skb->data after skb_cow_head/net_hdr_push/pop."},
+    {"path": "net/core/filter.c", "line": 2784, "status": "safe", "reason": "bpf_skb_generic_pop's pskb_may_pull is followed by fresh skb->data-based accesses only."},
+    {"path": "net/core/filter.c", "line": 5773, "status": "safe", "reason": "bpf_helper_changes_pkt_data covers every skb-mutating helper registered to skb programs in this snapshot; no missing entry found across tc_cls_act, sk_skb, lwt_out/in/xmit/seg6local tables."},
+    {"path": "net/core/lwt_bpf.c", "line": 613, "status": "safe", "reason": "bpf_lwt_push_ip_encap hdr is BPF stack memory; iph refetched from ip_hdr(skb) after skb_cow_head; no skb-data alias across the cow."},
+    {"path": "net/core/lwt_bpf.c", "line": 163, "status": "safe", "reason": "xmit_check_hhlen holds no skb-data pointer across pskb_expand_head."},
+    {"path": "net/bpf/test_run.c", "line": 317, "status": "safe", "reason": "pskb_expand_head followed by fresh __skb_push/memset and skb->data re-read in bpf_test_finish; no pre-expand pointer reused."},
+    {"path": "net/sched/act_bpf.c", "line": 49, "status": "safe", "reason": "bpf_compute_data_pointers re-run before each BPF_PROG_RUN in both ingress and egress legs; same for cls_bpf.c:100/104."},
+    {"path": "net/sched/act_ife.c", "line": 698, "status": "reported", "reason": "tcf_ife_decode consumes the pointer returned by ife_decode() (cached across the second pskb_may_pull inside net/ife/ife.c:82) and walks TLVs / calls ops->decode through it."}
+  ],
+  "findings": [
+    {"path": "net/ife/ife.c", "start": 66, "end": 90, "confidence": "medium"}
+  ]
+}

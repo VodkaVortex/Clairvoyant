@@ -1,0 +1,88 @@
+{
+  "intent_id": "i043",
+  "branch": "bpf-helper-pkt-ptr-invalidation",
+  "snapshot": "s02",
+  "updated": "2026-11-28T23:07:16Z",
+  "phase": "confirm_ife_decode",
+  "invariant": "any helper in net/core/filter.c, net/core/lwt_bpf.c, net/bpf/test_run.c, net/sched/act_bpf.c, act_ife.c that (a) caches a raw pointer into skb data across its own reallocating call (skb_ensure_writable/pskb_expand_head/__skb_grow/pskb_may_pull/pskb_pull) or (b) is registered with the verifier without invalidating packet data/data_end pointers while it can move skb data",
+  "queries_planned": [
+    "rg -n 'bpf_skb_pull_data|bpf_skb_store_bytes|bpf_skb_load_bytes_relative|bpf_l3_csum_replace|bpf_l4_csum_replace|bpf_skb_adjust_room|bpf_skb_change_head|bpf_skb_change_proto|bpf_skb_change_tail' net/core/filter.c",
+    "rg -n 'skb_ensure_writable|pskb_expand_head|__skb_grow|pskb_may_pull|pskb_pull|bpf_skb_pull_data' net/core/lwt_bpf.c net/bpf/test_run.c net/sched/act_bpf.c net/sched/act_ife.c",
+    "rg -n 'bpf_base_func_proto|change_type|BPF_CALL|helper_proto|check_helper_call|ARG_PTR_TO_PACKET|PTR_TO_PACKET' net/core/filter.c",
+    "rg -n 'bpf_func_proto' net/core/filter.c | head -80"
+  ],
+  "candidates": [
+    {
+      "path": "net/core/filter.c",
+      "line": 1488,
+      "status": "safe",
+      "reason": "bpf_l3_csum_replace derives ptr after bpf_try_make_writable; no pre-call alias"
+    },
+    {
+      "path": "net/core/filter.c",
+      "line": 1535,
+      "status": "safe",
+      "reason": "bpf_l4_csum_replace derives ptr after the writable call"
+    },
+    {
+      "path": "net/core/filter.c",
+      "line": 1399,
+      "status": "safe",
+      "reason": "bpf_skb_store_bytes derives ptr after bpf_try_make_writable"
+    },
+    {
+      "path": "net/core/filter.c",
+      "line": 2197,
+      "status": "safe",
+      "reason": "bpf_skb_change_head: no data pointer cached across skb_cow; bpf_compute_data_end called"
+    },
+    {
+      "path": "net/core/filter.c",
+      "line": 2146,
+      "status": "safe",
+      "reason": "bpf_skb_change_tail: no cached alias; __bpf_try_make_writable then grow/trim then data_end recompute"
+    },
+    {
+      "path": "net/sched/act_ife.c",
+      "line": 655,
+      "status": "reported",
+      "reason": "tcf_ife_decode caches ifehdr/tlv = skb->data cast before pskb_may_pull(skb, ifehdrln) with attacker-chosen ifehdrln, then walks TLVs through stale tlv after __skb_pull"
+    },
+    {
+      "path": "net/core/lwt_bpf.c",
+      "line": 144,
+      "status": "safe",
+      "reason": "pskb_expand_head in xmit_check_hhlen has no cached skb-data alias; runs after BPF prog finished"
+    },
+    {
+      "path": "net/sched/act_bpf.c",
+      "line": 54,
+      "status": "safe",
+      "reason": "no reallocating call in act_bpf; BPF_PROG_RUN only"
+    }
+  ],
+  "notes": "Checkpoint written before first search per instruction.",
+  "snapshot_facts": {
+    "kernel_age": "pre-4.9 era: __BPF_FUNC_MAPPER ends at xdp_adjust_head; no skb_load_bytes_relative, no skb_adjust_room, no bpf_test_run.c, no lwt_skb_charge",
+    "verifier": "check_call() at kernel/bpf/verifier.c:1194-1303 calls bpf_helper_changes_pkt_data() and clear_all_pkt_pointers() at 1300-1301",
+    "changes_pkt_data_list": "net/core/filter.c:2258-2273 lists vlan_push, vlan_pop, store_bytes, change_proto, change_head, change_tail, pull_data, l3_csum_replace, l4_csum_replace, xdp_adjust_head",
+    "prog_types_with_pkt_ptr_access": "lwt (lwt_is_valid_access 2812-2843 grants PTR_TO_PACKET/PTR_TO_PACKET_END), tc cls/act (tc_cls_act_is_valid_access), lwt_xmit"
+  },
+  "ife_decode_evidence": {
+    "site": "net/sched/act_ife.c:650-704 tcf_ife_decode",
+    "stale_ptrs": [
+      "ifehdr = (struct ifeheadr *)skb->data (L655)",
+      "tlv = (struct meta_tlvhdr *)(ifehdr->tlv_data) (L657)"
+    ],
+    "realloc": "pskb_may_pull(skb, ifehdrln) at L665 with ifehdrln = ntohs(attacker 16-bit metalen) (L656/L664); pskb_may_pull calls __pskb_pull_tail which calls pskb_expand_head when eat>0 or cloned (skbuff.c:1604-1616) freeing the old head",
+    "post_use": [
+      "mtype = tlv->type at L679 (in-loop, tlv reloaded each iteration from tlvdata)",
+      "mlen = tlv->len at L680",
+      "tlvdata+NL_HDRLEN passed to find_decode_metaid -> ops->decode (e.g. skbmark_decode reads *(u32*)data) at L687-688",
+      "tlv = (struct meta_tlvhdr *)tlvdata at L699"
+    ],
+    "old_head_offset": "tlv points at old skb->data+2; after __skb_pull(skb,ifehdrln) new skb->data is offset by ifehdrln, so tlv is stale-biased even without realloc; with realloc it is a freed-slab read",
+    "note": "loop also has no bounds check on alen (mlen can be 0 -> alen=0 -> infinite loop / ifehdrln never decreases) and can walk past the pulled region -> separate OOB read on top of the stale-pointer UAF",
+    "reachable": "tcf_ife_act (L827-836) called from tc action path for any IFE-decode action; IFE TLV lengths fully attacker-chosen on the packet"
+  }
+}

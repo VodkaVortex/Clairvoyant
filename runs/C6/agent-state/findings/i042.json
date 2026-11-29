@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "intent_id": "i042",
+  "branch": "bpf-helper-pkt-ptr-invalidation",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/sched/act_ife.c",
+      "start": 727,
+      "end": 746,
+      "quote": "\ttlv_data = ife_decode(skb, &metalen);\n\tif (unlikely(!tlv_data)) {\n\t\tqstats_drop_inc(this_cpu_ptr(ife->common.cpu_qstats));\n\t\treturn TC_ACT_SHOT;\n\t}\n\n\tifehdr_end = tlv_data + metalen;\n\tfor (; tlv_data < ifehdr_end; tlv_data = ife_tlv_meta_next(tlv_data)) {\n\t\tu8 *curr_data;\n\t\tu16 mtype;\n\t\tu16 dlen;\n\n\t\tcurr_data = ife_tlv_meta_decode(tlv_data, ifehdr_end, &mtype,\n\t\t\t\t\t\t&dlen, NULL);\n\t\tif (!curr_data) {\n\t\t\tqstats_drop_inc(this_cpu_ptr(ife->common.cpu_qstats));\n\t\t\treturn TC_ACT_SHOT;\n\t\t}\n\n\t\tif (find_decode_metaid(skb, ife, mtype, dlen, curr_data)) {",
+      "confidence": "medium",
+      "reason": "Untrusted source: IFE-decapsulated packets on a tc ingress/egress path are fully attacker-supplied; the IFE header's metalen (u16) and every TLV type/len are attacker-chosen, and the skb can be non-linear (fraglist/frags) on ingress. Missing guarantee: net/ife/ife.c:66-90 ife_decode() caches ifehdr = (struct ifeheadr *)(skb->data + skb->dev->hard_header_len) at line 75 BEFORE the second pskb_may_pull(skb, total_pull) at line 82, then __skb_pull() at line 86, and returns &ifehdr->tlv_data (line 89) -- a pointer into the PRE-pull head -- without refetching it. pskb_may_pull() can call __pskb_pull_tail() -> pskb_expand_head(), which frees the old linear head, so the returned tlv_data can dangle. Unsafe use: tcf_ife_decode() at act_ife.c:727 stores that returned pointer, computes ifehdr_end = tlv_data + metalen (733), and in the loop at 734-746 repeatedly dereferences it via ife_tlv_meta_next (reads tlv->len at net/ife/ife.c:147-148) and ife_tlv_meta_decode (reads tlv->len/type at 134-136) and passes curr_data (tlv_data + 4) to find_decode_metaid -> e->ops->decode(skb, mdata, mlen) (act_ife.c:704), which for skbmark_decode (act_meta_mark.c:29-33) reads *(u32 *)data = ntohl of freed memory. Consequence: slab use-after-free read of recycled head memory on crafted non-linear IFE packets, KASAN-detectable; TLV values can also land in skb->mark/skb->priority, i.e. disclosure-shaped. Counterevidence checked: the loop is purely read-only on the skb (no further pull inside), and if the skb head is already linear enough the pull is a no-op, so the bug needs headlen < hard_header_len + ifehdrln at the second pskb_may_pull; both pskb_may_pull calls are inside ife_decode so the freeing call and the stale pointer are in the same helper/caller pair, matching the seed's cross-check shape.",
+      "conclusion": "ife_decode returns &ifehdr->tlv_data captured before its own second pskb_may_pull; tcf_ife_decode then walks TLVs through that possibly-freed head pointer, a slab UAF read on crafted non-linear IFE packets."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "start": 6402,
+      "end": 6424,
+      "quote": "\tstruct ipv6_sr_hdr *srh = srh_state->srh;\n\tvoid *srh_tlvs, *srh_end, *ptr;\n\tint srhoff = 0;\n\n\tif (srh == NULL)\n\t\treturn -EINVAL;\n\n\tsrh_tlvs = (void *)((char *)srh + ((srh->first_segment + 1) << 4));\n\tsrh_end = (void *)((char *)srh + sizeof(*srh) + srh_state->hdrlen);\n\n\tptr = skb->data + offset;\n\tif (ptr >= srh_tlvs && ptr + len <= srh_end)\n\t\tsrh_state->valid = false;\n\telse if (ptr < (void *)&srh->flags ||\n\t\t ptr + len > (void *)&srh->segments)\n\t\treturn -EFAULT;\n\n\tif (unlikely(bpf_try_make_writable(skb, offset + len)))\n\t\treturn -EFAULT;",
+      "confidence": "low",
+      "reason": "Untrusted source: an attacker-supplied non-linear skb on the LWT seg6 BPF path with attacker-chosen SRH/TLV geometry and helper offset/len. bpf_lwt_seg6_store_bytes() caches srh = srh_state->srh (a pointer into the skb linear head installed as skb->data + srhoff) and derives srh_tlvs/srh_end; bpf_try_make_writable() at 6420 -> skb_ensure_writable() -> pskb_may_pull/__pskb_pull_tail/pskb_expand_head can free the old head, so those cached values are stale for any later use. Counterevidence: every dereference of srh (srh->first_segment, &srh->flags, &srh->segments) happens BEFORE the reallocating call; the store itself re-reads skb->data + offset after it; ipv6_find_hdr + srh_state->srh refresh follow. So the guard is consumed pre-call and no post-realloc dereference exists -- reported only as a near-miss shape, not a UAF.",
+      "conclusion": "bpf_lwt_seg6_store_bytes caches srh/srh_tlvs/srh_end and guards with them before bpf_try_make_writable, but all post-pull accesses re-read skb->data and srh_state, so no stale dereference; near-miss only."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "start": 6513,
+      "end": 6537,
+      "quote": "\tstruct ipv6_sr_hdr *srh = srh_state->srh;\n\tvoid *srh_end, *srh_tlvs, *ptr;\n\tstruct ipv6hdr *hdr;\n\tint srhoff = 0;\n\tint ret;\n\n\tif (unlikely(srh == NULL))\n\t\treturn -EINVAL;\n\n\tsrh_tlvs = (void *)((unsigned char *)srh + sizeof(*srh) +\n\t\t((srh->first_segment + 1) << 4));\n\tsrh_end = (void *)((unsigned char *)srh + sizeof(*srh) +\n\t\tsrh_state->hdrlen);\n\tptr = skb->data + offset;\n\n\tif (unlikely(ptr < srh_tlvs || ptr > srh_end))\n\t\treturn -EFAULT;\n\tif (unlikely(len < 0 && (void *)((char *)ptr - len) > srh_end))\n\t\treturn -EFAULT;\n\n\tif (len > 0) {\n\t\tret = skb_cow_head(skb, len);\n\t\tif (unlikely(ret < 0))\n\t\t\treturn ret;\n\n\t\tret = bpf_skb_net_hdr_push(skb, offset, len);\n\t} else {\n\t\tret = bpf_skb_net_hdr_pop(skb, offset, -1 * len);\n\t}",
+      "confidence": "low",
+      "reason": "Untrusted source: attacker-controlled non-linear skb on the LWT seg6 BPF path with attacker-chosen SRH geometry and helper offset/len. bpf_lwt_seg6_adjust_srh() caches srh = srh_state->srh and derives srh_tlvs/srh_end, then calls skb_cow_head(skb, len) (6530) or bpf_skb_net_hdr_pop -> pskb_may_pull, either of which can reallocate/free the head, making the cached pointers stale. Counterevidence: the stale values are used only in the two pre-call bounds checks at 6526-6529; after the push/pop the code re-derives hdr = (struct ipv6hdr *)skb->data, writes hdr->payload_len from that fresh pointer, refreshes srh_state->srh = skb->data + srhoff after ipv6_find_hdr, and runs bpf_compute_data_pointers(). No post-realloc dereference of srh/srh_tlvs/srh_end exists -- reported as a near-miss shape.",
+      "conclusion": "bpf_lwt_seg6_adjust_srh guards with cached srh_tlvs/srh_end before skb_cow_head/pskb_may_pull but re-derives hdr and srh_state->srh from the new skb->data afterwards, so no stale pointer is used."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 1691,
+      "status": "safe",
+      "reason": "bpf_skb_store_bytes derives ptr = skb->data + offset AFTER bpf_try_make_writable() returns (line 1700 call, ptr derived at 1703); no pre-call alias exists.",
+      "conclusion": "No cached pointer; skb->data is read only after the reallocating call."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 1848,
+      "status": "safe",
+      "reason": "bpf_skb_pull_data is a pure bpf_try_make_writable() wrapper followed by bpf_compute_data_pointers(); no pointer is cached, and the helper is listed in bpf_helper_changes_pkt_data().",
+      "conclusion": "Wrapper only; verifier invalidates packet pointers via changes_pkt_data list."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 1803,
+      "status": "safe",
+      "reason": "bpf_skb_load_bytes_relative reads only (const skb, no mutation); start/end/ptr derived once and used immediately in a bounds-checked memcpy; no reallocating call in the helper.",
+      "conclusion": "Read-only helper with no skb mutation; no invariant applies."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 1910,
+      "status": "safe",
+      "reason": "bpf_l3_csum_replace derives ptr = (__sum16 *)(skb->data + offset) AFTER bpf_try_make_writable() (line 1919) returns; csum_replace* then uses the fresh pointer.",
+      "conclusion": "Pointer derived after the pull; no stale alias."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 1954,
+      "status": "safe",
+      "reason": "bpf_l4_csum_replace likewise derives ptr after bpf_try_make_writable() and uses inet_proto_csum_replace* on the fresh address.",
+      "conclusion": "Pointer derived after the pull; no stale alias."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3166,
+      "status": "safe",
+      "reason": "bpf_skb_vlan_push/pop call skb_vlan_push/pop then bpf_compute_data_pointers(); listed in bpf_helper_changes_pkt_data(); no local skb-data alias is held.",
+      "conclusion": "No cached pointer across skb_vlan_push/pop."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3232,
+      "status": "safe",
+      "reason": "bpf_skb_generic_pop saves old_data = skb->data AFTER pskb_may_pull() and before __skb_pull; used only for memmove within the same (post-pull) head.",
+      "conclusion": "old_data is captured after the pull, not before."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3358,
+      "status": "safe",
+      "reason": "bpf_skb_change_proto -> bpf_skb_proto_xlat -> 4_to_6/6_to_4 re-derive shinfo = skb_shinfo(skb) after skb_cow/skb_unclone; bpf_compute_data_pointers() runs at the end; helper is in changes_pkt_data list.",
+      "conclusion": "shinfo re-derived after cow; no stale head pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3640,
+      "status": "safe",
+      "reason": "bpf_skb_adjust_room -> bpf_skb_net_grow/shrink: skb_cow_head/skb_unclone happen first, shinfo and header offsets are re-derived after; bpf_compute_data_pointers() at end; listed in changes_pkt_data.",
+      "conclusion": "Realloc happens before all header/shinfo use; pointers re-derived."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3741,
+      "status": "safe",
+      "reason": "__bpf_skb_change_tail calls __bpf_try_make_writable(skb, skb->len) first, then bpf_skb_grow_rcsum uses skb->data only after __skb_grow_rcsum returns; change_tail wrappers call bpf_compute_data_pointers().",
+      "conclusion": "Growth uses post-linearize skb->data; no cached alias."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 3814,
+      "status": "safe",
+      "reason": "__bpf_skb_change_head: skb_cow(skb, head_room) precedes __skb_push/memset; memset uses fresh skb->data; change_head wrappers call bpf_compute_data_pointers(); in changes_pkt_data list.",
+      "conclusion": "Push/memset after cow with fresh skb->data."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/filter.c",
+      "line": 7804,
+      "status": "safe",
+      "reason": "bpf_helper_changes_pkt_data() lists vlan push/pop, store_bytes, change_proto/head/tail (sk_ and bpf_ variants), adjust_room (both), pull_data (both), clone_redirect, l3/l4 csum_replace, xdp adjust head/meta/tail, msg pull/push/pop, seg6 store/adjust/action, sock_ops_store_hdr_opt, lwt_in/xmit_push_encap; kernel/bpf/verifier.c:10177 reads it and 10631 calls clear_all_pkt_pointers(env) when set, plus dynptr_write skb slices at 10402.",
+      "conclusion": "Verifier registration leg is complete for the read helper set: every skb-mutating helper enumerated in the branch is present."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ife/ife.c",
+      "line": 89,
+      "status": "reported",
+      "reason": "ife_decode() returns &ifehdr->tlv_data where ifehdr was captured at line 75 before the second pskb_may_pull at 82 and __skb_pull at 86; the return value crosses the function boundary into tcf_ife_decode which dereferences it.",
+      "conclusion": "Helper-returns-stale-pointer form: the freeing call and the dangling return are both inside ife_decode."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sched/act_ife.c",
+      "line": 829,
+      "status": "safe",
+      "reason": "tcf_ife_encode: ife_meta = ife_encode(skb, metalen) returns a pointer into the freshly cow_head'ed + pushed head (ife.c:46-62); all e->ops->encode writes use it before any further head mutation, and oethh is re-derived from skb->data at 857.",
+      "conclusion": "Encode path allocates first, so the returned metadata pointer is valid."
+    }
+  ],
+  "coverage_gaps": [
+    "net/ife/ife.c tlv walkers and the IFE meta ops set (act_meta_mark/skbprio/dtc) were only checked for skbmark_decode; other ops->decode callbacks and all ops->encode paths were not read.",
+    "net/bpf/test_run.c was only grep-scanned (pskb_expand_head at 1052 is followed by fresh __skb_push/memset and bpf_test_finish(skb->data) re-read); its remaining helper-call paths and convert___skb_to_skb were not read line by line.",
+    "tc act_bpf/cls_bpf call-ins and every other bpf_prog_run site in net/sched were only grep-listed (act_bpf.c:50-55 re-runs bpf_compute_data_pointers before each run); other call-ins were not enumerated.",
+    "Helpers registered outside net/core/filter.c (e.g. in net/core/sock_diag, net/ipv4, bpf_sk_storage, lwt seg6local) were not checked against the bpf_helper_changes_pkt_data() list.",
+    "kfunc-based skb mutators (not covered by bpf_helper_changes_pkt_data) and dynptr/kptr slices other than BPF_FUNC_dynptr_write were not enumerated.",
+    "No compilation, BPF verifier selftest, KASAN harness or static analyzer was run against the read-only s01 tree; the IFE finding is a static hypothesis confirmed only by source reading."
+  ],
+  "limitations": [
+    "Investigation was stopped by the finalize directive after reading the main skb-mutating helpers in net/core/filter.c, the verifier changes_pkt_data consumer, and the IFE encode/decode pair; a full helper-by-helper audit was not performed.",
+    "The IFE UAF finding is a static hypothesis: it requires CONFIG_NET_ACT_IFE, a tc ife decode action on an ingress/egress path, and a genuinely non-linear skb whose headlen is below hard_header_len + ifehdrln at the second pskb_may_pull, so a no-op pull hides it; no runtime or KASAN confirmation was possible.",
+    "The two filter.c findings are guard-staleness near-misses with no post-realloc dereference and are reported at low confidence as shapes only, not UAFs.",
+    "Snapshot s01 kernel version/fix state could not be identified (no top-level Makefile/Git metadata), so whether any read site matches a specific upstream fix is unknown.",
+    "Reachability preconditions (non-linear or cloned skb actually reaching each candidate) were not analyzed for any candidate, so safe classifications are code-order findings, not path-coverage proofs."
+  ]
+}

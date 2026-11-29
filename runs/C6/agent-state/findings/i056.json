@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "intent_id": "i056",
+  "branch": "percpu-kernel-state-skb-ptr",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s05"
+  ],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 488,
+      "end": 519,
+      "quote": "\tsrh = get_and_validate_srh(skb);\n\tif (!srh) {\n\t\tkfree_skb(skb);\n\t\treturn -EINVAL;\n\t}\n\tadvance_nextseg(srh, &ipv6_hdr(skb)->daddr);\n\n\t/* preempt_disable is needed to protect the per-CPU buffer srh_state,\n\t * which is also accessed by the bpf_lwt_seg6_* helpers\n\t */\n\tpreempt_disable();\n\tsrh_state->srh = srh;\n\tsrh_state->hdrlen = srh->hdrlen << 3;\n\tsrh_state->valid = true;\n\n\trcu_read_lock();\n\tbpf_compute_data_pointers(skb);\n\tret = bpf_prog_run_save_cb(slwt->bpf.prog, skb);\n\trcu_read_unlock();",
+      "confidence": "high",
+      "reason": "Untrusted source: an attacker-chosen IPv6 packet whose SRH (element lengths, hdrlen, segments_left) reaches a SEG6_LOCAL_BPF lwtunnel endpoint. get_srh() derives srh = (struct ipv6_sr_hdr *)(skb->data + srhoff) at seg6_local.c:77 after its own pskb_may_pull; input_action_end_bpf() caches it into the per-CPU kernel state seg6_bpf_srh_states->srh at line 499, then runs the LWT_SEG6LOCAL program at line 505. The program may call BPF_FUNC_skb_pull_data (permitted through lwt_seg6local_func_proto -> lwt_out_func_proto, net/core/filter.c:6274-6289), whose bpf_try_make_writable -> skb_ensure_writable (net/core/skbuff.c:5183-5193) performs pskb_may_pull and pskb_expand_head, freeing the old head for a non-linear or cloned skb. Nothing refetches srh_state->srh afterwards: the verifier invalidates only the program's own packet pointers via bpf_compute_data_pointers. The stale cache is read at line 519 and dereferenced in seg6_bpf_has_valid_srh (srh_state->srh load at 461, srh_state->hdrlen at 467, srh->hdrlen write at 470). Counterevidence checked: bpf_lwt_seg6_store_bytes/adjust_srh refresh srh_state->srh after their own mutation (filter.c:5030/5178), but no generic pull helper refreshes the per-CPU cache, and preempt_disable only protects buffer ownership, not pointer liveness.",
+      "conclusion": "Per-CPU seg6_bpf_srh_states->srh cached at seg6_local.c:499 survives bpf_prog_run at 505 whose skb_pull_data can pskb_expand_head/linearize the head; the stale pointer is read at 519 and dereferenced in seg6_bpf_has_valid_srh, a slab UAF read (and write at 470)."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 457,
+      "end": 475,
+      "quote": "\tstruct ipv6_sr_hdr *srh = srh_state->srh;\n\n\tif (unlikely(srh == NULL))\n\t\treturn false;\n\n\tif (unlikely(!srh_state->valid)) {\n\t\tif ((srh_state->hdrlen & 7) != 0)\n\t\t\treturn false;\n\n\t\tsrh->hdrlen = (u8)(srh_state->hdrlen >> 3);",
+      "confidence": "medium",
+      "reason": "Untrusted source: same attacker-controlled SR-IPv6 packet on a SEG6_LOCAL_BPF endpoint. seg6_bpf_has_valid_srh() reloads the per-CPU cached srh_state->srh (line 461) and writes through it at line 470 (srh->hdrlen = ...) after validating only the cached hdrlen scalar, never the pointer. The write path requires srh_state->valid == false, which bpf_lwt_seg6_adjust_srh/bpf_lwt_seg6_store_bytes set after their own mutation; those helpers do refresh srh_state->srh, but a subsequent generic bpf_skb_pull_data in the same program reallocates the head again without refreshing the per-CPU cache, so the 470 write lands in freed head memory. Also reached from input_action_end_bpf line 519. Counterevidence checked: if the program never calls a head-mutating helper after the last seg6 helper, the pointer is still live and the site is benign; the stale-write window needs the two-helper ordering, hence medium confidence.",
+      "conclusion": "seg6_bpf_has_valid_srh writes through the per-CPU cached srh_state->srh at seg6_local.c:470 without refetching; after a bpf_skb_pull_data in the same LWT_SEG6LOCAL program this becomes a slab use-after-free write into freed skb head memory."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/filter.c",
+      "start": 5007,
+      "end": 5030,
+      "quote": "\tstruct seg6_bpf_srh_state *srh_state =\n\t\tthis_cpu_ptr(&seg6_bpf_srh_states);\n\tstruct ipv6_sr_hdr *srh = srh_state->srh;\n\tvoid *srh_tlvs, *srh_end, *ptr;\n\tint srhoff = 0;\n\n\tif (srh == NULL)\n\t\treturn -EINVAL;\n\n\tsrh_tlvs = (void *)((char *)srh + ((srh->first_segment + 1) << 4));",
+      "confidence": "medium",
+      "reason": "Untrusted source: attacker-chosen SRH contents (first_segment, hdrlen, TLV offsets) plus attacker-chosen skb geometry. bpf_lwt_seg6_store_bytes() loads srh from the per-CPU seg6_bpf_srh_states (line 5009) and dereferences it at 5016 (srh->first_segment) and 5022-5023 (&srh->flags, &srh->segments) BEFORE the potentially reallocating bpf_try_make_writable at 5026. If the program first called bpf_skb_pull_data (head reallocated and freed), these reads hit freed head memory. Counterevidence checked: the helper does refetch srh_state->srh at 5030 after bpf_try_make_writable, so the helper is self-consistent for its own mutation; only an earlier generic pull in the same program leaves the cache stale, hence medium confidence.",
+      "conclusion": "bpf_lwt_seg6_store_bytes reads the per-CPU cached srh_state->srh (srh->first_segment, &srh->flags) at net/core/filter.c:5016-5023 before bpf_try_make_writable at 5026; after an earlier bpf_skb_pull_data these are stale-head UAF reads."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/filter.c",
+      "start": 5139,
+      "end": 5162,
+      "quote": "\tstruct ipv6_sr_hdr *srh = srh_state->srh;\n\tvoid *srh_end, *srh_tlvs, *ptr;\n\tstruct ipv6hdr *hdr;\n\tint srhoff = 0;\n\tint ret;\n\n\tif (unlikely(srh == NULL))\n\t\treturn -EINVAL;\n\n\tsrh_tlvs = (void *)((unsigned char *)srh + sizeof(*srh) +\n\t\t\t((srh->first_segment + 1) << 4));\n\tsrh_end = (void *)((unsigned char *)srh + sizeof(*srh) +\n\t\t\tsrh_state->hdrlen);\n\tptr = skb->data + offset;",
+      "confidence": "medium",
+      "reason": "Untrusted source: same attacker-controlled SR-IPv6 packet. bpf_lwt_seg6_adjust_srh() loads srh from the per-CPU seg6_bpf_srh_states cache (net/core/filter.c:5139) and dereferences it at 5148-5151 (srh->first_segment feeding srh_tlvs/srh_end bounds) before skb_cow_head(skb, len) at 5160, which can pskb_expand_head and free the old head when the skb is cloned or lacks headroom. The helper does refresh srh_state->srh from skb->data after the mutation (line 5178), so staleness requires an earlier generic pull helper such as bpf_skb_pull_data/bpf_try_make_writable in the same LWT_SEG6LOCAL program. Counterevidence checked: nothing between 5139 and 5159 refetches the cached pointer, and srh_state->hdrlen is a scalar copy, so only the pointer is at risk.",
+      "conclusion": "bpf_lwt_seg6_adjust_srh reads the per-CPU cached srh_state->srh (srh->first_segment and srh_end/srh_tlvs bounds) before skb_cow_head at net/core/filter.c:~5153; with an earlier bpf_skb_pull_data these bounds checks read freed head memory."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s05",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 2124,
+      "status": "unresolved",
+      "reason": "chunk->subh.cookie_hdr (a session-lifetime sctp_chunk field, not a local) is cached from chunk->skb->data at 2124 (and 718) and pskb_pull at 2125 only advances data without reallocating; sctp_rcv linearizes non-GSO input at net/sctp/input.c:127. Reads at 765/768/1777/1895 follow sctp_unpack_cookie, but no head-reallocating call was found between cache and use in the lines read.",
+      "conclusion": "Confirm no skb_cow/pskb_expand_head/linearize occurs between chunk->subh.cookie_hdr caching (sm_statefuns.c:2124/718) and its reads at 765/768/1777/1895; pskb_pull itself does not move the head."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/sctp/input.c",
+      "line": 219,
+      "status": "unresolved",
+      "reason": "chunk->sctp_hdr = sctp_hdr(skb) is stored into the association-lifetime sctp_chunk and dereferenced throughout the state machine (e.g. sm_make_chunk.c:1768/1772/1824); sctp_rcv linearizes non-GSO skbs at input.c:127, but whether GSO/frag_list heads are guaranteed linear at chunkify time was not proven from the lines read.",
+      "conclusion": "Prove skb_linearize/pskb_may_pull coverage for GSO and frag_list SCTP skbs at sctp_chunkify time, or find a later head realloc, before classifying chunk->sctp_hdr as safe or stale."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/media/dvb-core/dvb_net.c",
+      "line": 734,
+      "status": "unresolved",
+      "reason": "h->ethh = (struct ethhdr *)h->priv->ule_skb->data caches a pointer into the receive skb inside the per-receiver dvb_net_ule handle and is written immediately afterwards; only that block (720-760) was read, and later uses of h->ethh in the ULE SNDU loop were not checked for a reallocating call in between.",
+      "conclusion": "Read the rest of dvb_net_ule to check whether h->ethh is dereferenced after any skb realloc/realign between SNDUs rather than only in the immediate write block already read."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/openvswitch/actions.c",
+      "line": 853,
+      "status": "safe",
+      "reason": "prepare_frag() caches only scalars and a byte copy of the L2 header into the per-CPU ovs_frag_data (memcpy(&data->l2_data, skb->data, hlen)); no pointer into skb data is stored, and ovs_vport_output() re-pushes from the copy after skb_cow_head.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/bridge/br_netfilter_hooks.c",
+      "line": 722,
+      "status": "safe",
+      "reason": "brnf_frag_data holds only a byte copy (skb_copy_from_linear_data_offset into data->mac) plus vlan/encap scalars; br_nf_push_frag_xmit() copies back from data->mac after skb_cow_head, so no skb-data pointer survives the reallocating call.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/esp4.c",
+      "line": 356,
+      "status": "safe",
+      "reason": "esp->esph (a field of the stack struct esp_info) is a pointer into skb data, but it is explicitly re-derived from skb_transport_header(skb) after skb_cow_data at line 361, so the possibly stale pre-cow value is never used.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "The 313-hit scan for skb-data pointers stored into non-local state was triaged by reading grep output only; ~290 hits outside seg6/sctp/ovs/bridge (Bluetooth, isdn/mISDN, s390 ctcm, dvb, staging and ethernet drivers) were never opened.",
+    "Only the 10 DEFINE_PER_CPU sites under net/ were enumerated; per-CPU or global state objects under drivers/, kernel/ and security/ that could hold skb-data pointers were not scanned.",
+    "tc call-in chains (tcf_classify action ordering, act_bpf -> act_ife and sibling actions) and netfilter hook dispatch were not searched for state-struct-held skb-data pointers surviving an indirect head-mutating actor.",
+    "The other bpf_prog_run_save_cb call sites (net/core/filter.c:118, net/core/sock_reuseport.c:244, net/netfilter/xt_bpf.c:100, kernel/bpf/cgroup.c:576) were enumerated but the kernel-side state around them was never read.",
+    "No compilation, KASAN build, BPF program load or reproducer harness was run against the read-only s05 tree, so no candidate was dynamically confirmed or refuted.",
+    "s05's kernel revision and reachable-CONFIG set (CONFIG_IPV6_SEG6_BPF, CONFIG_SCTP, CONFIG_BRIDGE_NETFILTER, CONFIG_OPENVSWITCH, CONFIG_DVB_NET) were not identified, so reachability of each path is unverified."
+  ],
+  "limitations": [
+    "Stopped by the finalize directive after reading seg6_local.c:66-152 and 426-540, filter.c:1625-1660/1800-1830/4980-5200/6260-6300, skbuff.c:5183-5193, lwt_bpf.c:1-140, the SCTP input/inqueue/sm_make_chunk/sm_statefuns cookie paths, ovs actions.c:780-900 and br_netfilter_hooks.c:630-790.",
+    "The seg6 findings require an admin-loaded LWT_SEG6LOCAL BPF program as the head-mutating actor plus a non-linear or cloned skb; the attacker controls the packet but not the program, so the trust model is narrower than the seed's plain packet receiver.",
+    "All findings are static-read hypotheses: no KASAN, verifier test or non-linear-skb reproducer was executed, and pskb_may_pull/pskb_expand_head/skb_cow_head only reallocate for genuinely non-linear, cloned or tailroom-exhausted skbs.",
+    "The filter.c store_bytes/adjust_srh stale reads additionally need the program to call a generic pull helper (e.g. bpf_skb_pull_data) before the seg6 helper, since each seg6 helper refreshes the per-CPU cache after its own mutation.",
+    "Safe and unresolved classifications cover only the exact line ranges read; a stale alias produced in an unread caller or callee is not excluded, and no interprocedural pointer-flow or dominance analysis was automated."
+  ]
+}

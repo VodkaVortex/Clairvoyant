@@ -1,150 +1,93 @@
 {
   "version": 1,
   "intent_id": "i039",
-  "branch": "stacks-outside-net-dirs",
+  "branch": "stale-offset-rebase-after-pull",
   "execution_status": "complete",
-  "snapshots_checked": ["s03"],
+  "snapshots_checked": [
+    "s03"
+  ],
   "findings": [
     {
       "snapshot": "s03",
-      "path": "drivers/scsi/bnx2fc/bnx2fc_fcoe.c",
-      "start": 528,
-      "end": 584,
-      "quote": "\tmac = eth_hdr(skb)->h_source;\n\tdest_mac = eth_hdr(skb)->h_dest;",
-      "confidence": "medium",
-      "reason": "Untrusted source: bnx2fc_recv_frame() processes FCoE frames queued from bnx2fc_rcv() (packet_type handler over the netdev, so any frame with ethertype 0x8906 reaching the interface, e.g. an Ethernet-connected FCoE initiator). Save: mac/dest_mac are captured from eth_hdr(skb) at bnx2fc_fcoe.c:531-532, i.e. pointers into the skb linear head. Invalidating call: pskb_trim(skb, fr_len) at :553 with fr_len = skb->len - sizeof(struct fcoe_crc_eof); ___pskb_trim's skb_cloned() branch calls pskb_expand_head(), which allocates a new head, copies, and frees the old head, so mac/dest_mac become dangling whenever the RX skb is cloned (AF_PACKET tap, GRO) or has a frag list. Unsafe use: the stale pointers are dereferenced afterwards at :564 (ntoh24(&dest_mac[3])), :571 (ether_addr_equal(port->data_src_addr, dest_mac)) and :581 (ether_addr_equal(mac, ctlr->dest_addr)) - reads of freed slab memory, i.e. the same stale-skb-head-pointer invariant violated by the phonet seed (pep_get_sb refetching failure), reachable from packet reception. Counterevidence checked: skb_linearize() at :530 runs before the save and only linearizes (does not invalidate later captures); the queued skb comes from a kthread dequeuing fcoe_rx_list, but the clone can be created before bnx2fc_rcv queues it; on a never-cloned, non-frag-list skb ___pskb_trim takes the fast path and the pointers remain valid, which is why this is a hypothesis (medium) rather than a proven UAF.",
-      "conclusion": "bnx2fc_recv_frame keeps eth_hdr()-derived mac/dest_mac across pskb_trim (bnx2fc_fcoe.c:553), which can pskb_expand_head-free the old head for a cloned received FCoE frame, so the later dest_mac/mac comparisons at :564/:571/:581 read freed memory (stale-pointer UAF read)."
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/infiniband/ulp/ipoib/ipoib_ib.c",
-      "start": 596,
-      "end": 680,
-      "quote": "\t\tphead = skb->data;",
-      "confidence": "medium",
-      "reason": "Untrusted source: ipoib_send() is the ndo_start_xmit TX path of an IPoIB netdevice; the skb content (GSO headers) is locally generated or forwarded traffic, so the packet layout is attacker-influenced through forwarding. Save: for a GSO skb, phead = skb->data at ipoib_ib.c:602 and hlen bytes are then skb_pull()ed at :605. Invalidating call: when skb_shinfo(skb)->nr_frags > usable_sge, skb_linearize(skb) at :623 runs; for a cloned or non-linear skb, skb_linearize->pskb_expand_head allocates a new data buffer and frees the old head, so phead points into freed memory. Unsafe use: the stale phead is passed as the LSO header pointer to post_send() at :679 and stored into priv->tx_wr.header, then DMA-read by the HCA - a use of freed slab memory. Counterevidence checked: the non-GSO branch sets phead = NULL and is unaffected; skb_linearize is a no-op that keeps the old head when the skb is already linear and uncloned, so typical local non-cloned GSO traffic is unaffected, and the consumption is by the NIC's DMA engine rather than a CPU dereference, which lowers observability; this is the same save-before-linearize invariant as the seed and is reported as a medium-confidence hypothesis.",
-      "conclusion": "ipoib_send captures phead=skb->data for a GSO skb (ipoib_ib.c:602), then skb_linearize at :623 can pskb_expand_head-free the old head, and the stale phead is handed to post_send as tx_wr.header at :679 for HCA DMA (stale-pointer use of freed head memory)."
+      "path": "net/ipv6/netfilter.c",
+      "start": 126,
+      "end": 206,
+      "quote": "err = ip6_find_1stfragopt(skb, &prevhdr);",
+      "confidence": "high",
+      "reason": "Untrusted source: an attacker-supplied forwarded IPv6 packet with extension headers on a conntrack-enabled bridge (nf_conntrack_bridge.c:353 -> nf_br_ip6_fragment) reaches br_ip6_fragment, where ip6_find_1stfragopt(skb, &prevhdr) at net/ipv6/netfilter.c:127 sets prevhdr = &ipv6_hdr(skb)->nexthdr, a raw pointer into the skb head; hlen = err and nexthdr = *prevhdr are read at 128-131. Missing guarantee: skb_checksum_help(skb) at 146-147 may reallocate or relocate the head (__skb_linearize at net/core/dev.c:3590 when skb_has_shared_frag(skb); skb_ensure_writable at dev.c:3612, whose pskb_expand_head path fires whenever the skb is cloned and not clone-writable for offset+2 bytes), and br_ip6_fragment never re-bases prevhdr afterwards. Unsafe use: (a) ip6_fraglist_init(skb, hlen, prevhdr, ...) at 173 executes *prevhdr = NEXTHDR_FRAGMENT at net/ipv6/ip6_output.c:729, a write through the pre-realloc alias into the freed/moved head; (b) the slow path passes the same stale pointer to ip6_frag_init at 204-206, and ip6_frag_next computes fragnexthdr_offset += prevhdr - skb_network_header(skb) (ip6_output.c:856) then writes *fragnexthdr_offset = NEXTHDR_FRAGMENT (857), so a head moved by delta makes the saved offset resolve to the wrong head bytes or before the new fragment skb's network header. Counterevidence checked: the sibling ip6_fragment() in the same tree saves nexthdr_offset = prevhdr - skb_network_header(skb) at ip6_output.c:910 and re-bases prevhdr = skb_network_header(skb) + nexthdr_offset at 947 immediately after its own skb_checksum_help at 943-944, proving the developers treat exactly this as the required fix; br_ip6_fragment is a copy of the pre-fix shape with the re-base omitted, and the same re-base is also absent before its ip6_fraglist_init call.",
+      "conclusion": "br_ip6_fragment caches the exthdr prevhdr pointer before skb_checksum_help() can realloc the head and reuses it after (*prevhdr=NEXTHDR_FRAGMENT write at ip6_output.c:729; mis-rebased prevhdr - skb_network_header(skb) in ip6_frag_next at 856-857), omitting the nexthdr_offset re-base its ip6_fragment sibling has - likely slab UAF write or OOB byte write."
     }
   ],
   "candidates": [
     {
       "snapshot": "s03",
-      "path": "drivers/scsi/cxgbi/cxgb4i/cxgb4i.c",
-      "line": 1282,
+      "path": "net/ipv6/ip6_output.c",
+      "line": 910,
       "status": "safe",
-      "reason": "do_rx_iscsi_hdr/do_rx_iscsi_data/do_rx_iscsi_cmp cast cpl/rpl from skb->data, call __skb_pull + __pskb_trim (cxgb4i.c:1280-1282, 1387-1389, 1553-1555), but every post-trim header access (cpl->len at :1304, rpl->len, bhs = skb->data at :1303) re-reads either fields already saved into locals before the trim from a TOE-owned skb, and the skbs here are cxgb4 lldatq RX buffers built by the driver; __pskb_trim on these never triggers pskb_expand_head because the trims only shrink and the skbs are not cloned.",
-      "conclusion": ""
+      "reason": "ip6_fragment saves nexthdr_offset = prevhdr - skb_network_header(skb) at ip6_output.c:910 before its skb_checksum_help at 943-944 and re-bases prevhdr = skb_network_header(skb) + nexthdr_offset at 947 immediately afterwards, so no stale offset survives the reallocating call; this fixed control is what makes br_ip6_fragment's omission reportable.",
+      "conclusion": "ip6_fragment correctly re-bases prevhdr via nexthdr_offset after skb_checksum_help; verified-safe control."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/scsi/qedf/qedf_main.c",
-      "line": 2514,
+      "path": "net/ipv6/udp_offload.c",
+      "line": 79,
       "status": "safe",
-      "reason": "qedf_recv_frame saves mac/dest_mac from eth_hdr before pskb_trim like bnx2fc, but its skbs are qedf ll2 RX buffers (qedf_ll2_rx) that are driver-allocated and never cloned, and unlike bnx2fc the mac values are only used for error prints/compare after the trim against driver-owned state; the clone precondition could not be established, so it is not reported.",
-      "conclusion": ""
+      "reason": "udp6_ufo_fragment derives uh/ipv6h only after pskb_may_pull(47) and its last uh->check store at 64-65 precedes gso_pskb_expand_head at 79-80 (which does pskb_expand_head); prevhdr is obtained from ip6_find_1stfragopt at 86 after the expand and packet_start is taken from the new skb->head at 94, so no pre-expand alias is used.",
+      "conclusion": "udp6_ufo_fragment uses no pre-expand alias after gso_pskb_expand_head; verified safe as read."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/scsi/fcoe/fcoe.c",
-      "line": 1692,
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 158,
       "status": "safe",
-      "reason": "fcoe_recv_frame calls skb_linearize(skb) at :1654 BEFORE deriving hp from skb_network_header at :1661 and all later derefs, so no pointer is held across a head-reallocation call; pskb_trim at :1692 is followed only by fcoe_filter_frames/fc_exch_recv which re-derive headers via fc_frame_header_get().",
-      "conclusion": ""
+      "reason": "ipv6_gso_segment saves only the integer nhoff (network-to-mac distance), re-derives ipv6h = (struct ipv6hdr *)(skb_mac_header(skb) + nhoff) for every segment of the segs loop, and calls ip6_find_1stfragopt per segment, so each use is re-based on that segment's own head; ipv6h->nexthdr at 120 is read before ipv6_gso_pull_exthdrs's pulls and not reused after.",
+      "conclusion": "ipv6_gso_segment re-bases ipv6h from skb_mac_header(skb)+nhoff per segment; verified safe."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/s390/net/qeth_core_main.c",
-      "line": 3994,
+      "path": "net/xfrm/xfrm_output.c",
+      "line": 184,
       "status": "safe",
-      "reason": "qeth_add_hw_header() derives start/end from skb->data, calls skb_linearize() at :3994 only when __elements > max_elements, and then jumps back to 'check_layout:' to re-derive start/end and element counts before any dereference; qeth_xmit() calls skb_cow_head() at :4342 before hdr is derived and only passes hdr (re-derived or cache-allocated) onward, so the s390 qeth TX path re-derives every pointer after reallocation.",
-      "conclusion": ""
+      "reason": "xfrm6_transport_output (and xfrm6_ro_output at 197-210) cache iph = ipv6_hdr(skb) but the only intervening call is __skb_pull(skb, hdr_len), which advances skb->data without moving or freeing the head; the memmove target ipv6_hdr(skb) is the re-based (network_header) address and no pskb_expand_head/pskb_may_pull/skb_cow occurs between derivation and use in these functions.",
+      "conclusion": "xfrm6 transport/ro output cache iph only across a non-reallocating __skb_pull; verified safe."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/s390/net/qeth_l3_main.c",
-      "line": 1719,
+      "path": "net/xfrm/xfrm_input.c",
+      "line": 396,
       "status": "safe",
-      "reason": "qeth_l3_xmit() performs skb_cow_head() at :1719 and skb_pull() before calling qeth_l3_fixup_headers(), which derives iph = ip_hdr(skb) at :1698 only after all cow/pull operations; no head pointer survives a reallocation call.",
-      "conclusion": ""
+      "reason": "xfrm4/6_transport_input compute ihl = skb->data - skb_transport_header(skb) (396, 415) as a pure offset and use it immediately in memmove/len arithmetic with no pull, expand, cow or may_pull between the subtraction and the use.",
+      "conclusion": "xfrm transport input consumes its skb->data-derived ihl offset with no intervening realloc call; verified safe."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/s390/net/qeth_core_main.c",
-      "line": 3844,
+      "path": "net/netfilter/ipvs/ip_vs_xmit.c",
+      "line": 978,
       "status": "safe",
-      "reason": "qeth_get_priority_queue() reads veth = vlan_eth_hdr(skb) and ip_hdr/ipv6_hdr fields but contains no pskb_may_pull/cow/linearize/trim call; it is a pure read on the TX path where the stack guarantees the headers are linear (validate_xmit_skb ensures linear head for needed headerlen), so no invalidating call exists between save and use.",
-      "conclusion": ""
+      "reason": "ip_vs_prepare_tunneled_skb consumes the old skb at 983 after skb_realloc_headroom(978) and only derives old_ipv6h at 989 / old_iph at 1002 from the new skb, so the helper-internal ordering is safe; caller-side aliases were not yet checked (see line 1212).",
+      "conclusion": "ip_vs_prepare_tunneled_skb re-derives old_iph/old_ipv6h after skb_realloc_headroom; helper body verified safe."
     },
     {
       "snapshot": "s03",
-      "path": "drivers/infiniband/sw/rxe/rxe_net.c",
-      "line": 235,
-      "status": "safe",
-      "reason": "rxe_udp_encap_recv() calls skb_linearize(skb) at :235 before deriving udph = udp_hdr(skb) and pkt->hdr = (u8 *)(udph + 1) at :239-242, so all RoCE packet pointers are derived after linearization; skb_pull at :246 only advances data.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/infiniband/ulp/ipoib/ipoib_cm.c",
-      "line": 724,
-      "status": "safe",
-      "reason": "ipoib_cm_send() calls skb_linearize() at :724 before deriving any tx pointers; tx_req->skb is stored only after linearization and ipoib_dma_map_tx maps the (possibly new) head, so no stale pointer is consumed.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/hsi/clients/ssi_protocol.c",
-      "line": 618,
-      "status": "safe",
-      "reason": "ssip_pn_rx() calls pskb_may_pull(skb, SSIP_MIN_PN_HDR) at :618 BEFORE the ((u16 *)skb->data)[2] byte-swaps at :626-629; the two dev_dbg reads use the swapped value, and no pointer is captured before the pull, so this is the correct order the seed lacked.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/block/aoe/aoenet.c",
-      "line": 150,
-      "status": "safe",
-      "reason": "aoenet_rcv() calls skb_share_check then __pskb_pull_tail(skb, sn) at :150 only when sizeof(aoe_hdr)+sizeof(aoe_atahdr) exceeds skb_headlen, and only afterwards derives h = (struct aoe_hdr *)skb->data at :154; all h-> derefs (:155-183) come after the pull, so the pointer is never stale.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/message/fusion/mptlan.c",
-      "line": 1489,
-      "status": "safe",
-      "reason": "mpt_lan_type_trans() saves fch = (struct mpt_lan_ohdr *)skb->data at :1489 and dereferences fch->dtype/daddr after skb_pull(sizeof(*fch)) at :1493, but the skb is a dev_alloc_skb buffer filled by DMA from the LAN IOC (mptlan.c:1222-1226) and is always linear and never cloned, so skb_pull only advances skb->data and the head is never reallocated; no pskb_may_pull/pskb_expand_head is involved.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/s390/net/ctcm_mpc.c",
-      "line": 1045,
-      "status": "safe",
-      "reason": "ctcmpc_unpack_skb() saves header = (struct th_header *)pskb->data at :1045 and curr_pdu = (struct pdu *)pskb->data at :1090 and dereferences them after skb_pull(TH_HEADER_LENGTH)/skb_pull(PDU_HEADER_LENGTH), but pskb is either ch->trans_skb (a persistent __dev_alloc_skb DMA buffer) or a driver-allocated skb dequeued from io_queue (ctcm_mpc.c:1235, ctcm_main.c:144); skb_pull never reallocates the head and no pskb_may_pull/pskb_expand_head/trim is called on it, so the pointers only advance, never dangle.",
-      "conclusion": ""
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/staging/most/net/net.c",
-      "line": 78,
+      "path": "net/netfilter/ipvs/ip_vs_xmit.c",
+      "line": 1212,
       "status": "unresolved",
-      "reason": "skb_to_mamac() reads dest_addr = skb->data + 4 (:78) and eth_type = skb->data + 12 (:79) and dereferences them although the only length guard is the skb->len < ETH_HLEN check at :86 which executes AFTER dest_addr[0]/dest_addr[1] are already read at :83; this is a 2-byte read past a short linear skb (a linearity/length-guarantee defect, not the seed's realloc UAF), but the skb originates from the local MOST network device's own xmit, the read order makes the bound check ineffective, and the enclosing path (mamac TX of a locally generated frame shorter than ETH_HLEN) could not be traced to a concrete external packet source in the remaining budget.",
-      "conclusion": "Follow up: trace whether any non-local or attacker-influenced skb shorter than ETH_HLEN can reach skb_to_mamac() so that dest_addr[0]/[1] at net.c:83 read past the linear head before the skb->len check at :86."
+      "reason": "The callers ip_vs_tunnel_xmit (1212) and the second caller at 1355 were never read; the branch's named shape (an inner-header pointer or offset cached before ip_vs_prepare_tunneled_skb's skb_realloc_headroom and before the gue/gre encap helpers' skb_push/cow, then re-based on the new skb->data) is unverified.",
+      "conclusion": "Read ip_vs_tunnel_xmit/__ip_vs_tunnel_xmit bodies around ip_vs_xmit.c 1150-1400 (and ipvs_gue_encap 1079-1130) to check whether a caller-cached iphdr/ipv6h or inner-header offset survives ip_vs_prepare_tunneled_skb's skb_realloc_headroom."
     }
   ],
   "coverage_gaps": [
-    "Bluetooth HCI transport packet parsers (hci_bcsp.c, hci_ll.c, hci_nokia.c, btintel*.c, btmtkuart/btmtksdio pskb_expand_head TX paths) were only enumerated by grep counts; their reassembly buffers are sk_buff-based but no per-file pointer-staleness audit was completed before the finalize limit.",
-    "drivers/nfc (st21nfca, st-nci, pn533, microread, port100, nfcsim) HCI/NCI receive parsers were enumerated but not individually audited for header reads without a headlen guarantee in this snapshot; the sibling s02 st21nfca overflow (fact f030) suggests these files deserve a dedicated pass.",
-    "The ~230 files with one or two (struct X *)skb->data casts under drivers/scsi, drivers/target/iscsi/cxgbit, drivers/usb/gadget and drivers/atm beyond the read functions were name-triaged only; drivers/atm/solos-pci.c pskb_expand_head (TX firmware path) and drivers/usb/gadget/function/f_eem.c/rndis.c were not read to a conclusion.",
-    "drivers/tty modem-protocol code (n_gsm.c) and drivers/media/dvb-core/dvb_net.c ULE reassembly were inspected at grep level only; the dvb_net ULE path keeps h->priv->ule_skb->data pointers across multiple skb_pull calls within one linear, self-built skb, which was judged safe by construction but not verified against every error branch.",
-    "kernel/audit.c, security/selinux/hooks.c, security/smack/smack_lsm.c and security/lsm_audit.c skb_header_pointer call sites were verified to use on-stack fallback buffers with NULL checks and no pskb_may_pull in between (safe), but audit.c:1994 pskb_expand_head was only name-checked."
+    "Only the seven listed sites were deep-read; the other pointer-difference/offset hits from the grep (net/ipv6/ip6mr.c:612, net/ipv6/reassembly.c:186/291, net/ipv6/netfilter/nf_conntrack_reasm.c:243/350, net/x25/x25_facilities.c:182, net/ipv6/esp6.c:576/604, net/core/gro.c:171, net/core/skbuff.c:2835/3935, net/ipv6/datagram.c:334/378/413) were never opened.",
+    "Callers of ip_vs_prepare_tunneled_skb and the tail of ipvs_gue_encap/fou_core.c:1004 remcsum csum_start addressing were not read before the finalize directive stopped the search.",
+    "No systematic scan for plain-int offsets (nhoff, hlen, csum_start, frag_max_size) carried across pskb_pull/pskb_may_pull/skb_cow was run beyond the literal 'x - skb->data/skb->head' grep and the functions read.",
+    "No compilation, KASAN build, or reproducer harness was run against s03 (read-only tree, no top-level Kbuild), so every classification rests on source reading and grep alone.",
+    "s03's kernel revision and the upstream fix state of net/ipv6/netfilter.c br_ip6_fragment could not be determined (no Makefile, no git history), so it is unknown whether upstream patched this site separately from ip6_fragment."
   ],
   "limitations": [
-    "Both findings are source-reading hypotheses, not reproductions: no KASAN build, crafted FCoE frame, GSO/forwarded IPoIB frame or running hardware was used, and the head reallocation is inferred from ___pskb_trim's skb_cloned() branch and pskb_expand_head's alloc-copy-free of the old head (net/core/skbuff.c behavior in this snapshot) rather than observed.",
-    "The bnx2fc finding requires the received FCoE frame's skb to be cloned (e.g. by an AF_PACKET tap or GRO) or frag-list-backed when pskb_trim runs; on a never-cloned receive path the stale dest_mac/mac still alias valid memory and the issue is latent, hence medium confidence.",
-    "The ipoib finding requires a GSO skb with nr_frags > usable_sge that is also cloned or non-linear when skb_linearize runs, and the stale read is performed by the HCA's DMA engine through tx_wr.header, so the observable failure is a malformed header/I/O error rather than a KASAN splat; reachability is TX (local transmit or forwarding), not passive remote receive.",
-    "The 'attacker reaches the code' path for bnx2fc is an FCoE frame on an Ethernet interface registered with ethertype 0x8906 (bnx2fc_rcv via packet_type), which presumes CONFIG_SCSI_BNX2FC and a bnx2fc-enabled netdevice; for ipoib it presumes CONFIG_INFINIBAND_IPOIB and GSO enabled on the IPoIB device.",
-    "Snapshot revision is opaque (no git history or network permitted); line numbers are valid only for snapshots/s03 as supplied and upstream fix status of the two reported sites could not be determined.",
-    "The seed location net/phonet/pep.c pep_get_sb (present and unpatched in s03) and all of net/ and drivers/net/ were excluded by assignment; the search was bounded to at most six initial grep families plus the reads documented in the checkpoint, so receive parsers with no pull/cow/trim/netif_rx grep anchor (branch item c in trees like drivers/nfc or drivers/bluetooth) could not be exhaustively excluded."
+    "The br_ip6_fragment finding is a static hypothesis: triggering needs a cloned skb (pskb_expand_head inside skb_ensure_writable) or a CHECKSUM_PARTIAL skb with shared frags (__skb_linearize), plus extension headers and an MTU small enough to fragment on a conntrack-enabled bridge; none of this was confirmed dynamically.",
+    "Impact of the finding is bounded to a single-byte write (*prevhdr = NEXTHDR_FRAGMENT into the freed old head, or an OOB byte write before the fragment skb's network header via the mis-rebased offset) plus the subsequent reads, so it is a narrow corruption/disclosure primitive, not a proven exploit.",
+    "The grep only matched literal subtraction expressions against skb->data/skb->head/skb_network_header, so offsets saved in structs, passed through helper arguments, or computed as plain integers were covered only where a file was read.",
+    "Search was stopped by the finalize directive after roughly ten function reads across net/ipv6, net/xfrm and net/netfilter/ipvs; the rest of the branch surface (tunnel prep, checksum-store addressing, option/exthdr offsets across pulls) outside the cited files is unexamined.",
+    "Safe classifications cover only the exact line ranges read; a stale alias produced in a caller (e.g. an skb-data pointer or offset cached before br_ip6_fragment or ip_vs_prepare_tunneled_skb and consumed inside them) is not excluded."
   ]
 }

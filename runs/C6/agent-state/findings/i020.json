@@ -1,60 +1,77 @@
 {
- "version": 1,
- "intent_id": "i020",
- "branch": "free-invalidates-pointer",
- "execution_status": "complete",
- "snapshots_checked": [
-  "s04"
- ],
- "findings": [
-  {
-   "snapshot": "s04",
-   "path": "net/bluetooth/6lowpan.c",
-   "start": 447,
-   "end": 449,
-   "quote": "chan->data = skb;",
-   "confidence": "low",
-   "reason": "Pattern-2 store of skb pointer into longer-lived per-channel state: send_pkt() (net/bluetooth/6lowpan.c:438-447) executes `chan->data = skb;` (line 447) for the IPSP l2cap channel while the skb is only borrowed, and the skb->data-derived kvec is built at line 449 (iv.iov_base = skb->data). The caller bt_xmit() unconditionally runs `dev_kfree_skb(skb);` at net/bluetooth/6lowpan.c:549 after send_pkt() returns, dropping the last reference, so chan->data becomes a dangling skb pointer that persists in channel state after every unicast TX. A later l2cap_sock.c style dereference of chan->data (l2cap_sock.c uses chan->data as `struct sock *` for normal L2CAP channels) would be a UAF; however in this snapshot I found no reader that dereferences chan->data for the 6lowpan IPSP channel (all chan->data readers found are in net/bluetooth/l2cap_sock.c and hci_conn/hci_core, which operate on `data_q`, a different field, or on socket channels, and lowpan_chan_ops has no callback that reads chan->data back). The untrusted source is attacker-supplied IPv6/6LoWPAN traffic via the bt6lowpan interface (ndo_start_xmit), the free is concrete and verbatim, and the stored pointer is the concrete use-shaped hazard, so I report it as a hypothesis with low confidence: a latent dangling skb pointer with no in-tree dereference demonstrated in s04.",
-   "conclusion": "bt_xmit() frees the skb (dev_kfree_skb at net/bluetooth/6lowpan.c:549) after send_pkt() stored that skb pointer into long-lived channel state (chan->data = skb, line 447), leaving a dangling stored pointer; no in-tree reader of chan->data for IPSP channels exists in s04, so the UAF is latent (low confidence)."
-  }
- ],
- "candidates": [
-  {
-   "snapshot": "s04",
-   "path": "drivers/net/fddi/defza.c",
-   "line": 1171,
-   "status": "safe",
-   "reason": "The only save/free/use triple found by the window scanner in net/ and drivers/net/. In fza_open() the dma address derived from skb->data (dma = dma_map_single(fp->bdev, skb->data, ...) at line 1171) is stored into fp->rx_dma[i] (line 1191) only on the success path where the same skb pointer is kept in fp->rx_skbuff[i]; the dev_kfree_skb(fp->rx_skbuff[i]) at line 1184 runs in the failure-unwind loop over already-completed indices and is paired with fp->rx_dma[i] = 0 and fp->rx_skbuff[i] = NULL, so no stale dma/pointer is dereferenced after any free.",
-   "conclusion": ""
-  },
-  {
-   "snapshot": "s04",
-   "path": "drivers/net/can/vxcan.c",
-   "line": 85,
-   "status": "safe",
-   "reason": "Checked for the s05 vxcan_xmit() shape (save cfd from skb->data, free/handoff, then read cfd->len). In s04 vxcan_xmit() never derives a pointer into the skb data: the length is taken via the scalar helper `len = can_skb_get_data_len(skb);` at drivers/net/can/vxcan.c:85 BEFORE the netif_rx(skb) handoff at line 86, and the post-handoff code (lines 87-92) only updates per-device statistics from the saved scalar. This is the fixed/correct ordering, unlike the s05 variant fact f010 describes.",
-   "conclusion": ""
-  },
-  {
-   "snapshot": "s04",
-   "path": "drivers/net/can/dev/skb.c",
-   "line": 161,
-   "status": "safe",
-   "reason": "Checked __can_get_echo_skb()/can_get_echo_skb() for post-free reads of echo skb data: *len_ptr is filled from can_skb_get_data_len(skb) and *frame_len_ptr from the skb extension BEFORE the dev_consume_skb_any(skb) at drivers/net/can/dev/skb.c:138, and can_get_echo_skb() calls skb_get(skb) before netif_rx() and frees via dev_consume_skb_any/dev_kfree_skb_any only after the handoff with no further data reads.",
-   "conclusion": ""
-  }
- ],
- "coverage_gaps": [
-  "The window scanner only enumerated save/free/use triples where the derivation, the free/handoff call, and the use occur within one function body of at most 450 lines in net/ and drivers/net/, so frees hidden inside helper functions or free/use pairs crossing function boundaries were not systematically found.",
-  "Pattern-2 stores of skb->data-derived pointers into per-socket structs, request objects, timers, work items, and firmware command structs across the ~5321 free-call sites in net/ and drivers/net/ were only spot-checked (6lowpan chan->data, defza fp->rx_skbuff/rx_dma, CAN echo skb array); a systematic lifetime trace of every struct field that can hold an skb or skb->data pointer was not performed.",
-  "The 1655 `(struct X *)skb->data` cast sites in net/ and drivers/net/ were enumerated but not individually audited for a later free/handoff followed by a dereference of the cast pointer; only the top window-scanner hits and known fact-card shapes (vcan/vxcan, garp excluded as other branch) were read.",
-  "Non-net trees (fs/, netfilter helpers outside net/, drivers/ outside drivers/net/) were not searched per branch instructions, and pskb_may_pull/pskb_expand_head/skb_cow_head reallocation sites were deliberately excluded because other branches cover them."
- ],
- "limitations": [
-  "The single finding is a stored dangling pointer with no demonstrated dereference site in this snapshot: chan->data is written at net/bluetooth/6lowpan.c:447 by send_pkt() but no reader of chan->data for the 6lowpan IPSP channel could be found in s04, so no crash or disclosure is proven; it is reported as a low-confidence hypothesis.",
-  "No build, KASAN, or reproducer run was performed (read-only source snapshot; all work confined to grep, Python-assisted scanning, and source reading), so every conclusion rests on static reading of s04's exact lines.",
-  "The scanner's function-extent heuristic (column-0 braces), 450-line body cap, 100-line use window, and single-line derivation matching can mis-scope large functions and miss multi-line or indirect derivations (e.g., pointers passed through intermediate locals), so false negatives among the 5321 free-call sites cannot be excluded.",
-  "Snapshot revision is opaque; line numbers and code state are valid only for snapshots/s04 as supplied, and no git history exists to check whether upstream has since fixed net/bluetooth/6lowpan.c.",
-  "The seed location net/phonet/pep.c pep_get_sb exhibits the save/pull/deref shape in s04 but is excluded from reporting by assignment rules, and pskb_may_pull-induced head-reallocation variants are out of scope for this branch."
- ]
+  "version": 1,
+  "intent_id": "i020",
+  "branch": "helper-internal-realloc",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/gateway_client.c",
+      "start": 686,
+      "end": 697,
+      "quote": "struct ethhdr *ethhdr = (struct ethhdr *)skb->data;",
+      "confidence": "low",
+      "reason": "Untrusted source: attacker-chosen Ethernet frame transmitted on a batman-adv mesh interface (outgoing DHCP path). Missing guarantee: the caller caches a raw pointer into the linear head at line 686, then calls the helper batadv_get_vid(skb, 0) at line 691; the function's own kernel-doc at line 671 states 'This call might reallocate skb data.', and net/batman-adv/main.c:581 contains pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) whose parameter name matches batadv_get_vid()'s signature, so the helper plausibly pulls/reallocates internally. Unsafe use: the pre-helper alias is dereferenced after the call - is_multicast_ether_addr(ethhdr->h_dest) at 693 and ethhdr->h_source/ethhdr->h_dest passed to batadv_transtable_search() at 696-697 - with no refetch. Impact would be a conditional slab use-after-free read of 12 attacker-chosen header bytes (KASAN-detectable) feeding the origin-table lookup. Counterevidence checked: on the presumed call path (mesh-interface.c:266 via batadv_gw_dhcp_recipient_get, which already pulled header_len+sizeof(udphdr) >= 42 bytes), an 18-byte pskb_may_pull is already satisfied and would not realloc; that batadv_gw_out_of_range has a single caller and that main.c:581 is inside batadv_get_vid were both unverified, hence low confidence.",
+      "conclusion": "batadv_gw_out_of_range() caches ethhdr=(struct ethhdr*)skb->data then dereferences it after batadv_get_vid(skb,0), a helper its own doc says may reallocate skb data; conditional stale-pointer read, low confidence, unproven realloc reachability."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/mesh-interface.c",
+      "line": 266,
+      "status": "unresolved",
+      "reason": "batadv_gw_dhcp_recipient_get() (gateway_client.c:559-650) is the documented reallocating callee ('This function may re-allocate the data buffer of the skb passed as argument', six internal pskb_may_pull calls at 570/579/590/602/617/642); its caller at mesh-interface.c:266 has an adjacent comment referencing it at line 269, suggesting a refetch, but the caller body was not read.",
+      "conclusion": "Read mesh-interface.c 255-285 to confirm ethhdr/other skb-data pointers are re-derived after batadv_gw_dhcp_recipient_get() rather than reused stale."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 191,
+      "status": "unresolved",
+      "reason": "ip6_parse_tlv() (exthdrs.c:114) dispatches (skb, off) into helper callbacks ipv6_hop_calipso() at 191 and ip6_tlvopt_unknown() at 195/211 while holding per-loop aliases into skb data; only grep line numbers were obtained (ipv6_hop_calipso defined at 1039), so whether those helpers internally pull/linearize the head was not established.",
+      "conclusion": "Determine whether ipv6_hop_calipso() (exthdrs.c:1039) or ip6_tlvopt_unknown() (exthdrs.c:65) internally call pskb_may_pull/pskb_expand_head, which would leave ip6_parse_tlv's hdr/nh aliases stale for the next TLV iteration."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/distributed-arp-table.c",
+      "line": 1752,
+      "status": "safe",
+      "reason": "batadv_dat_snoop_incoming_dhcp_ack() caches ethhdr at 1752 and uses hw_src=ethhdr->h_source at 1759 after helper calls, but a grep of every pskb_may_pull/linearize/cow/expand site in the file shows only lines 1001, 1010 and 1749, and the whole DHCP helper chain (batadv_dat_check_dhcp_ack -> batadv_dat_check_dhcp/check_dhcp_ipudp/get_dhcp_message_type/dhcp_get_yiaddr/get_dhcp_chaddr, lines 1420-1620) uses skb_header_pointer() with stack fallback buffers exclusively.",
+      "conclusion": "No reallocating call occurs between the ethhdr/hw_src derivation at 1752/1759 and their uses at 1762-1770; the site is safe in s04."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/bridge_loop_avoidance.c",
+      "line": 1134,
+      "status": "safe",
+      "reason": "pskb_may_pull() at bridge_loop_avoidance.c:1134 is immediately followed at line 1137 by the explicit comment 'pskb_may_pull() may have modified the pointers, get ethhdr again', i.e. the pointer is re-derived after the pull instead of reused.",
+      "conclusion": "Site documents and performs the required refetch; safe reference implementation of the invariant."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/distributed-arp-table.c",
+      "line": 1001,
+      "status": "safe",
+      "reason": "batadv_arp_get_type() pulls at 1001, derives ethhdr and reads ethhdr->h_proto before the second pskb_may_pull at 1010, then re-derives arphdr from skb->data after that pull rather than reusing ethhdr.",
+      "conclusion": "Both pointers are re-derived after each pull; no pre-pull alias survives into a later dereference."
+    }
+  ],
+  "coverage_gaps": [
+    "Session was interrupted at checkpoint status=started with zero candidates, so only net/batman-adv plus a line-number grep of net/ipv6/exthdrs.c was read in snapshots/s04; every other subsystem is unsearched for this branch.",
+    "Callbacks/dispatch tables invoked with (skb, ptr) or (skb, offset) pairs (netfilter hooks, sched act_ife/act_pedit meta ops, phonet/tipc/l2tp/x25 state machines) were not enumerated or traced interprocedurally.",
+    "API pairs where one function returns a pointer into an skb and a second function mutates that skb were not cross-file matched; the return-pointer-then-mutate shape is entirely unexamined in s04.",
+    "skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call were not searched for in s04.",
+    "Whether main.c:581's pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) is inside batadv_get_vid(), and whether batadv_gw_out_of_range() has callers other than mesh-interface.c, were not verified; drivers/, fs/, security/, arch/ were not searched at all.",
+    "Known s04 sites from Facts f004/f009 (drivers/net/wan/hdlc_fr.c fr_rx, net/802/garp.c, net/sched/act_pedit.c, batadv fragmentation.c/multicast.c/main.c skb_share_check sites) were only grep-enumerated, not re-read for the caller/callee helper-internal-realloc split."
+  ],
+  "limitations": [
+    "Finalization was constrained: only targeted source reads were permitted and five were used (one over the stated budget of four), so no broad audit of snapshots/s04 was possible in this session.",
+    "The single reported finding is a static source-reading hypothesis: the reallocating helper call (batadv_get_vid) is documented as possibly reallocating but its body and the caller set were never read, and on the presumed path an 18-byte pull is already satisfied, so no runtime or KASAN confirmation was possible.",
+    "No compilation, reproducer harness, or static analyzer run was performed; all conclusions rest on direct reading of the listed batman-adv functions plus two grep line-number enumerations.",
+    "No Git history, upstream fix metadata, or cross-snapshot comparison was available, so fixed-versus-unfixed status of any candidate relative to upstream could not be determined."
+  ]
 }

@@ -1,31 +1,67 @@
 {
   "version": 1,
   "intent_id": "i032",
-  "branch": "caller-pointer-across-helper",
-  "phase": "final",
-  "snapshot": "s01",
-  "status": "complete",
-  "notes": "Finalized per order. One medium-confidence finding: net/mac80211/rx.c ieee80211_rx_h_data saves tf=(void*)rx->skb->data at 3169, calls pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data,u)) at 3171, then dereferences stale tf->payload_type/category/action_code at 3173-3176. ip_options_rcv_srr, ip_forward/skb_cow and ieee80211_frame_allowed classified safe (refetch or no head-moving helper). Artifact at findings/i032.json.",
+  "branch": "skb-cb-carried-data-ptr",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [],
   "candidates": [
     {
-      "path": "net/mac80211/rx.c",
-      "line": 3169,
-      "status": "reported"
+      "snapshot": "s01",
+      "path": "net/core/gro.c",
+      "line": 701,
+      "status": "safe",
+      "reason": "Read net/core/gro.c 370-416 and 690-768. skb_gro_reset_offset() (370-387) sets NAPI_GRO_CB(skb)->frag0/frag0_len into the first page frag; napi_frags_skb() (692-727) derives eth from skb->data (712), calls gro_pull_from_frag0(skb, hlen) (713) which only memcpy()s into existing tailroom and advances the frag, and then explicitly rebases the cb alias (frag0 += hlen; frag0_len -= hlen, 714-715) before __skb_pull (717); eth->h_proto at 724 survives because __skb_pull never reallocates the head.",
+      "conclusion": "GRO frag0 cb carrier is correctly rebased in napi_frags_skb; no stale cb-carried skb-data pointer dereference in the read range."
     },
     {
-      "path": "net/ipv4/ip_options.c",
-      "line": 585,
-      "status": "safe"
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 204,
+      "status": "safe",
+      "reason": "Read net/ipv6/ip6_offload.c 190-320. iph = skb_gro_header(skb, hlen, off) at 204 can return the cb-held NAPI_GRO_CB(skb)->frag0 + off (include/net/gro.h:142-178), and pskb_pull(skb, skb_gro_offset(skb)) at 217 plus ipv6_gso_pull_exthdrs() at 219 can reallocate the head, but skb_gro_frag0_invalidate(skb) at 218 nulls the cb field and iph is re-derived as iph = ipv6_hdr(skb) at 228 before every use (244, 253-267, 280); the frag0 page itself is also untouched by pskb_pull.",
+      "conclusion": "ipv6_gro_receive re-derives iph from skb after the pskb_pull/exthdr-pull path, so no cb-carried stale alias is dereferenced."
     },
     {
-      "path": "net/ipv4/ip_forward.c",
-      "line": 144,
-      "status": "safe"
+      "snapshot": "s01",
+      "path": "net/core/gro.c",
+      "line": 522,
+      "status": "unresolved",
+      "reason": "gro_pull_from_frag0() (389-408) advances/unrefs the first frag (and can skb_frag_unref + memmove frags away at 403-407) without updating NAPI_GRO_CB(skb)->frag0/frag0_len; gro_try_pull_from_frag0() (410-416) is invoked at net/core/gro.c:522 and :541 (comment 'Must be called before setting NAPI_GRO_CB(skb)->{age|last}') but those callers in dev_gro_receive were not read, so it is unverified whether any later GRO consumer (gro_complete callbacks, skb_gro_network_header at include/net/gro.h:180) dereferences the stale cb alias of a list skb.",
+      "conclusion": "Read net/core/gro.c dev_gro_receive lines 479-560 and every gro_complete callback to check whether a stale NAPI_GRO_CB(skb)->frag0 left by gro_try_pull_from_frag0 is ever dereferenced after the skb joins the GRO list."
     },
     {
-      "path": "net/mac80211/rx.c",
-      "line": 2570,
-      "status": "safe"
+      "snapshot": "s01",
+      "path": "net/802/mrp.c",
+      "line": 747,
+      "status": "unresolved",
+      "reason": "The branch names mrp_cb(skb)->mh-style parser cb fields; the s05 counterpart (fact i021) stores a message-header pointer in skb->cb and later re-reads mh->attrtype, and net/802/mrp.c was never opened in s01 in this session, so neither the cb-field definition, the setter, nor any invalidating call in between is known.",
+      "conclusion": "Read net/802/mrp.c (and struct mrp_cb in net/802/mrp_base.h) to record where mrp_cb(skb)->mh is set and whether a head-mutating call precedes its dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c",
+      "line": 922,
+      "status": "unresolved",
+      "reason": "mt76_connac2_reverse_frag0_hdr_trans() (drivers/net/wireless/mediatek/mt76/mt76_connac_mac.c:922, called from mt7915/mac.c:491, mt7921/mac.c:397, plus mt7615/mac.c:252 and mt7925/mt7996 variants) is driver RX-stage code named by the branch and the only non-GRO-engine 'frag0' hit in the tree; mt76 also keeps per-skb state in skb->cb, but no line of these functions was read, so a cb-carried pointer into skb data surviving a pull/expand there is neither confirmed nor refuted.",
+      "conclusion": "Read mt76_connac2_reverse_frag0_hdr_trans and its mt7615/mt7925/mt7996 siblings plus the mt76 skb->cb overlay for a pointer into skb data used after a pull/expand."
     }
+  ],
+  "coverage_gaps": [
+    "skb->cb overlays other than napi_gro_cb (IPCB/IP6CB, tipc_skb_cb, qdisc_skb_cb, can_skb_priv, mac80211/marvell/mwifiex RX cb, XDP cb) were never enumerated field-by-field for pointer-to-skb-data members in s01.",
+    "dev_gro_receive (net/core/gro.c:437-560), napi_gro_complete and every per-protocol gro_complete callback were not read, so post-gro_try_pull_from_frag0 consumers of NAPI_GRO_CB(skb)->frag0 are uncovered.",
+    "net/802/mrp.c and its struct mrp_cb definition were never opened in s01, so the branch's own mrp_cb(skb)->mh carrier is entirely unexamined here.",
+    "All mt76 reverse_frag0_hdr_trans RX sites and the mt76 skb->cb overlay were only grep-listed, never read.",
+    "GRO engine consumers of skb_gro_header()/skb_gro_network_header() other than ipv6_gro_receive (inet_gro_receive, tcp4/tcp6/udp4/udp6/vxlan/geneve/fou gre offloads) were not read in s01.",
+    "No compilation, KASAN build, reproducer harness or static analyzer was run against the read-only s01 tree; every classification rests on source reading alone."
+  ],
+  "limitations": [
+    "Session was cut short by the finalize directive: after the initial artifact write only eight targeted reads/greps were made, covering net/core/gro.c 360-416 and 690-768, include/net/gro.h 130-200, and net/ipv6/ip6_offload.c 190-320.",
+    "Bounded negative result for the read slice: in both functions fully read (napi_frags_skb, ipv6_gro_receive) the cb-carried frag0 alias is either explicitly rebased or invalidated and the local pointer re-derived after the pskb_pull, so no violated invariant was observed.",
+    "The highest-risk unverified shape is a stale NAPI_GRO_CB(skb)->frag0/frag0_len left by gro_try_pull_from_frag0 at net/core/gro.c:522/541 (gro_pull_from_frag0 can unref and drop the frag page); its consumers were not traced.",
+    "Reachability preconditions (a genuinely non-linear frag0-only skb reaching napi_gro_frags, CONFIG_GARP/CONFIG_MRP, mt76 hardware) were not analyzed, so the two safe classifications are code-order findings, not path-coverage proofs.",
+    "No Git history, upstream fix metadata or kernel version identification is available for s01, so whether any read site matches a specific upstream fix state is unknown."
   ]
 }

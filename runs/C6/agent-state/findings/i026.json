@@ -1,69 +1,164 @@
 {
   "version": 1,
   "intent_id": "i026",
-  "branch": "header-accessor-no-linearize",
+  "branch": "shinfo-frags-stale-alias",
   "execution_status": "complete",
   "snapshots_checked": [
     "s05"
   ],
-  "findings": [
-    {
-      "snapshot": "s05",
-      "path": "net/ncsi/ncsi-rsp.c",
-      "start": 1113,
-      "end": 1155,
-      "quote": "hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb);",
-      "confidence": "medium",
-      "reason": "Untrusted source: ncsi_rcv_rsp() is the packet_type handler registered by dev_add_pack() for ETH_P_NCSI (net/ncsi/ncsi-manage.c:1737-1740), so any received frame with ethertype 0x88F8 reaches it after eth_type_trans() has only pulled ETH_HLEN and set the network header to skb->data. Violated invariant: hdr = (struct ncsi_pkt_hdr *)skb_network_header(skb) at ncsi-rsp.c:1113 is dereferenced at :1114 (hdr->type == NCSI_PKT_AEN), :1119 (handler lookup), :1137 (netdev_err of hdr->type) and :1143 (nr = &ndp->requests[hdr->id], an attacker-controlled array index into NCSI_RESERVED_REQUEST_PRI slots) with no pskb_may_pull()/skb_linearize()/skb_headlen()/skb_is_nonlinear() guard anywhere in the function (read lines 1095-1164) or in ncsi_validate_rsp_pkt() (net/ncsi/ncsi-rsp.c:25-50, h->common.revision at :35, ntohs(h->common.length) at :40, h->code/h->reason at :47-48, all via skb_network_header(nr->rsp) at :33). Unsafe use: for the handler whose table payload is -1 the code takes payload = ntohs(hdr->length) (ncsi-rsp.c:1152-1154) directly from the packet and passes it to ncsi_validate_rsp_pkt(), so the attacker's length field drives reads relative to the network-header pointer. Impact: if the skb is non-linear (frag/fraglist/GRO scatter-gather) with the NCSI header bytes outside the linear head, these dereferences read past skb_headlen() into frag memory or stale head bytes \u2014 an out-of-bounds read / crash, remotely reachable by frame injection. Counterevidence checked: greps over net/ncsi/*.c found no pskb_may_pull/skb_linearize/skb_headlen/skb_is_nonlinear in any of the returned hits; the reads occur before any pull could run; ndp->requests is indexed by hdr->id without bounds check (mitigated only by the array being sized to accept the u8 id); no confirmation exists that a specific NCSI-capable driver hands frag-backed skbs to this handler, so exploitability is plausible but unproven (hence medium).",
-      "conclusion": "ncsi_rcv_rsp, the ETH_P_NCSI packet_type handler, dereferences skb_network_header()-derived hdr->type/id/length (and feeds hdr->length into payload) with no pskb_may_pull or headlen guard, so a crafted non-linear 0x88F8 frame is read past skb_headlen (remote OOB read)."
-    },
-    {
-      "snapshot": "s05",
-      "path": "net/ncsi/ncsi-aen.c",
-      "start": 215,
-      "end": 229,
-      "quote": "h = (struct ncsi_aen_pkt_hdr *)skb_network_header(skb);",
-      "confidence": "medium",
-      "reason": "Untrusted source: ncsi_rcv_rsp() forwards AEN frames to ncsi_aen_handler() (ncsi-rsp.c:1114-1115) on the same receive path (dev_add_pack of ETH_P_NCSI, ncsi-manage.c:1740). Violated invariant: h = (struct ncsi_aen_pkt_hdr *)skb_network_header(skb) at ncsi-aen.c:215 is dereferenced at :217 (ncsi_aen_handlers[i].type == h->type), :225 and :233 (h->type in log messages) and passed to ncsi_validate_aen_pkt(h, nah->payload) at :229 with no linearization on the path. Unsafe use: ncsi_validate_aen_pkt() (ncsi-aen.c:19-44) reads h->common.revision (:25), ntohs(h->common.length) (:27), and then pchecksum = (__be32 *)((void *)(h + 1) + payload - 4) at :34 with ntohl(*pchecksum) at :35 and ncsi_calculate_checksum((unsigned char *)h, sizeof(*h) + payload - 4) at :38-39, i.e. payload-relative reads of a header pointer with no guarantee those bytes are in the linear area. Impact: a non-linear NCSI AEN frame (frag/fraglist) makes these reads go past skb_headlen() into frag memory \u2014 OOB read/crash, reachable by remote frame injection on the NC-SI channel. Counterevidence checked: no pskb_may_pull/skb_linearize/headlen guard appears in ncsi_aen_handler (208-245) or ncsi_validate_aen_pkt (19-44) as read; the length-vs-payload equality at :27 only ties payload to the handler table value, but the bytes at h+1+payload-4 may still lie beyond the linear head; no NCSI-capable driver was traced to prove a non-linear skb is actually delivered (hence medium).",
-      "conclusion": "ncsi_aen_handler dereferences skb_network_header()-derived h->type and ncsi_validate_aen_pkt reads pchecksum at (h+1)+payload-4 with no linearization, so a non-linear NCSI AEN frame is read beyond the skb linear area."
-    }
-  ],
+  "findings": [],
   "candidates": [
     {
       "snapshot": "s05",
-      "path": "net/ncsi/ncsi-rsp.c",
-      "line": 104,
-      "status": "reported",
-      "reason": "ncsi_rsp_handler_sp() reads rsp = (struct ncsi_rsp_pkt *)skb_network_header(nr->rsp) at :104 and dereferences rsp->rsp.common.channel at :105/:111; nr->rsp is the same receive skb stored by ncsi_rcv_rsp at :1149, and the identical missing-linearization invariant applies (same finding mechanism as ncsi-rsp.c:1113).",
-      "conclusion": "Covered by the reported ncsi_rcv_rsp finding: the response handlers read channel/length fields through skb_network_header(nr->rsp) on the same unguarded skb."
+      "path": "net/sctp/offload.c",
+      "line": 44,
+      "status": "safe",
+      "reason": "sctp_gso_segment() pulls at line 46 (pskb_may_pull(skb, sizeof(*sh))) BEFORE struct skb_shared_info *pinfo = skb_shinfo(skb) at line 53; every pinfo->gso_segs write and the skb_walk_frags loop uses a post-pull shinfo, and sh is re-derived per segment.",
+      "conclusion": "pinfo is derived after the pskb_may_pull(), so the gso_segs writes at 54-61 are not through a stale shinfo alias; safe."
     },
     {
       "snapshot": "s05",
-      "path": "net/ncsi/ncsi-rsp.c",
-      "line": 52,
-      "status": "unresolved",
-      "reason": "ncsi_validate_rsp_pkt() lines 25-50 were read and show h->common.revision/length and h->code/h->reason dereferences, but the function's tail (~lines 50-64) containing the pchecksum = (__be32 *)((void *)(h + 1) + payload - 4) style checksum read was not captured verbatim, so the exact line numbers and text of the attacker-length-driven checksum dereference in the RSP path remain unread.",
-      "conclusion": "Follow up: read net/ncsi/ncsi-rsp.c lines 50-64 to capture verbatim the pchecksum dereference that uses the attacker-controlled payload (hdr->length) and confirm it reads bytes possibly outside the linear head."
+      "path": "drivers/staging/unisys/visornic/visornic_main.c",
+      "line": 255,
+      "status": "safe",
+      "reason": "visor_copy_fragsinfo_from_skb() re-reads numfrags = skb_shinfo(skb)->nr_frags immediately after skb_linearize(skb) at line 259 and re-reads skb_shinfo(skb)->frags[frag]/->frag_list fresh in the loops; only the scalar numfrags was cached and it is refreshed.",
+      "conclusion": "numfrags is refreshed right after skb_linearize() and all frag/frag_list accesses are re-derived, so no stale shinfo alias survives."
     },
     {
       "snapshot": "s05",
-      "path": "net/ncsi/ncsi-rsp.c",
-      "line": 825,
-      "status": "unresolved",
-      "reason": "The grep enumeration shows ~40 further skb_network_header(nr->rsp)/nr->cmd casts in the ncsi_rsp_handlers table functions (ncsi-rsp.c:129-825, e.g. ncsi_rsp_handler_gp at :825 which copies variable-length parameter data). Only the entry function, ncsi_validate_rsp_pkt, and the SP handler were read; the deep per-handler payload copies were not individually audited, though they operate on the same skb and share the missing pull.",
-      "conclusion": "Follow up: read the remaining ncsi_rsp_handlers table bodies (ncsi-rsp.c:129-1080) for variable-length payload copies from skb_network_header(nr->rsp) that use attacker hdr->length and can exceed skb_headlen."
+      "path": "drivers/staging/octeon/ethernet-tx.c",
+      "line": 202,
+      "status": "safe",
+      "reason": "cvm_oct xmit only tests skb_shinfo(skb)->nr_frags > 5 and, after __skb_linearize(skb) at line 202, re-reads skb_shinfo(skb)->nr_frags before building the frag loop; struct skb_frag_struct *fs = skb_shinfo(skb)->frags + i is derived inside the post-linearize loop.",
+      "conclusion": "The fs frag descriptor is derived inside the loop after __skb_linearize(), so no cached frag alias is dereferenced post-linearize."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/skbuff.c",
+      "line": 1932,
+      "status": "safe",
+      "reason": "In __pskb_pull_tail() the frag_list pointer is taken as struct sk_buff *list = skb_shinfo(skb)->frag_list at 1964, i.e. after the pskb_expand_head() at 1932, and the freeing loop at 1998-2005 refetches skb_shinfo(skb)->frag_list every iteration.",
+      "conclusion": "No stale shinfo/frag_list alias: the alias is derived after pskb_expand_head and re-derived inside the free loop."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/skbuff.c",
+      "line": 3642,
+      "status": "safe",
+      "reason": "In skb_segment() the cached frag/list_skb/nfrags aliases point into head_skb and the original list_skb; pskb_trim(nskb), skb_cow_head(nskb) and __skb_linearize(nskb) all act on the freshly cloned nskb, and nskb_frag = skb_shinfo(nskb)->frags is derived after skb_cow_head.",
+      "conclusion": "GSO segmentation is safe: every head-mutating call targets the new nskb while cached frag aliases reference the untouched head_skb/list_skb."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/skbuff.c",
+      "line": 5499,
+      "status": "safe",
+      "reason": "pskb_carve_inside_nonlinear() reads nr_frags as a scalar copy, allocates a new data buffer, memcpy()s the old shinfo into it, and loops re-reading skb_shinfo(skb)->frags[i] fresh; shinfo points at the new allocation and pskb_carve_frag_list mutates only the other skb (list).",
+      "conclusion": "pskb_carve path keeps its shinfo alias inside the newly allocated head, so no stale alias survives skb_release_data()."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/filter.c",
+      "line": 2840,
+      "status": "safe",
+      "reason": "bpf_skb_proto_4_to_6() calls skb_cow(skb, len_diff) at 2840 first and only then derives struct skb_shared_info *shinfo = skb_shinfo(skb) inside the skb_is_gso() block at 2848.",
+      "conclusion": "shinfo is derived after skb_cow(), so the gso_type/gso_segs writes at 2854+ are not through a stale alias."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/esp4.c",
+      "line": 714,
+      "status": "safe",
+      "reason": "esp_input() pulls at 714 first, then reads nfrags = skb_shinfo(skb)->nr_frags at 728 (after the pull); nfrags is a scalar int copy, not a pointer, and skb_cow_data() output is used via skb_to_sgvec on the fresh skb.",
+      "conclusion": "Only a scalar frag count is carried across the pull; no shinfo pointer alias survives a head mutation."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/esp6.c",
+      "line": 609,
+      "status": "safe",
+      "reason": "esp6_input() mirrors esp4: pskb_may_pull at 609 precedes nfrags = skb_shinfo(skb)->nr_frags, and nfrags is an int; the skb_cow_data() branch returns a fresh count.",
+      "conclusion": "Scalar-only frag count usage; no cached shinfo/frag pointer is dereferenced after the pull or the cow."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/tcp_offload.c",
+      "line": 74,
+      "status": "safe",
+      "reason": "tcp_gso_segment() does pskb_may_pull(skb, thlen) at 74 before mss = skb_shinfo(skb)->gso_size at 80; mss is an unsigned int copy and all later skb_shinfo() accesses are fresh.",
+      "conclusion": "mss is a value copy taken after the pull; no shinfo alias is held across a head-mutating call."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/ip_tunnel_core.c",
+      "line": 91,
+      "status": "safe",
+      "reason": "__iptunnel_pull_header() pulls hdr_len at 91 and ETH_HLEN at 99 before eh = (struct ethhdr *)skb->data at 103; no shinfo/frag alias is cached across the pulls.",
+      "conclusion": "Tunnel decap re-derives every pointer after the pulls; nothing from the shinfo/frags region is cached."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/caif/cfpkt_skbuff.c",
+      "line": 197,
+      "status": "safe",
+      "reason": "cfpkt_add_body() passes &lastskb to skb_cow_data() as an out-parameter and then uses the returned lastskb with pskb_put(skb, lastskb, len), which is exactly the documented API contract.",
+      "conclusion": "lastskb is produced by skb_cow_data itself, so it cannot be stale; usage matches pskb_put() semantics."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/wireless/ath/ath10k/htt_rx.c",
+      "line": 1919,
+      "status": "safe",
+      "reason": "ath10k_unchain_msdu() calls pskb_expand_head(first, 0, space, GFP_ATOMIC) and afterwards only reuses the struct sk_buff *first (a stable object pointer) with skb_put()/skb_copy_from_linear_data(); no pointer into head data or shinfo is cached.",
+      "conclusion": "Only the skb object pointer survives pskb_expand_head; no data or shinfo alias is dereferenced afterwards."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/freescale/gianfar.c",
+      "line": 2375,
+      "status": "safe",
+      "reason": "skb_realloc_headroom() at 2375 swaps skb to skb_new before nr_frags = skb_shinfo(skb)->nr_frags at 2392 and the later frag loop, so all shinfo reads use the new head; nr_frags is also a scalar.",
+      "conclusion": "The frag count is taken from the re-allocated skb after skb_realloc_headroom(), so no stale alias exists."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/sun/niu.c",
+      "line": 6640,
+      "status": "safe",
+      "reason": "niu_start_xmit() replaces skb via skb_realloc_headroom() at 6640 and only then reads ehdr = skb->data and nfg = skb_shinfo(skb)->nr_frags; the frag loop re-reads skb_shinfo(skb)->frags[i] each iteration.",
+      "conclusion": "All shinfo/frag accesses occur on the post-realloc skb; nothing is cached across skb_realloc_headroom()."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/via/via-velocity.c",
+      "line": 2529,
+      "status": "safe",
+      "reason": "velocity_xmit() tests skb_shinfo(skb)->nr_frags > 6 && __skb_linearize(skb) and afterwards re-reads skb_shinfo(skb)->nr_frags and &skb_shinfo(skb)->frags[i] fresh in the map loop; pktlen and ip_hdr(skb) are also computed after the linearize.",
+      "conclusion": "No cached shinfo pointer survives __skb_linearize(); every frag access is re-derived after it."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c",
+      "line": 2064,
+      "status": "safe",
+      "reason": "Only frag_count, a scalar copy of skb_shinfo(skb)->nr_frags, is used at 2093 after __pskb_pull_tail(skb, delta) at 2064; a stale integer produces at worst a wrong TX descriptor frag count, not a pointer dereference.",
+      "conclusion": "Scalar frag-count reuse only; no shinfo/frag pointer alias is dereferenced after __pskb_pull_tail()."
     }
   ],
   "coverage_gaps": [
-    "The systematic per-file ranking of skb_{network,transport,mac,inner_*}_header dereference sites across net/ and drivers/net/ was never completed: the rg binary in this sandbox is not executable (permission denied), so only net/ncsi was enumerated via grep and read; all other subsystems (ipv6 exthdrs, xfrm, ovs, dsa taggers, pppoe, mctp, 6lowpan, mac802154, ethernet/wireless rx handlers) remain unenumerated for this branch in s05.",
-    "The grep over net/ncsi/*.c for pskb_may_pull|skb_linearize|skb_headlen|skb_is_nonlinear produced no matches in the examined output, but the output was truncated at 60 lines by the ncsi-rsp.c accessor list, so absence of a pull in unread tails of ncsi-rsp.c (lines 825-1094) is inferred from the read ranges and prior facts, not from a complete grep result.",
-    "No NCSI-capable driver (e.g. ftgmac100) was traced to confirm that a non-linear (frag/fraglist/GRO) skb can actually be delivered for ETH_P_NCSI 0x88F8 into ncsi_rcv_rsp in s05."
+    "Scanner only matched direct derivations (x = skb_shinfo(...), x = &s->frags[, x = skb_frag_address()); aliases via skb_frag_page()+page_address(), kmap_atomic(), or macros like skb_walk_frags() were not tracked.",
+    "Only the 131 s05 files with skb_shinfo plus a reallocating helper and the 29 files pairing skb_frag_address/skb_frag_page with such a helper were scanned; derivations where the reallocating call lives in another function were not traced interprocedurally.",
+    "Driver TX frag loops (i40e/iavf/ice/igb/ixgbe, mlx5, tg3, bnx2x, cxgb4, qede, enic, fec, hinic, rocker, myri10ge and the rest of the 131-file list) were only machine-flagged for scalar mss/nr_frags reuse, never individually read for cached skb_frag_t * aliases.",
+    "GRO receive paths (net/core/dev.c gro code, skb_gro_receive, frag_list coalescing in tcp_offload.c/udp_offload.c/gre_offload.c/ip6_offload.c) were enumerated by grep but never read for shinfo/frag_list aliases surviving a head-mutating call.",
+    "Software-checksum paths (net/sched/act_csum.c, net/core/lwt_bpf.c, net/bpf/test_run.c) and net/openvswitch/flow.c were listed by grep but never opened for cached shinfo/frag aliases around skb_linearize/skb_unshare.",
+    "Bluetooth/CAN/NFC/mac802154 receive trees were not searched for this branch at all beyond the file-list pass.",
+    "No compilation, KASAN reproducer or static analyzer (smatch/Coccinelle) was run against the read-only s05 tree, so no candidate was dynamically confirmed or refuted."
   ],
   "limitations": [
-    "Both findings are source-reading hypotheses, not reproductions: no KASAN build, crafted non-linear NCSI frame, compilation, or runtime harness was run, so the read past skb_headlen (or of stale head bytes) is inferred from the accessor dereferences and the absence of any linearization call, not observed.",
-    "Because no pskb_may_pull() runs at all on this path, the concrete failure mode is an out-of-bounds read of the linear head area (bytes past skb_headlen into frags) rather than the seed's pskb_may_pull-induced slab use-after-free; the branch treats both as the same missing-linear-guarantee invariant.",
-    "Triggering requires CONFIG_NET_NCSI, a registered NCSI netdev (ncsi_register_dev -> dev_add_pack at ncsi-manage.c:1740), and an attacker able to inject frames on the NC-SI management side channel (often BMC-internal rather than internet-facing), so remote reachability is narrower than the seed's phonet case.",
-    "Most NIC RX drivers place received L2/L3 headers in the linear head, so a linear NCSI frame is harmless; the bug needs a driver/GRO configuration that puts the 6-16 NCSI header bytes in frags, which was not verified for any driver.",
-    "Line numbers and code state are valid only for snapshots/s05 as supplied; the snapshot revision is opaque, no git history, network access, or cross-snapshot comparison was used, and net/phonet/pep.c pep_get_sb was excluded per the branch rule."
+    "Bounded negative result: one automated same-function scan plus manual reading of 16 sites found no cached shinfo/frag/frag_list pointer dereferenced after a head-mutating call; every flagged reuse was a scalar (mss, nr_frags, nfrags) or a re-derived alias.",
+    "The scanner's brace-counting function splitter on un-preprocessed source can miss cached aliases in mis-segmented functions (multi-line declarations, #ifdef bodies), so the zero-finding result is weak negative evidence only.",
+    "pskb_may_pull/pskb_expand_head only reallocate for non-linear or cloned skbs, so any missed alias would additionally require a crafted non-linear or shared skb reaching that exact path; no reachability analysis of s05 configs or protocols was performed.",
+    "s05's kernel revision and reachable-CONFIG set were not identified, so whether each examined site is the pre-fix or post-fix upstream form could not be determined from this snapshot alone.",
+    "Investigation was curtailed by the finalize directive: the 131-file and 29-file candidate sets were ranked and sampled, not exhaustively read, so a real shinfo/frags stale-alias site outside the 16 manually verified functions cannot be excluded."
   ]
 }

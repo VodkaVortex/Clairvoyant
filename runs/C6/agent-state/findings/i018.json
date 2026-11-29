@@ -1,75 +1,54 @@
 {
   "version": 1,
   "intent_id": "i018",
-  "branch": "free-invalidates-pointer",
+  "branch": "helper-internal-realloc",
   "execution_status": "complete",
-  "snapshots_checked": ["s02"],
+  "snapshots_checked": [
+    "s02"
+  ],
   "findings": [
     {
       "snapshot": "s02",
-      "path": "net/atm/lec.c",
-      "start": 244,
-      "end": 305,
-      "quote": "lec_h = (struct lecdatahdr_8023 *)skb->data;",
-      "confidence": "high",
-      "reason": "lec_start_xmit() saves lec_h = (struct lecdatahdr_8023 *)skb->data at net/atm/lec.c:244. On the short-frame path, when skb->len + skb_tailroom < LEC_MINIMUM_8023_SIZE, skb_copy_expand() at :263 builds a new skb and dev_kfree_skb(skb) at :266 frees the original head, so lec_h is dangling. The stale pointer is then unconditionally dereferenced: dst = lec_h->h_dest at :278 is fed into lec_arp_resolve() at :280, and lec_h->h_dest is printed at :286, :290, :302 (pr_debug only). The free is inside the same function (no helper trace needed), the skb is attacker-influenced data on the LANE netdev TX path (frame length attacker-chosen), and no re-derivation of lec_h from the new skb2 occurs. Counterevidence checked: the non-expanding path (enough tailroom) leaves lec_h valid, and the headroom-expansion path at :227-241 reassigns skb=skb2 before skb_push, so only the skb_copy_expand branch is affected.",
-      "conclusion": "lec_start_xmit() caches lec_h from skb->data at net/atm/lec.c:244, dev_kfree_skb at :266 after skb_copy_expand frees that head, and stale lec_h->h_dest is read at :278/:286/:290/:302 - a slab UAF read (high confidence, needs CONFIG_ATM LANE and a short frame)."
-    },
-    {
-      "snapshot": "s02",
-      "path": "net/bluetooth/6lowpan.c",
-      "start": 965,
-      "end": 987,
-      "quote": "struct sk_buff *skb = chan->data;",
-      "confidence": "medium",
-      "reason": "send_pkt() stores the skb pointer into long-lived l2cap channel state: chan->data = skb at net/bluetooth/6lowpan.c:515 (comment 'Remember the skb so that we can send EAGAIN to the caller if we run out of credits'). bt_xmit() frees that skb via dev_kfree_skb(skb) at :622 (and send_mcast_pkt kfree_skb at :573) without clearing chan->data. The l2cap core then invokes the channel callbacks on remote-driven events: chan->ops->suspend(chan) at net/bluetooth/l2cap_core.c:1270 and :2484 (LE flow-control credit exhaustion) and chan->ops->resume(chan) at :5579 (credits received) and :7414 (encryption change, i.e. attacker-supplied HCI traffic). chan_suspend_cb()/chan_resume_cb() at 6lowpan.c:965-987 reload struct sk_buff *skb = chan->data (:967/:979) and WRITE lowpan_cb(skb)->status = -EAGAIN at :974 / = 0 at :986, i.e. a 4-byte write into skb->cb of the freed skb. IPSP channels are created with chan->mode = L2CAP_MODE_LE_FLOWCTL at 6lowpan.c:743, so the suspend/resume path is exactly the one that stores chan->data. Counterevidence checked: chan->data is never re-derived or cleared anywhere in 6lowpan.c; the only other readers are these two callbacks; the window is per-channel 'last skb sent', so the UAF write only lands when the remote peer triggers suspend/resume/encryption after the freed skb.",
-      "conclusion": "send_pkt() stores skb into chan->data (net/bluetooth/6lowpan.c:515) that bt_xmit() then frees at :622, and remote-driven l2cap suspend/resume callbacks write lowpan_cb(skb)->status at :974/:986 through the dangling chan->data - a latent slab UAF write (medium confidence)."
+      "path": "net/netfilter/nf_conntrack_sip.c",
+      "start": 1516,
+      "end": 1557,
+      "quote": "\tdptr = skb->data + dataoff;\n\tdatalen = skb->len - dataoff;\n\tif (datalen < strlen(\"SIP/2.0 200\"))\n\t\treturn NF_ACCEPT;\n\n\twhile (1) {\n\t\tif (ct_sip_get_header(ct, dptr, 0, datalen,\n\t\t\t\t      SIP_HDR_CONTENT_LENGTH,\n\t\t\t\t      &matchoff, &matchlen) <= 0)\n\t\t\tbreak;\n\n\t\tclen = simple_strtoul(dptr + matchoff, (char **)&end, 10);",
+      "confidence": "low",
+      "reason": "Untrusted source: an attacker-supplied SIP-over-TCP packet on a conntrack helper receive path (sip_help_tcp), with fully attacker-chosen payload, header layout and Content-Length. Missing guarantee: the loop caches dptr = skb->data + dataoff (line 1516) and keeps that alias live across process_sip_msg(skb, ct, protoff, dataoff, &dptr, &msglen) (line 1547), which dispatches into the registered NAT hook table (hooks->msg = nf_nat_sip_target) whose mangle_packet() (nf_nat_sip.c:32-64) internally performs the reallocation: __nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() call skb_make_writable(skb, skb->len) (nf_nat_helper.c:105,159) and enlarge_skb() -> pskb_expand_head(skb, 0, extra - skb_tailroom(skb), GFP_ATOMIC) (nf_nat_helper.c:78), which can move or free the skb head. Unsafe use/state transition under test: after the NAT hook returns, the loop re-uses the caller-side alias at lines 1552-1557 (diff/tdiff/dataoff += msglen; dptr += msglen; datalen = ...) and re-enters ct_sip_get_header(ct, dptr, ...) / simple_strtoul(dptr + matchoff, ...) on the next iteration, i.e. a pre-mangle alias would be dereferenced after the head transition from partially-linear to linear. Counterevidence found by reading both sides: (a) the callee refreshes the alias it is handed - mangle_packet() ends with '*dptr = skb->data + dataoff' after the mangle, and dptr is passed by address all the way down, so the pointer the caller re-advances is the post-realloc one; (b) sip_help_tcp itself runs skb_linearize(skb) at line 1513 before deriving dptr, so the skb is already fully linear and unshared when the mangle helpers run and skb_make_writable performs no copy, leaving pskb_expand_head reachable only when the replacement text is longer than the matched text and tailroom is exhausted; (c) the loop-local 'end' pointer is re-derived from the refreshed dptr each iteration (line 1527) rather than carried across the call. Consequence if a path exists where the hook mangles without updating *dptr: slab use-after-free read of freed head memory. The realloc-inside-the-callee leg is confirmed by direct reading; the stale-alias-in-the-caller leg is contradicted by the *dptr reload, hence low confidence.",
+      "conclusion": "SIP-TCP helper keeps a cached dptr into the skb head alive across a NAT hook that internally mangles via skb_make_writable/pskb_expand_head; the callee's *dptr reload and the pre-loop skb_linearize make a confirmed stale dereference unproven, so reported low-confidence only."
     }
   ],
   "candidates": [
     {
       "snapshot": "s02",
-      "path": "drivers/net/wireless/intel/iwlwifi/mvm/tx.c",
-      "line": 634,
-      "status": "safe",
-      "reason": "In this snapshot's iwl_mvm_tx_tso(), hdr = (struct ieee80211_hdr *)skb->data at :634, skb_gso_segment at :766 and consume_skb(skb) at :771 free the head, but all uses of hdr (ieee80211_get_qos_ctl(hdr) at :645, hdr->frame_control at :653) occur before the segmentation, and the post-free while(next) loop at :777-816 dereferences only tmp-derived pointers (ip_hdr(tmp), ieee80211_get_qos_ctl((void *)tmp->data)). No stale hdr dereference after the free was found in this version.",
-      "conclusion": "iwl_mvm_tx_tso in s02 frees the skb at consume_skb:771 but its post-free loop only uses tmp-derived pointers, so the stale hdr is never dereferenced."
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 1177,
+      "status": "unresolved",
+      "reason": "q931_help() (line 1177) and h245_help() (line 600) loop over get_tpkt_data(skb, protoff, ct, ctinfo, &data, &datalen, &dataoff), which at line 1251 returns skb_header_pointer(skb, dataoff, *datalen, h323_buffer) where h323_buffer is a single static 65536-byte kmalloc buffer shared by both helpers. The decoded TPKT pointer is then passed down through process_q931/process_h245 and the expect_* wrappers into the NAT hook functions (nat_rtp_rtcp, nat_t120, nat_h245, nat_q931, nat_callforwarding in net/ipv4/netfilter/nf_nat_h323.c), which call nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() and therefore skb_make_writable() plus enlarge_skb() -> pskb_expand_head(): a helper-internal reallocation the caller cannot see. The decisive fact - whether the *data handed to those hooks is an alias into skb->data (which pskb_expand_head can free) or the static h323_buffer copy - was not resolved: get_tpkt_data assigns *data = tpkt, but whether skb_header_pointer returned the linear skb->data pointer or the h323_buffer fallback depends on the pull state at that point and was not traced for both the first-TPKT and next-TPKT paths.",
+      "conclusion": "Trace whether get_tpkt_data's skb_header_pointer(skb, dataoff, *datalen, h323_buffer) at nf_conntrack_h323_main.c:1251 can return a pointer into skb->data that then survives the pskb_expand_head inside the nat_* hooks; if yes this is a confirmed helper-internal-realloc UAF."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/can/vcan.c",
-      "line": 86,
-      "status": "safe",
-      "reason": "vcan_tx() saves cfd = (struct canfd_frame *)skb->data at :86, but both cfd->len reads (:94, :108) execute before consume_skb(skb) at :110 and before the can_create_echo_skb/netif_rx_ni handoff in vcan_rx (skb->data read at :71, cfd->len at :75 precede netif_rx_ni at :81). No post-free/post-handoff dereference of the saved pointer exists in this snapshot version (the echo path replaces skb entirely at :118).",
-      "conclusion": "vcan_tx/vcan_rx in s02 read cfd->len only before consume_skb:110 and netif_rx_ni:81, so there is no use-after-free of the saved skb->data pointer."
-    },
-    {
-      "snapshot": "s02",
-      "path": "net/bluetooth/6lowpan.c",
-      "line": 515,
-      "status": "reported",
-      "reason": "Promoted to a finding: chan->data = skb at :515 outlives the dev_kfree_skb at bt_xmit:622 and the suspend/resume callbacks write through the stale pointer at :974/:986.",
-      "conclusion": "See finding 2: stored dangling chan->data written by remote-driven l2cap suspend/resume callbacks."
-    },
-    {
-      "snapshot": "s02",
-      "path": "net/atm/lec.c",
-      "line": 244,
-      "status": "reported",
-      "reason": "Promoted to a finding: lec_h saved at :244, freed at :266, dereferenced at :278/:286/:290/:302.",
-      "conclusion": "See finding 1: lec_start_xmit short-frame path slab-UAF read of stale lec_h."
+      "path": "net/ipv4/netfilter/nf_nat_h323.c",
+      "line": 37,
+      "status": "unresolved",
+      "reason": "set_addr() takes unsigned char **data and calls nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet (reallocation via skb_make_writable + enlarge_skb -> pskb_expand_head) and then explicitly re-derives *data = skb->data + ip_hdrlen(skb) + ... after the mangle, i.e. the callee follows the safe alias-refresh pattern. The hook wrappers set_h225_addr/set_h245_addr and their callers in nf_conntrack_h323_main.c additionally pass TransportAddress *taddr pointers, but those point into the static ASN.1 decode buffers (static Q931 q931 / static MultimediaSystemControlMessage mscm), not into skb memory, so they are not skb aliases. What was not established is whether any caller of the set_*_addr/nat_* hooks in nf_conntrack_h323_main.c caches a raw skb-data pointer across those hook invocations; only the hook call sites, expect_* wrappers and get_tpkt_data were read, not the whole RAS-side process_* family.",
+      "conclusion": "Verify no caller of the set_*_addr/nat_* hooks in nf_conntrack_h323_main.c caches a raw skb-data pointer (rather than a static ASN.1 decode-buffer pointer) across a hook invocation that calls pskb_expand_head."
     }
   ],
   "coverage_gaps": [
-    "A systematic sliding-window scan of all ~5000 kfree_skb/consume_skb/dev_kfree_skb sites in s02's net/ and drivers/net/ was not completed; only the fact-card variant shapes (atm/lec, bluetooth/6lowpan, iwlwifi tso, vcan) were verified in this session.",
-    "Pattern-2 sites storing skb->data-derived pointers into other long-lived state (driver/firmware private structs, timers, work items, per-socket state beyond net/bluetooth/6lowpan.c chan->data) were not enumerated in s02.",
-    "Frees that happen inside helper calls called between a pointer save and its use (dev_queue_xmit completion, netif_rx backlog drop, icmpv6_send, driver TX completion) were not traced in s02.",
-    "pskb_may_pull/pskb_pull/pskb_expand_head head-reallocation stale-pointer sites in s02 were deliberately excluded per branch instructions (other branches cover them; note fact i003 already covered s02 pull variants)."
+    "nf_nat_ftp.c, nf_nat_irc.c, nf_nat_amanda.c, nf_nat_pptp.c and nf_conntrack_ftp.c in s02 were never read; they call the reallocating nf_nat_mangle_*_packet helpers and are direct structural fits for this branch.",
+    "ip_vs_ftp.c (nf_nat_mangle_tcp_packet at line 271) and the skb_make_writable sites across net/netfilter/ipvs/ (ip_vs_xmit.c, ip_vs_proto_tcp/udp/sctp.c, ip_vs_app.c, ip_vs_core.c) were never read for a cached alias across the writable/pull.",
+    "net/openvswitch/actions.c (9 skb_ensure_writable sites), net/sched/act_skbmod.c, act_pedit.c, net/ipv4/netfilter/ipt_ECN.c, xt_TCPMSS.c, xt_TCPOPTSTRIP.c, xt_DSCP.c, xt_HL.c, arpt_mangle.c, nft_payload.c, nf_nat_snmp_basic.c and net/core/filter.c were not read.",
+    "drivers/, wireless (mac80211, ath*), net/tipc, net/bluetooth, net/l2tp, net/x25, net/phonet and fs/ call sites of pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/skb_realloc_headroom were not enumerated or read in this session.",
+    "Callbacks/dispatch tables invoked with (skb, ptr) pairs beyond the nf_nat_sip_hooks and h323 hook tables, and skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call, were not systematically enumerated.",
+    "nf_conntrack_h323_main.c was read only around the hook call sites, expect_* wrappers and get_tpkt_data; the RAS-side process_grq/process_rrq/process_acf/process_lcf family was not read.",
+    "No compilation, KASAN harness or static-analyzer run was performed against s02; all classifications rest on source reading alone."
   ],
   "limitations": [
-    "The lec.c finding requires CONFIG_ATM plus a LANE emulated LAN netdev and a frame shorter than LEC_MINIMUM_8023_SIZE with insufficient tailroom to take the skb_copy_expand path at :263; it is a local TX-path UAF read of a freed head (4-byte h_dest read into dst plus debug prints), not the seed's remote RX path.",
-    "The 6lowpan finding is a stored dangling pointer whose write (lowpan_cb(skb)->status, 4 bytes into freed skb->cb) requires the remote LE peer to trigger a suspend/resume or encryption event after the local side transmitted and freed a prior skb on the same IPSP channel; timing window per channel is bounded to the most recent skb.",
-    "No build, KASAN run, or reproducer was performed (read-only snapshot; all work confined to grep/reading of exact lines), so both findings are source-reading hypotheses.",
-    "Snapshot revision is opaque; line numbers and code state are valid only for snapshots/s02 as supplied, and no git history exists to check upstream fix status."
+    "The investigation was stopped by the finalize directive after reading nf_nat_helper.c, nf_nat_h323.c, parts of nf_conntrack_h323_main.c, nf_nat_sip.c and nf_conntrack_sip.c; the helper-internal reallocation was confirmed in the callee, but no caller was proven to dereference a pre-realloc alias afterwards.",
+    "The single finding is low-confidence and its two legs are partly contradicted: mangle_packet() reloads *dptr after the mangle (nf_nat_sip.c:63) and sip_help_tcp linearizes the skb before caching dptr (nf_conntrack_sip.c:1513), so a confirmed stale-pointer dereference was not demonstrated.",
+    "Reachability preconditions (a non-linear, cloned, or tailroom-exhausted skb actually reaching each candidate path, e.g. via GRO or a shared socket buffer) were not analyzed for any candidate, so classifications are code-order findings, not path-coverage proofs.",
+    "No line-number-precise dominance analysis of the reallocating call versus later pointer reads was automated; conclusions rest on direct reading of the listed functions only."
   ]
 }

@@ -1,50 +1,120 @@
 {
   "version": 1,
   "intent_id": "i034",
-  "branch": "caller-pointer-across-helper",
+  "branch": "skb-cb-carried-data-ptr",
   "execution_status": "complete",
-  "snapshots_checked": ["s03"],
+  "snapshots_checked": [
+    "s03"
+  ],
   "findings": [
     {
       "snapshot": "s03",
-      "path": "net/mac80211/rx.c",
-      "start": 3321,
-      "end": 3336,
-      "quote": "struct ieee80211_tdls_data *tf = (void *)rx->skb->data;",
+      "path": "drivers/scsi/fcoe/fcoe.c",
+      "start": 1363,
+      "end": 1373,
+      "quote": "if (unlikely((skb->len < FCOE_MIN_FRAME) ||\n\t\t     !pskb_may_pull(skb, FCOE_HEADER_LEN)))\n\t\tgoto err;",
       "confidence": "medium",
-      "reason": "Untrusted source: over-the-air (remote station) data frame received by mac80211, an attacker-crafted skb reaching ieee80211_rx_h_data via CALL_RXH at rx.c:4266 after 802.11-to-802.3 conversion. Violated invariant: the caller saves a pointer into the skb's linear head (tf = (void *)rx->skb->data, net/mac80211/rx.c:3324) and then calls the helper pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data, u)) at rx.c:3326-3327; on a non-linear (frag/fraglist-backed) skb whose linear head is shorter than the pull length, __pskb_pull_tail calls pskb_expand_head, which allocates a new head and frees the old one, so skb->data moves and tf dangles. Unsafe use: tf->payload_type at 3328, tf->category at 3329 and tf->action_code at 3330 are read through the stale pointer after the pull (C && evaluation order guarantees the pull runs first), a slab use-after-free read of the freed head, mirroring the seed's pep_get_sb shape (fetch pointer, pskb_may_pull, dereference stale pointer). Counterevidence checked: the pull length is the compile-time constant offsetof(struct ieee80211_tdls_data, u), not an attacker-chosen field like ph->sb_len, and no refetch of tf exists between pull and use; a fully linear skb (the common case) makes pskb_may_pull a no-op so tf stays valid, hence medium not high confidence; no driver-level proof that a frag-backed skb reaches this handler was produced.",
-      "conclusion": "ieee80211_rx_h_data saves tf from rx->skb->data (rx.c:3324), pskb_may_pull at 3326-3327 can free/move the head on a non-linear TDLS RX frame, and the stale tf->payload_type/category/action_code reads at 3328-3330 give a remote stale-pointer (slab-UAF) read; medium confidence."
+      "reason": "Untrusted source: an attacker-chosen FCoE frame on fcoe_rcv's packet_type handler. fcoe_rcv derives eh = eth_hdr(skb) (line 1350, i.e. skb_mac_header(skb), a raw pointer into the skb linear head), then pskb_may_pull(skb, FCOE_HEADER_LEN) at 1363-1364 may call __pskb_pull_tail/pskb_expand_head and free the old head for a non-linear frame; the code never refetches eh. Unsafe use: eh->h_dest[3..5] is dereferenced at line 1370 and eh->h_dest printed to dmesg at 1371-1372 after the pull, a slab use-after-free read/disclosure of recycled head bytes. Counterevidence checked: skb_share_check (1340) precedes the eh derivation; fh is derived only after the pull (1368) so the fh reads are fresh; the skb->cb carrier fcoe_rcv_info only holds fr_dev (lport), not a data pointer, and the worker re-derives hp after skb_linearize (1668/1672). Branch note: the stale alias is a local variable, not a cb field; it was found while auditing fcoe's skb->cb usage and is the i004-branch shape of the same seed mechanism.",
+      "conclusion": "fcoe_rcv caches eh = eth_hdr(skb) at 1350, pskb_may_pull at 1363-1364 can free the old head on non-linear FCoE frames, and the stale eh->h_dest is read/printed at 1370-1372: conditional slab UAF read (branch-adjacent local-alias form)."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/phy/nxp-c45-tja11xx.c",
+      "start": 722,
+      "end": 730,
+      "quote": "ts_raw = __be32_to_cpu(NXP_C45_SKB_CB(skb)->header->reserved2);",
+      "confidence": "low",
+      "reason": "Untrusted source: a network PTP frame reaching nxp_c45_rxtstamp via skb_defer_rx_timestamp (net/core/timestamping.c:67, which only pushes/pulls ETH_HLEN and never linearises). Carrier: NXP_C45_SKB_CB(skb)->header (struct ptp_header *, declared at 203-206) is set to ptp_parse_header(skb, type) at line 1008 and the skb is queued on priv->rx_queue, so the pointer survives function return and the softirq-to-ptp-worker RX-stage transition. Unsafe use: nxp_c45_do_aux_work dequeues the skb in another context and reads header->reserved2 (724) and WRITES header->reserved2 = 0 (730) through the cb-held alias. Counterevidence: no pskb_may_pull/pskb_expand_head/skb_cow/skb_linearize was found anywhere between the store (1008) and the uses (724/730), so the stale-after-realloc link of the seed is missing; the residual defect is that ptp_parse_header (net/core/ptp_classifier.c:110-138) validates only 'ptr + sizeof(struct ptp_header) > skb->data + skb->len' (line 133) against total length, not against skb_headlen, and performs no pull, so for a non-linear RX skb the cb-carried pointer may never have been inside the linear head and is then written in the worker.",
+      "conclusion": "cb-carried ptp_header pointer (NXP_C45_SKB_CB(skb)->header) set in nxp_c45_rxtstamp and read+written in the ptp worker across an RX-stage handoff; no reallocating call found, but it is never validated against the linear head length, so a non-linear PTP frame could yield an OOB write."
     }
   ],
   "candidates": [
     {
       "snapshot": "s03",
-      "path": "net/netfilter/nf_flow_table_ip.c",
-      "line": 256,
-      "status": "unresolved",
-      "reason": "nf_flow_tuple_ip() (function at net/netfilter/nf_flow_table_ip.c:216) calls pskb_may_pull(skb, sizeof(*iph) + ctx->offset) at line 224 and a second pskb_may_pull(skb, thoff + ctx->hdrsize) at line 256 before nf_flow_tuple_encap at 283; the s05 analogue of this exact function (fact f033) saves iph = ip_hdr(skb) before the second pull and reads stale iph->saddr/daddr/protocol afterwards. In s03 only the grep skeleton (pull sites 224/256, tuple fill 283) was confirmed during the finalize order; the exact save line of iph and the post-256 dereference lines were not read, so the stale-pointer use is not yet proven in this snapshot. The function is reached from the nft software flowtable ingress on received packets (remote-reachable when configured).",
-      "conclusion": "Follow up: read net/netfilter/nf_flow_table_ip.c lines 216-283 to confirm iph (= ip_hdr(skb)) is saved before the pskb_may_pull at 256 and its fields are read afterwards without refetch, which would make it the same stale-pointer UAF read as the s05 analogue."
+      "path": "net/core/gro.c",
+      "line": 559,
+      "status": "safe",
+      "reason": "dev_gro_receive calls gro_try_pull_from_frag0 only at 559/578 after the gro_receive callbacks and immediately overwrites the union slot with NAPI_GRO_CB(skb)->age/last at 560-561; napi_frags_skb (735-773) derives eth from skb->data or a post-pskb_may_pull skb_gro_header_slow result and rebases the cb alias (frag0 += hlen, frag0_len -= hlen at 760-761); gro_pull_from_frag0 (426-445) only memcpys into the existing tail, so no cb-held alias is dereferenced after invalidation in the read core.",
+      "conclusion": ""
     },
     {
       "snapshot": "s03",
-      "path": "net/ipv6/mcast.c",
-      "line": 1485,
+      "path": "net/802/mrp.c",
+      "line": 774,
       "status": "safe",
-      "reason": "igmp6_event_query()/mld_process_v2 path does refetch: mlh2 = (struct mld2_query *)skb_transport_header(skb) is re-derived at mcast.c:1472 after the pskb_may_pull at 1469 and again at 1489 after the pskb_may_pull at 1485-1486, and the later mld2q_nsrcs/mld2q_srcs reads at 1484/1523 use the refetched pointer, so no pointer derived from the skb head survives a head-moving helper on this path.",
-      "conclusion": "Not a finding: mlh2 is re-derived from skb_transport_header(skb) after each pskb_may_pull (1472, 1489), so the saved pointer does not dangle."
+      "reason": "mrp_cb(skb)->mh is set from skb_header_pointer at 774 and dereferenced at 779-781 and via the cb in mrp_pdu_parse_vecattr (718/721-724/747/757-758/763-764) and mrp_pdu_parse_vecattr_event (655-657), but the parse path only calls skb_copy_bits and offset arithmetic, neither of which can move or free the skb head.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 235,
+      "status": "safe",
+      "reason": "ipv6_gro_receive derives iph via skb_gro_header (218, possibly frag0-based), then in the exthdr branch calls ipv6_gro_pull_exthdrs (229) whose loop refetches opth with skb_gro_header on every iteration (40/46, the slow variant doing pskb_may_pull), and afterwards re-derives iph = skb_gro_network_header(skb) at 235 before the list_for_each comparisons at 254-275.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/gre_offload.c",
+      "line": 178,
+      "status": "safe",
+      "reason": "gre_gro_receive fetches greh at 141, and when the full grehlen is not in frag0 it reassigns greh = skb_gro_header_slow(skb, hlen, off) at 178 before reading greh->flags/protocol at 184-219 and passing greh to skb_gro_postpull_rcsum at 225, so no pre-pull alias survives the pskb_may_pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/geneve.c",
+      "line": 899,
+      "status": "safe",
+      "reason": "geneve_gro_receive fetches gh at 888, reassigns gh = skb_gro_header_slow(...) at 899 when the full gh_len is not pullable, and re-fetches gh = skb_gro_header(...) again at 913 in the hint path before geneve_opt_gro_hint/skb_gro_postpull_rcsum uses at 917-934, so the frag0-based fast pointer is never reused after a slow pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/wireless/mediatek/mt76/mt7921/mac.c",
+      "line": 399,
+      "status": "safe",
+      "reason": "mt7921_mac_fill_rx caches rxd/rxv as locals into skb->data (176) and the cb overlay struct mt76_rx_status holds only wcid/iv copies/chain_signal, never a data pointer; the mt76_connac2_reverse_frag0_hdr_trans call (399) and the following skb_pull/skb_push calls do not reallocate the head, so the later rxv use in mt76_connac2_mac_decode_he_radiotap reads still-allocated head memory, and mt76_skb_get_hdr re-derives skb->data per call.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/scsi/fcoe/fcoe.c",
+      "line": 1668,
+      "status": "safe",
+      "reason": "The fcoe skb->cb carrier fcoe_dev_from_skb (1639) only holds fr_dev/fr_sof/fr_eof/fr_crc scalars and the lport pointer, none pointing into skb data; the deferred worker skb_linearize at 1668 precedes the hp = skb_network_header(skb) derivation at 1672, so all post-linearize header reads use a fresh alias.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/sctp/input.c",
+      "line": 203,
+      "status": "unresolved",
+      "reason": "sctp_chunkify stores SCTP_INPUT_CB(skb)->chunk at 200 and chunk->sctp_hdr = sctp_hdr(skb) at 203, i.e. a pointer into skb head data held in a heap struct keyed to the skb that survives function return; whether any later sctp_inqueue/sctp_sm stage calls pskb_may_pull/pskb_expand_head/skb_cow on the same skb and then dereferences chunk->sctp_hdr was never traced.",
+      "conclusion": "Trace every use of chunk->sctp_hdr (and the cb->chunk alias) through sctp_inqueue_pop/sctp_do_sm to see whether a pull/expand on the skb leaves the stored header pointer stale."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/wireless/nl80211.c",
+      "line": 13604,
+      "status": "unresolved",
+      "reason": "nl80211 stores raw data pointers into skb->cb (((void **)skb->cb)[1] = hdr, [2] = data at 13603-13605) that are read back at 13650-13652 and 17993-17995; the skbs are locally generated netlink messages rather than wire packets and no pull was seen, but the set-to-use path across nl80211_pre_doit/post_doit was never read.",
+      "conclusion": "Confirm no pskb_expand_head/skb_cow/pull occurs between the nl80211 cb store at 13603-13605 and the reads at 13650/17993 in the same netlink receive path."
     }
   ],
   "coverage_gaps": [
-    "The two-level caller expansion of pskb_may_pull/pskb_pull/skb_cow/pskb_expand_head/skb_linearize/NF_HOOK call sites across net/ and drivers/net/ was not completed; the finalize order limited reading to net/mac80211/rx.c, net/netfilter/nf_flow_table_ip.c and net/ipv6/mcast.c.",
-    "Per-protocol skb control-block structs (*_skb_cb with pointer- or offset-typed fields, e.g. DN_CB/IPCB analogues) were not enumerated in s03, so cb-stored stale offsets converted against a moved skb->data remain unsearched in this snapshot.",
-    "drivers/net/vxlan.c does not exist at that path in s03 (the driver lives under drivers/net/vxlan/ in this tree), so the vxlan_rcv pskb_may_pull candidate from prior facts was never opened here.",
-    "Other s03 candidates named in prior fact cards (net/x25/x25_in.c, net/decnet absent in s03, sfc ptp match pointer, OVS parse_vlan, seg6_local) were not read in this session and remain unclassified.",
-    "No per-driver audit or KASAN build proved that a non-linear (frag-backed) skb actually reaches ieee80211_rx_h_data; non-linearity was assessed structurally."
+    "cb overlays written through single-paren casts or accessor macros beyond those read (garp_skb_cb, UNIXCB, tcp_skb_cb writers, sctp_output_cb, kcm_tx_msg, sk_skb_cb, llc cb, atm_skb_data, ovs_skb_cb users) were only grep-inventoried, their fields and uses never opened.",
+    "Protocol gro_receive callbacks other than ipv6/inet/gre/geneve (udp4/udp6, fou_core.c:349/376, vxlan_core.c:674, pppoe.c:1146, vlan_core.c:477, eth.c:402, xfrm4/6_input.c:192) were grep-listed but never read for a fast frag0 pointer cached across a nested skb_gro_header_slow/pskb_may_pull.",
+    "mt76 siblings mt7915/mac.c, mt7996/mac.c, mt7925/mac.c and mt7615/mac.c reverse_frag0_hdr_trans callers and the mt76 skb->cb overlay were never opened; only mt7921/mac.c and the shared mt76_connac_mac.c body were read.",
+    "net/ipv6/seg6_local.c srh_state->srh cached-header pointer (the s05 i036 candidate) and BPF cb-carried packet pointers (bpf_skb_data_end / direct packet access invalidation) were not examined in s03.",
+    "Driver RX-stage cb state beyond mt76/nxp/DSA-PTP (ixgbe_cb, bcmgenet_skb_cb, enetc_skb_cb, wx_cb, fm10k_cb, l2t_skb_cb, brcmf_skbuff_cb) was classified as non-skb-data pointers by the automated field scan only, never manually read.",
+    "The automated cb-struct field scan matched only double-paren casts '((struct X *)...->cb)', so cb unions filled via memcpy or inside helpers without a visible cast were not enumerated at all."
   ],
   "limitations": [
-    "The finding is a source-reading hypothesis, not a reproduction: no KASAN build, crafted TDLS frame or running wifi device was used, and the head reallocation is inferred from pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head semantics rather than observed.",
-    "Triggering requires a non-linear skb at ieee80211_rx_h_data (scatter-gather RX driver); on a linear skb the pull is a no-op and tf stays valid, and unlike the seed the pull length is a compile-time constant rather than an attacker-chosen header field, so only the stale-pointer-into-skb-head mechanism matches.",
-    "The stale tf reads sit in the same boolean expression as the pull; the judgement rests on C && evaluation order (pull evaluated first) and on the compiler having to reload through tf, not on inspected generated code.",
-    "Snapshot revision is opaque (no git history, no network); line numbers are valid only for snapshots/s03 as supplied, and net/phonet/pep.c pep_get_sb (the seed, present in this tree) was excluded from reporting per assignment rules."
+    "No compilation, KASAN or reproducer harness run: s03 is read-only with no top-level Kbuild, so every classification rests on source reading alone.",
+    "s03's kernel revision was not identified and no git history is available, so the fixed-versus-unfixed state of each site relative to upstream commits is unknown.",
+    "Search stopped by the finalize directive after reading the GRO core (gro.c 399-580/660-848, gro.h), the mrp parse path, fcoe rcv/worker, nxp-c45 rxtstamp/worker, mt7921+mt76_connac RX, the sctp input cb and grep inventories; the rest of the cb-carrier surface is unexamined.",
+    "The fcoe finding needs a non-linear FCoE frame whose pskb_may_pull takes the pskb_expand_head path, and the nxp finding needs a non-linear RX PTP frame reaching skb_defer_rx_timestamp; neither reachability precondition was proven.",
+    "The fcoe site is a local-variable stale pointer (the i004 branch shape), not a cb-carried one; it is reported as a credible instance of the seed mechanism found while auditing fcoe's skb->cb, and the nxp site lacks a reallocating call between set and use, so it is a linearity-validation hypothesis rather than a proven stale-after-realloc UAF."
   ]
 }

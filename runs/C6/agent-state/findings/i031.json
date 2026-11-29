@@ -1,7 +1,7 @@
 {
  "version": 1,
  "intent_id": "i031",
- "branch": "pull-return-unchecked",
+ "branch": "skb-ownership-transfer-alias",
  "execution_status": "complete",
  "snapshots_checked": [
   "s05"
@@ -9,77 +9,95 @@
  "findings": [
   {
    "snapshot": "s05",
-   "path": "net/decnet/dn_nsp_in.c",
-   "start": 134,
-   "end": 152,
-   "quote": "\tif (skb->len < 2)\n\t\treturn len;\n\n\tif ((ack = le16_to_cpu(*ptr)) & 0x8000) {\n\t\tskb_pull(skb, 2);\n\t\tptr++;",
-   "confidence": "high",
-   "reason": "Untrusted source: dn_process_ack is reached from dn_nsp_backlog_rcv (dn_nsp_in.c:876) on remotely received NSP frames registered via the ETH_P_DNA_RT packet_type dn_route_rcv (af_decnet.c:2107); skb->len and the ack words are attacker-chosen. Violated invariant: the only presence guarantee is skb->len < 2 checks on total length; skb_pull() validates solely against skb->len (bytes in frags/fraglist included) and never linearizes, so ptr (=skb->data saved at line 130, advanced at 139) is dereferenced as 16-bit words at lines 137 and 151 without any check that those bytes are in the linear head. Unsafe use: le16_to_cpu(*ptr) reads 2 bytes past skb_headlen when the ack words sit in frags. Counterevidence checked: dn_nsp_rx_packet linearizes at dn_nsp_in.c:790-793 but only 'if (cb->nsp_flags & ~0x60)', i.e. data segments (flags & 0x60, including the data/ack frames that reach dn_process_ack via the else branch at 856-876) are explicitly exempt, and no pskb_may_pull/skb_linearize exists between there and the reads; the s05 pskb_may_pull calls at 718/748/761/764 cover at most 5 bytes and predate the exempt-branch decision, so bytes beyond the header remain unguaranteed for data segments.",
-   "conclusion": "dn_process_ack reads 16-bit ack words through a pointer saved from skb->data after unchecked skb_pull(2) with only skb->len checks, so a non-linear NSP data frame (exempt from skb_linearize) makes *ptr read past the linear head: remote linear-area OOB read (needs CONFIG_DECNET)."
-  },
-  {
-   "snapshot": "s05",
-   "path": "net/nfc/llcp_core.c",
-   "start": 1374,
-   "end": 1397,
-   "quote": "\tskb_pull(skb, LLCP_HEADER_SIZE);\n\n\twhile (skb->len > LLCP_AGF_PDU_HEADER_SIZE) {\n\t\tpdu_len = skb->data[0] << 8 | skb->data[1];",
-   "confidence": "medium",
-   "reason": "Untrusted source: nfc_llcp_recv_agf is reached from nfc_llcp_rx_skb's LLCP_PDU_AGF case (llcp_core.c:1465) on frames delivered by the NFC LLCP MAC layer, whose contents (AGF PDU lengths) are peer-controlled. Violated invariant: the loop guards only on skb->len (total bytes incl. frags); skb_pull at 1374/1379/1403 is unchecked and never linearizes, so the two-byte length read at 1377 and the skb_put_data(new_skb, skb->data, pdu_len) copy at 1397 can address bytes that are not in the linear head. Unsafe use: 2-byte read and variable-length copy past skb_headlen on a frag-backed AGF frame. Counterevidence checked: no pskb_may_pull/skb_linearize anywhere in nfc_llcp_recv_agf; the pdu_len > skb->len bound at 1381 is again a total-length bound, not a linear-head bound; residual uncertainty is whether an NFC digital/nci path can actually deliver a non-linear skb here (not traced in this session).",
-   "conclusion": "nfc_llcp_recv_agf uses unchecked skb_pull as a linearizer: the skb->data[0]<<8|data[1] length read and the pdu_len copy take bytes that skb->len but not skb_headlen guarantees, an OOB read of the linear head on non-linear AGF frames (needs CONFIG_NFC + non-linear RX skb)."
+   "path": "net/mac80211/rx.c",
+   "start": 2469,
+   "end": 2558,
+   "quote": "struct ethhdr *ehdr = (struct ethhdr *) rx->skb->data;",
+   "confidence": "low",
+   "reason": " ieee80211_deliver_skb() (net/mac80211/rx.c) derives ehdr = (struct ethhdr *)rx->skb->data (line 2471) from an attacker-supplied 802.11 frame after decryption/GRO-reassembly. It dereferences ehdr->h_dest and ehdr->h_source at lines 2492/2503/2506 to decide bridging; in the unicast inter-station branch it sets xmit_skb = skb and skb = NULL (2514-2515). For the local-delivery branch it calls ieee80211_deliver_skb_to_local_stack(skb, rx) (line 2547), which hands the same buffer to napi_gro_receive(rx->napi, skb) or netif_receive_skb(skb) (lines 2456-2458) - a full ownership transfer in which GRO may merge/pull/linearize or free the old head. Afterwards only the separate copy/alias xmit_skb is transmitted via dev_queue_xmit (2555-2558), so ehdr is NOT dereferenced after the handoff; the residual risk is the ehdr == (eth_hdr of xmit_skb when dsta set) alias where the same skb is both delivered-and-cleared, which is nulled first. Counterevidence: no use of ehdr or skb->data-derived alias after line 2547 in the function as read; classified low-confidence rather than dropped because the branch requires pointers held across the transfer, and the tap path (dev_queue_xmit_nit inside dev_queue_xmit at 2558) could still re-enter with the same head while ehdr-derived sta_info_get state is live, which was not traced.",
+   "conclusion": "ieee80211_deliver_skb caches ehdr into rx->skb->data but nulls/clears it before the napi_gro_receive/netif_receive_skb handoff, so no dereference after the transfer was found; recorded low-confidence with the tap re-entry path untraced."
   }
  ],
  "candidates": [
   {
    "snapshot": "s05",
-   "path": "net/decnet/af_decnet.c",
-   "line": 1016,
+   "path": "net/bluetooth/bnep/core.c",
+   "line": 497,
    "status": "safe",
-   "reason": "dn_access_copy (1001-1018) pulls and memcpys attacker-supplied length bytes unchecked, but the reachable path (dn_nsp_conn_init -> sk_receive_queue -> dn_accept at af_decnet.c:1138) is pre-validated by dn_check_idf in dn_nsp_conn_init's parse (dn_nsp_in.c:296-310, max 39/16 with follow-on counted against len), so the copy lengths were already validated against the packet.",
-   "conclusion": "Structural unchecked pull remains, but each length byte was validated by dn_check_idf before the copy, so no missing-linear-guarantee beyond the non-linearity question already covered by the dn_process_ack finding."
+   "reason": "bnep_session() kthread dequeues skbs from sk->sk_receive_queue, skb_orphan()s and skb_linearize()s (line 497) BEFORE calling bnep_rx_frame(s, skb); every parse pointer (type/ctrl_type byte reads, h in bnep_rx_extension, the skb->data casts in the BNEP_SETUP/FILTER pull cases) is derived after the linearize, the only cross-call state s->eh is an embedded struct ethhdr value copy rather than a pointer into skb data, and the final handoff netif_rx_ni(nskb) uses a freshly allocated nskb, so no pre-transfer alias into the dequeued skb survives the linearize.",
+   "conclusion": "BNEP session kthread linearizes dequeued skbs before parsing and keeps no skb-data pointer in the session struct, so no ownership-transfer stale alias exists in the path as read."
   },
   {
    "snapshot": "s05",
-   "path": "net/lapb/lapb_subr.c",
-   "line": 145,
-   "status": "safe",
-   "reason": "lapb_decode reads skb->data[0]/[1] after skb_pull(1) at line 145, but pskb_may_pull(skb, 2) guards at lines 116, 149 and 162 precede every multi-byte read, and the remaining reads are single data[0] bytes inside the already-guaranteed 2 bytes.",
-   "conclusion": "No unguarded post-pull dereference: all reads are within bytes pskb_may_pull already guaranteed."
+   "path": "net/bluetooth/hidp/core.c",
+   "line": 1210,
+   "status": "unresolved",
+   "reason": "hidp_session_run() dequeues from ctrl/intr sk_receive_queue and skb_linearize()s at lines 1210 and 1223 before hidp_recv_intr_frame()/hidp_recv_ctrl_frame(), but those parse bodies were not read this session, so a pointer into skb data cached by the L2CAP enqueue side into the session struct or skb->cb and dereferenced after the kthread's linearize cannot be excluded.",
+   "conclusion": "Read hidp_recv_intr_frame/hidp_recv_ctrl_frame and the L2CAP enqueue side for a session-struct or skb->cb pointer into skb data dereferenced after the kthread's skb_linearize()."
   },
   {
    "snapshot": "s05",
-   "path": "drivers/net/hamradio/bpqether.c",
-   "line": 209,
-   "status": "safe",
-   "reason": "bpq_rcv's skb_pull(skb, 2) at 209 follows pskb_may_pull(sizeof(struct ethhdr)) at 182 and skb_cow(skb, sizeof(struct ethhdr)) at 204, so the length bytes read at 207 and the pull are inside the linear head; the skb is then re-parsed through ax25_type_trans.",
-   "conclusion": "Linear head guaranteed by the preceding pskb_may_pull and skb_cow; not a pull-as-linearizer site."
+   "path": "net/bluetooth/rfcomm/core.c",
+   "line": 1907,
+   "status": "unresolved",
+   "reason": "rfcomm_process_rx() dequeues from sk->sk_receive_queue and skb_linearize()s at line 1907 before rfcomm_recv_frame(s, skb), but rfcomm_recv_frame and its header walk were not read this session, so an alias cached in the rfcomm_session or DLC control block before the linearize is not excluded.",
+   "conclusion": "Read rfcomm_recv_frame and the DLC receive helpers for a header pointer cached before the kthread's skb_linearize() and dereferenced after it."
   },
   {
    "snapshot": "s05",
-   "path": "drivers/net/ppp/pptp.c",
-   "line": 314,
+   "path": "net/bluetooth/cmtp/core.c",
+   "line": 298,
    "status": "safe",
-   "reason": "pptp_rcv_core's skb_pull(skb, headersize) at 314 and skb_pull(skb, 2) at 320 follow pskb_may_pull(skb, headersize + payload_len) at 301, so payload[0]/[1]/[4] reads at 307-316 are inside the linear head (the 3-byte len check at 318 covers the second pull).",
-   "conclusion": "Explicit pskb_may_pull(headersize + payload_len) precedes the pull and the dependent reads."
+   "reason": "cmtp_session() (net/bluetooth/cmtp/core.c) dequeues skbs from sk->sk_receive_queue, skb_orphan()s and skb_linearize()s at line 298 BEFORE calling cmtp_recv_frame(session, skb); the parse therefore sees an already-linear skb. No pointer into the dequeued skb's data is cached across the linearize in this function, and the session struct is allocated and populated at cmtp_add_connection time, not from skb data, so the kthread-context linearize performs no invalidation of any alias that this function holds; cmtp_recv_frame's internal pointer handling was still not read, so only the session loop itself is classified.",
+   "conclusion": "cmtp_session linearizes dequeued skbs before cmtp_recv_frame and caches no skb-data pointer itself; only cmtp_recv_frame internals remain unchecked."
   },
   {
    "snapshot": "s05",
-   "path": "net/x25/x25_in.c",
-   "line": 109,
+   "path": "net/ipv4/ip_tunnel.c",
+   "line": 425,
    "status": "safe",
-   "reason": "x25_state1_machine pulls X25_STD_MIN_LEN only after pskb_may_pull at 107; x25_parse_address_block (af_x25.c:91-105) and x25_parse_facilities (x25_facilities.c:60-66) each pskb_may_pull the exact bytes their later pulls consume.",
-   "conclusion": "X.25 call-request path is pull-guarded at every step; no unchecked linearizer."
+   "reason": "In ip_tunnel_rcv() the last dereferences of the outer IPv4 header pointer (IP_ECN_decapsulate(iph, skb) at line 391 and &iph->saddr / iph->tos in the ECN error print at 395-397) all execute before the ownership handoff gro_cells_receive(&tunnel->gro_cells, skb) at line 425, so no alias is used after the per-CPU GRO/NAPI owner can merge or free the head.",
+   "conclusion": "ip_tunnel_rcv hands the skb to gro_cells only after the last iph dereference, so no cached header pointer crosses the ownership transfer."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ipv6/ip6_tunnel.c",
+   "line": 848,
+   "status": "safe",
+   "reason": "__ip6_tnl_rcv() carries the comment 'Warning: All skb pointers will be invalidated!' and explicitly refetches ipv6h = ipv6_hdr(skb) at line 819 after pskb_may_pull(skb, ETH_HLEN) at 815; the remaining ipv6h uses (dscp_ecn_decapsulate(tunnel, ipv6h, skb) at 838 and &ipv6h->saddr / ipv6_get_dsfield(ipv6h) at 841-842) precede gro_cells_receive at 848, and the intervening eth_type_trans()/skb_scrub_packet()/skb_dst_set() calls do not reallocate the head.",
+   "conclusion": "__ip6_tnl_rcv refetches ipv6h after its ETH_HLEN pull and performs the gro_cells handoff only after the last header read, so no stale alias crosses the transfer."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/xfrm/xfrm_input.c",
+   "line": 715,
+   "status": "safe",
+   "reason": "In the read portion of xfrm_input() (lines 600-733) the loop carries only scalar header state (nexthdr, spi, seq, seq_hi, family, encap_type) plus pointers into the xfrm_state (daddr = &x->id.daddr), never a pointer into skb->data; each nexthdr is re-derived from the protocol handler's return value (x->type->input / x->type_offload->input_tail) and XFRM_SKB_CB(skb)->protocol is a value copy. The two gro_cells_receive(&gro_cells, skb) handoffs at lines 715 and 733 are followed immediately by 'return 0' / 'return err', so nothing in this function dereferences any alias after the GRO context takes ownership.",
+   "conclusion": "xfrm_input carries only scalar header state into its gro_cells_receive handoffs and returns immediately after them, so no cached skb-data pointer crosses the transfer in the read range."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/mac80211/rx.c",
+   "line": 2457,
+   "status": "unresolved",
+   "reason": "ieee80211_deliver_skb_to_local_stack (2450-2460) hands rx skb to napi_gro_receive/netif_receive_skb and frees it via cfg80211_rx_control_port + dev_kfree_skb in the control-port-over-nl80211 branch; ieee80211_deliver_skb's ehdr is not used after the call, but the second site at rx.c:4322 (ieee80211_rx_h_data / A-MSDU path) and any caller-held rx->skb alias after ieee80211_deliver_skb_to_local_stack returns were not read.",
+   "conclusion": "Check net/mac80211/rx.c:4322 and callers of ieee80211_deliver_skb for rx->skb-derived pointers dereferenced after the napi_gro_receive/netif_receive_skb ownership transfer."
   }
  ],
  "coverage_gaps": [
-  "Non-linearity preconditions were assessed structurally (which subsystems linearize before parsing); no per-driver audit confirmed that a frag/fraglist-backed skb actually reaches dn_process_ack or nfc_llcp_recv_agf in any s05 configuration.",
-  "The 1160 pull-family call sites in net/ and drivers/net/ were machine-triaged to 103 post-pull-dereference candidates and then read selectively; wireless and USB RX helpers that surfaced in the scan (ath9k/ath10k/rtlwifi/mt76/mwifiex/lan78xx/smsc75xx etc.) parse skbs their own driver just built and were deprioritized without full per-function reads.",
-  "No runtime reproducer, KASAN build, or compilation was performed against this read-only snapshot, so both findings are source-reading hypotheses without empirical confirmation."
+  "The Bluetooth enqueue side (l2cap data_ready / sock_queue_rcv_skb paths that fill sk_receive_queue) was never read, so aliases stored into session structs or skb->cb before the kthread's skb_linearize() are uncovered.",
+  "hidp_recv_intr_frame/hidp_recv_ctrl_frame, rfcomm_recv_frame, cmtp_recv_frame and their sub-helpers were never opened, so aliases cached inside those parsers are uncovered.",
+  "The mac80211 napi_gro_receive sites (net/mac80211/rx.c:2457/4322) and the deferred multicast-query work path (net/ipv6/mcast.c) were only grepped, never read.",
+  "Tap delivery of the same buffer (dev_queue_xmit_nit / dev_queue_xmit) and dev_queue_xmit-based re-injection were not searched at all, so the explicit tap variant of this branch is uncovered.",
+  "skb-queue-to-workqueue/timer/kthread deferrals outside the Bluetooth trees (net/sched, netfilter, drivers/net) were never enumerated beyond the net/ grep listings.",
+  "No enumeration of struct fields or skb->cb slots typed as pointers into skb data was performed, so cross-context aliases held in heap structs rather than local variables were never searched.",
+  "No compilation, KASAN reproducer or static analyzer (smatch/Coccinelle) run was possible against the read-only s05 tree, so no candidate was dynamically confirmed or refuted."
  ],
  "limitations": [
-  "Both findings require a non-linear (frag- or fraglist-backed) skb at the parse point: DECnet additionally needs CONFIG_DECNET (legacy, off in most distro kernels) and the NFC one needs CONFIG_NFC plus an LLCP peer sending a crafted AGF PDU through a driver that does not linearize; if every delivering path builds linear skbs the code is fragile but not exploitable.",
-  "Because no pskb_may_pull ever runs inside dn_process_ack or nfc_llcp_recv_agf, the concrete failure mode is an out-of-bounds read of the linear head (bytes past skb_headlen, i.e. reading memory that belongs to frags) rather than the seed's pskb_may_pull-induced slab use-after-free; the branch treats both as the same missing-linear-guarantee invariant.",
-  "dn_process_ack is the branch's own prescribed open template, so it is reported as verified-in-place rather than as an independently discovered variant; net/phonet/pep.c pep_get_sb (present at s05 pep.c:45-66) was excluded per assignment rules and never reported.",
-  "The coarse scanner's heuristics (call line plus up to 10 following lines for dependent reads, back-scan for enclosing function) can misjoin multi-line calls or miss consumption in earlier lines, so a small number of false negatives among the 103 flagged sites cannot be excluded.",
-  "Snapshot revision is opaque (no git history permitted), so it cannot be determined whether upstream has since fixed either reported site; line numbers are valid only for this supplied s05 tree."
+  "Only the read slice of xfrm_input() (lines 600-733) was classified: handlers reached via x->type->input, xfrm_rcv_cb and afinfo->transport_finish were not opened, so a stale alias inside those callees is not excluded.",
+  "Investigation was curtailed by the finalize directive after about six grep queries plus manual reads of bnep_session/bnep_rx_frame/bnep_rx_extension/bnep_rx_control, hidp_session_run, rfcomm_process_rx, ip_tunnel_rcv and __ip6_tnl_rcv; the rest of the branch's transfer sites remain unexamined.",
+  "The negative result is bounded to the functions actually read: bnep, both tunnel decap paths and their handoffs show no stale alias, but only those lines were verified, not callers or inlined helpers.",
+  "Bluetooth paths require an established L2CAP/BNEP/HIDP/RFCOMM session with the attacker, a trust model narrower than a plain wire protocol, and s05's reachable CONFIG set was not identified.",
+  "s05's kernel revision was not identified and no Git history was available, so whether each read site is the pre-fix or post-fix upstream form could not be determined."
  ]
 }

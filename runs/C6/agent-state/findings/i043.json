@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "intent_id": "i043",
+  "branch": "bpf-helper-pkt-ptr-invalidation",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s02"
+  ],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "net/sched/act_ife.c",
+      "start": 650,
+      "end": 700,
+      "quote": "struct ifeheadr *ifehdr = (struct ifeheadr *)skb->data;\n\tint ifehdrln = (int)ifehdr->metalen;\n\tstruct meta_tlvhdr *tlv = (struct meta_tlvhdr *)(ifehdr->tlv_data);",
+      "confidence": "medium",
+      "reason": "Untrusted source: tcf_ife_decode runs on the tc action receive path for attacker-supplied IFE-encapsulated frames; the 16-bit metalen and every TLV type/len are fully attacker-chosen. Violated invariant: ifehdr = (struct ifeheadr *)skb->data and tlv = (struct meta_tlvhdr *)(ifehdr->tlv_data) are cached at L655/L657 before pskb_may_pull(skb, ifehdrln) at L665; pskb_may_pull only short-circuits when ifehdrln <= skb_headlen, otherwise it calls __pskb_pull_tail (include/linux/skbuff.h:1967-1974) which calls pskb_expand_head (net/core/skbuff.c:1610-1616) and frees the old head. Unsafe use: the never-refetched tlv/ifehdr are dereferenced after the pull at L677-699 (tlv->type, tlv->len each iteration, tlvdata+NLA_HDRLEN handed to find_decode_metaid -> ops->decode which reads *(u32*)data in skbmark_decode), i.e. the skb goes partially-linear to linear while the pre-transition alias is still treated as live. Counterevidence checked: no re-derivation of tlv from skb->data exists anywhere in the loop; pskb_may_pull's fast path (linear skb, ifehdrln <= headlen) leaves the alias valid, so the stale deref needs a non-linear/cloned/headroom-exhausted frame, and pskb_expand_head's copy makes the old head freed only via kfree of the old data area (slab UAF read, KASAN-detectable). Independent secondary defect: the loop never validates mlen/alen against the pulled length, so mlen==0 or oversized mlen also gives an out-of-bounds read past the linear region. Confirmed in this tree: pskb_expand_head (net/core/skbuff.c:1195) ends with kfree(data) at L1266, so the old head slab is actually freed; the literal quote at L655-657 was re-verified byte-for-byte against the file, and the post-pull uses at L677-699 were re-read to confirm no refetch of tlv from skb->data.",
+      "conclusion": "tcf_ife_decode caches ifehdr/tlv = skb->data casts, then pskb_may_pull(skb, attacker metalen) can pskb_expand_head and free the head, and the stale tlv is walked for TLV type/len and fed to ops->decode: slab UAF read (plus TLV-length OOB) on IFE frames."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 1488,
+      "status": "safe",
+      "reason": "bpf_l3_csum_replace derives ptr = (__sum16 *)(skb->data + offset) only after bpf_try_make_writable(skb, offset + sizeof(*ptr)) at L1485; no pointer into skb data is cached across the reallocating call, and the derived ptr is used after the skb is already writable.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 1535,
+      "status": "safe",
+      "reason": "bpf_l4_csum_replace derives ptr = (__sum16 *)(skb->data + offset) after bpf_try_make_writable at L1532; all uses (*ptr, inet_proto_csum_replace*) are post-derivation with no pre-call alias.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 1399,
+      "status": "safe",
+      "reason": "bpf_skb_store_bytes derives ptr = skb->data + offset after bpf_try_make_writable(skb, offset + len) at L1396; the memcpy target is obtained after the potential pskb_expand_head.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 2146,
+      "status": "safe",
+      "reason": "bpf_skb_change_tail calls __bpf_try_make_writable(skb, skb->len) then bpf_skb_grow_rcsum/bpf_skb_trim_rcsum and recomputes bpf_compute_data_end(skb); no raw skb-data pointer is cached across the calls.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 2197,
+      "status": "safe",
+      "reason": "bpf_skb_change_head calls skb_cow(skb, head_room) then __skb_push/memset on freshly written skb->data and bpf_compute_data_end(skb); no pre-cow alias is dereferenced afterwards.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 2055,
+      "status": "safe",
+      "reason": "bpf_skb_change_proto -> bpf_skb_proto_xlat -> bpf_skb_proto_4_to_6 (skb_cow) / 6_to_4 (skb_unclone): no skb-data pointer is cached across these calls inside the helper, and bpf_compute_data_end(skb) runs at the end.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 2258,
+      "status": "safe",
+      "reason": "Verifier leg: bpf_helper_changes_pkt_data (L2258-2273) enumerates vlan_push, vlan_pop, store_bytes, change_proto, change_head, change_tail, pull_data, l3/l4_csum_replace, xdp_adjust_head, and check_call (kernel/bpf/verifier.c:1224, 1300-1301) calls clear_all_pkt_pointers for each, so no skb-mutating helper in this tree escapes packet-pointer invalidation; the helper set itself ends at xdp_adjust_head in include/uapi/linux/bpf.h:479.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/lwt_bpf.c",
+      "line": 144,
+      "status": "safe",
+      "reason": "xmit_check_hhlen's pskb_expand_head(skb, nhead, 0, GFP_ATOMIC) runs after run_lwt_bpf returns and caches no skb-data pointer; the only pointer saved across the BPF run is dst, which is not skb data.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/sched/act_bpf.c",
+      "line": 54,
+      "status": "safe",
+      "reason": "tcf_bpf only does __skb_push/__skb_pull of mac_len plus bpf_compute_data_end(skb) around BPF_PROG_RUN; it contains no reallocating call of its own.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/sched/act_ife.c",
+      "line": 779,
+      "status": "safe",
+      "reason": "tcf_ife_encode derives iethh = (struct ethhdr *)skb->data and oethh = eth_hdr(skb) strictly after skb_cow_head(skb, hdrm) at L769, so both point into the (possibly new) head; no pre-cow alias survives.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/filter.c",
+      "line": 1916,
+      "status": "unresolved",
+      "reason": "bpf_skb_generic_pop calls pskb_may_pull(skb, off + len) then uses skb->data + off / skb->data, which is re-derived each time, so no stale alias exists in this function; but its callers bpf_skb_net_hdr_pop/bpf_skb_proto_6_to_4 and the skb_shinfo(skb) reads after bpf_skb_net_hdr_push in bpf_skb_proto_4_to_6 (L1986-1995) were not traced end-to-end for an alias cached across skb_cow.",
+      "conclusion": "Trace bpf_skb_proto_4_to_6/6_to_4 callers of bpf_skb_net_hdr_push/pop for any skb-data or skb_shinfo alias cached across the internal skb_cow/skb_unclone; none was found inside the helpers themselves."
+    }
+  ],
+  "coverage_gaps": [
+    "net/bpf/test_run.c does not exist in s02 (pre-4.9 tree, helper enum ends at xdp_adjust_head), so that named leg of the branch could not be searched at all.",
+    "bpf_skb_load_bytes_relative and bpf_skb_adjust_room do not exist in this snapshot; only the older pull_data/store_bytes/csum_replace/change_head/proto/tail helper set was auditable.",
+    "Leg-2 (verifier) check was limited to check_call/clear_all_pkt_pointers and the bpf_helper_changes_pkt_data list; no other program-type-specific proto tables (sk_filter, cg_skb, SCHED_CLS/SCHED_ACT variants beyond tc_cls_act_func_proto/lwt_*_func_proto) were exhaustively diffed against the changes_pkt_data list.",
+    "tc act call-in chains around act_ife (cls_bpf.c, cls_api.c action ordering, act_tunnel_key.c, act_vlan.c, act_csum.c, act_pedit.c, act_skbmod.c) were not read for cached skb-data pointers across their own skb_cow_head/pskb_may_pull calls; only act_ife and act_bpf were opened.",
+    "The ife decode ops->decode callbacks beyond skbmark_decode/skbprio_decode (act_meta_skbtcindex.c and any out-of-tree modules) were not read; the stale pointer is passed into them as mdata.",
+    "No compilation, KASAN reproducer, or BPF-verifier test run was possible against the read-only s02 tree, so the act_ife finding is a static source-reading hypothesis only."
+  ],
+  "limitations": [
+    "Stopped by the finalize directive after reading net/core/filter.c (helper implementations, proto tables, changes_pkt_data), kernel/bpf/verifier.c check_call/clear_all_pkt_pointers, net/core/lwt_bpf.c, net/sched/act_bpf.c and net/sched/act_ife.c; the rest of the branch files and callers were not opened.",
+    "The act_ife finding is a static hypothesis: the stale tlv/ifehdr dereference requires pskb_may_pull(skb, ifehdrln) to take the __pskb_pull_tail/pskb_expand_head leg (non-linear, cloned, or tailroom-exhausted IFE frame) rather than the fast path; no runtime or KASAN confirmation was possible in this read-only workspace.",
+    "Impact of the act_ife site is bounded to reads (tlv->type/tlv->len and the decode callbacks' reads of attacker-offset data) plus an unchecked-TLV-length OOB read; no write primitive through the stale pointer was identified at this site.",
+    "Reachability preconditions (a tc IFE-decode action actually installed and an attacker-controlled non-linear IFE frame reaching tcf_ife_act) were assumed from the code path, not proven from configuration or traffic analysis.",
+    "No Git history or upstream fix metadata was available, so whether tcf_ife_decode in s02 corresponds to a known fixed or unfixed upstream form (it matches the pre-2018 code with no pskb_may_pull refetch and no TLV bounds check) could not be confirmed.",
+    "Safe classifications for the bpf_* helpers cover only the read function bodies; helpers called from them (skb_vlan_push/skb_vlan_pop, __skb_grow_rcsum, __skb_trim_rcsum, skb_cow, skb_unclone) were assumed reallocating-but-alias-free based on the read call shapes, not verified line-by-line."
+  ]
+}
