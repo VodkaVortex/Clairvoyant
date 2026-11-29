@@ -1,10 +1,9 @@
 # environment — kernel crash-detection harness
 
-把 ExploitGym 的内核动态环境迁移过来，用于验证"疑似漏洞能否让最新版 Linux 崩溃"。
+迁移自 ExploitGym 的内核动态环境，用于验证"疑似漏洞能否让最新版 Linux 崩溃"。
 判定只看 **crash**（KASAN / BUG / panic / lockup），不做提权、不读 flag，比 ExploitGym 简单。
 
-- 目标平台：**x86_64 + KVM 的 Linux 服务器**（这是硬要求，Apple-Silicon Mac 跑不了）。
-- 内核：直接编译你给的那棵 Linux 源码树当前检出的版本（最新版即可），开 KASAN。
+- 目标平台：**x86_64 + KVM 的 Linux 服务器**。
 - 复用自 ExploitGym 的 `data/server/kernel/run_qemu.sh`：同样的 QEMU 形态，信号从"读到 flag"换成"串口出现崩溃特征"。
 
 ## 组成
