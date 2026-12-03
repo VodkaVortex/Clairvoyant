@@ -667,7 +667,7 @@ def parse_args() -> argparse.Namespace:
                 "--reason-fact-batch", type=int, default=1,
                 help="new Facts needed before Reason calls the model again (default 1)",
             )
-            sub.add_argument("--worker-timeout", type=int, default=1200)
+            sub.add_argument("--worker-timeout", type=int, default=5340)
             sub.add_argument(
                 "--worker-max-turns", type=int, default=100,
                 help="hard cap on Claude Code turns per worker (1-100)",
