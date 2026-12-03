@@ -1,105 +1,48 @@
 {
   "version": 1,
-  "pattern": "Untrusted source: an attacker-supplied, potentially non-linear sk_buff arriving on a protocol receive path (packet contents, header lengths, and SB/TLV element lengths are fully attacker-chosen). Missing guarantee: a raw pointer into the skb's linear head data (obtained via skb_header_pointer(), a cast of skb->data / skb_transport_header(), or a pointer carried across a loop) is assumed to remain valid across a later call that may reallocate, move, or re-linearize the skb head (pskb_may_pull()/__pskb_pull_tail(), but equally pskb_expand_head(), skb_linearize(), skb_cow()/skb_cow_head(), skb_unshare()/skb_share_check(), skb_realloc_headroom()); the code never refetches the pointer after the potentially reallocating call. Unsafe use/state transition: the stale pointer is dereferenced (read, and in sibling sites written) after the pull/expand, i.e. the skb transitions from partially-linear to linear while a pre-transition alias is still treated as live. Security-relevant consequence: slab use-after-free read of freed head memory (KASAN-detectable), which can also become a use-after-free write or out-of-bounds access in analogous sites, yielding memory corruption or disclosure of recycled slab contents. Invariant to search for: any cached pointer into skb linear data that survives an skb head-mutating/reallocating call before use.",
+  "pattern": "Mechanism: raw pointer into an sk_buff's linear head data is captured, then a call that may relocate/free that head data (pskb_may_pull and friends) executes, and the pre-call pointer is dereferenced afterwards. UNTRUSTED SOURCE: bytes of a remotely received, attacker-crafted packet (attacker controls header/TLV length and type fields that decide how much is pulled and how the header is interpreted) arriving on a receive/dissect path; the skb is typically non-linear, so the pull actually reallocates the head. MISSING GUARANTEE: no invariant that a pointer into skb head data survives a linearization/pull - the code lacks re-fetch (or re-validation) of the header pointer after the call that can move the data, and it also trusts the pre-pull copy of the header fields. UNSAFE USE: read and read-modify-write of the stale pointer (length/type field loads and decrements) after the reallocation, in a helper that runs in softirq receive context. CONSEQUENCE: slab use-after-free read/write on the old head allocation (KASAN 'slab-use-after-free'), potential disclosure of freed-memory bytes into parsed protocol fields and downstream OOB parsing, reachable by any unprivileged remote/local peer able to send the dissected protocol. Transferable invariant: any cached pointer (header pointer, cursor, data+offset) into a mutable skb buffer must be re-derived after every call that can pskb_pull/linearize/expand the head, and length decisions must be made on the post-pull bytes.",
   "branches": [
     {
-      "name": "pskb-may-pull-stale-ptr",
-      "definition": "Find functions that capture a raw pointer into skb head data (skb_header_pointer() result, cast of skb->data/skb_network_header/skb_transport_header, or a 'void *h = skb->data' style local) BEFORE calling pskb_may_pull(), pskb_may_pull_reason(), pskb_pull(), __pskb_pull_tail(), or skb_try_pull_headroom, and then read or write through that pointer AFTER the call. For each candidate, record the exact lines of the pointer derivation, the pull call, and the stale dereference, and verify the pull can actually reallocate (non-linear or short-head skb) so the alias is genuinely invalid. Exclude cases where the pointer is refetched after the pull.",
+      "name": "pskb-may-pull-stale-pointer",
+      "definition": "Find functions (mainly under net/, any protocol family) that capture a raw pointer into skb data - via skb_header_pointer(), a cast of skb->data, or an skb_*_header() accessor - then call pskb_may_pull()/pskb_may_pull_reason() and afterwards dereference the pre-call pointer (load, store, or arithmetic like len--/ptr+=) without re-fetching it. For each candidate record function, file, the pointer acquisition, the pull call, and the stale dereference site; exclude cases where the pointer is re-derived or the skb is already known linear.",
       "origin": "bootstrap",
       "sources": []
     },
     {
-      "name": "head-realloc-alias-cow",
-      "definition": "Same invariant via the non-pull reallocation entry points: functions that derive a pointer into skb data and later call skb_linearize(), __skb_linearize(), skb_cow(), skb_cow_head(), pskb_expand_head(), skb_realloc_headroom(), skb_unshare(), skb_share_check(), or skb_copy_expand() and then use the previously derived pointer or previously saved header offset instead of re-reading from the skb. Focus on transmit, encapsulation, and header-push paths where a cloned/shared or non-linear skb forces a real copy that frees the old head.",
+      "name": "head-realloc-stale-pointer",
+      "definition": "Same stale-pointer invariant but with other primitives that can move or free skb head data: skb_linearize(_offset), skb_cow/skb_cow_head, pskb_expand_head, __pskb_pull_tail called directly, pskb_trim/pskb_trim_rcsum, skb_(re)alloc/pskb_copy/skb_unshare. Look for a pointer into skb->data, a paged fragment, or an offloaded header captured before such a call and used after it (including through saved skb->h/nh/mac pointers and pointers cached in skb->cb or a local struct). Record the primitive, the stale pointer's origin, and the post-call use.",
       "origin": "bootstrap",
       "sources": []
     },
     {
-      "name": "pull-inside-parse-loop",
-      "definition": "Find variable-length element parsers (TLV, option, attribute, SB, control-block walks) that iterate over skb data and call a pull/linearize helper inside or between iterations while reusing a pointer that was derived before the loop or in an earlier iteration, so the pull in iteration N invalidates the pointer used in iteration N+1. Include helpers invoked in a loop by a caller that owns the skb. Look for loops whose body both calls pskb_may_pull()/pskb_pull() and dereferences a pointer whose derivation sits outside that iteration.",
+      "name": "dissector-loop-stale-cursor",
+      "definition": "Focus on iterative packet dissection: while/for loops over skb->len or a header length that walk TLV, option, attribute, or sub-block structures using a pointer/offset cursor into skb data, where an iteration (or a helper called inside it) pulls, trims, or linearizes the skb and the cursor or a nested header pointer is carried into the next iteration or used after the loop without re-validation. Record the loop, the cursor variable, the per-iteration mutating call, and the loop-carried dereference; also flag length fields read before the pull that steer later parsing.",
       "origin": "bootstrap",
       "sources": []
     },
     {
-      "name": "helper-internal-realloc",
-      "definition": "Find cases where a pointer into skb data is passed into a helper or stored in per-connection/per-request state, and the helper (or a later call on the same skb) internally performs a pull, linearize, or head expansion that the caller cannot see, leaving the caller's alias dangling. Look for callbacks/dispatch tables invoked with (skb, ptr) pairs, skb-data pointers stored in structs that outlive a nested skb call, and API pairs where one function returns a pointer into an skb that a second function may then mutate. Verify by showing the realloc inside the callee and the dereference in the caller.",
+      "name": "callee-hidden-pull-invalidation",
+      "definition": "Focus on inter-procedural invalidation: a caller holds a pointer into skb data while calling a helper (custom *_hdr/get_*/parse_*/pull helper, pskb_carve, skb_pull_rcsum, tunnel or reassembly entry points) that internally performs pskb_may_pull/linearize/expand, so the invalidation is invisible at the call site. Trace helpers that can reallocate the head, find callers that keep and later use a pre-call pointer or that pass back pointers into the old head, and record the callee's realloc, the caller's stale pointer, and the dereference.",
       "origin": "bootstrap",
       "sources": []
     },
     {
-      "name": "shinfo-frags-stale-alias",
-      "definition": "Search the complementary derivation surface: cached pointers into an skb's non-linear and metadata regions rather than its linear head - struct skb_shared_info * from skb_shinfo(skb), &shinfo->frags[i], skb_frag_address()/skb_frag_page()/kmap of a paged fragment, or shinfo->frag_list (and the frag_list skb's data). After such a derivation, the same head-mutating helpers the known findings enumerate can invalidate the alias in a different way: __pskb_pull_tail/pskb_may_pull steals and drops frags and, via pskb_expand_head, frees the old head buffer together with its shared-info tail; skb_linearize frees the frag pages; skb_cow/skb_cow_head, skb_unshare/skb_share_check and pskb_expand_head move or free the shinfo itself. Find sites that read or write through the cached shinfo/frag/frag_list pointer after such a call. Prioritise frag-walking transmit, GRO/GSO segmentation, tunnel decap and software-checksum paths where linearising a paged skb frees exactly the pages the alias points into.",
+      "name": "returned-skb-pointer-caller-pull",
+      "definition": "Helper-split and multi-hop mirror of callee-hidden invalidation: a callee returns or fills in a raw pointer into skb data (skb_header_pointer/__skb_header_pointer, skb_network/transport/mac_header, custom *_hdr/get_*/parse_* accessors, or a struct field populated from skb->data) and the caller - or a later function in a three-function chain - then performs the head-moving call (pskb_may_pull*, skb_cow/linearize, iptunnel_pull_header, pskb_carve) and dereferences the returned pointer or keeps trusting the pre-pull copy of the header fields; acquisition sits in the callee while the invalidation sits in the caller, so same-function acquisition-pull-use detectors miss it.",
       "origin": "reason",
       "sources": [
-        "f004",
-        "f005",
-        "f007",
         "f002"
       ]
     },
     {
-      "name": "skb-ownership-transfer-alias",
-      "definition": "Search the lifetime/ownership analogue of the seed: parsers that cache a pointer into skb data and then let the skb leave their control before the pointer is used - handed off to netif_rx/netif_receive_skb/dev_queue_xmit (including tap delivery of the same buffer), queued on a socket or an skb queue, deferred to a workqueue, timer or process-context kthread (deferred multicast-query work, bluetooth bnep/hidp/cmtp/rfcomm session loops that linearise dequeued skbs), or merged into another skb by defrag/fragment reassembly/GRO merge that frees the old skb. The invalidating pull, linearize, expansion or kfree_skb/consume_skb is performed by the new owner or by the handoff itself, in a different context from the derivation, so no directly visible reallocating call sits between them. For each candidate record the derivation, the ownership-transfer/merge call, the realloc/free performed by the receiving path, and the stale dereference afterwards.",
+      "name": "gro-fraglist-accessor-stale-pointer",
+      "definition": "GRO and frag-list receive paths where header accessors that internally linearize or copy - skb_gro_header/skb_gro_header_slow, skb_gro_pointer, skb_gro_network_header, skb_gro_postpull_rcsum, skb_walk_frags / frag_list traversal - yield a pointer into the head, the gro scratch area, or a paged frag/frag-list skb that the caller caches across a later gro re-fetch, pull, or frag merge/linearize and then dereferences; these sites contain no explicit pskb_may_pull between acquisition and use, so they are invisible to pull-site screening, and the skbs are structurally non-linear, satisfying the precondition the same-function findings left unmeasured.",
       "origin": "reason",
       "sources": [
-        "f004",
-        "f006",
-        "f007",
-        "f012"
-      ]
-    },
-    {
-      "name": "skb-cb-carried-data-ptr",
-      "definition": "Search the per-skb control-block carrier of the invariant: pointers into skb data stored in skb->cb or other skb-keyed metadata rather than a local variable - NAPI_GRO_CB(skb)->frag0/frag0_len in the GRO engine, mrp_cb(skb)->mh-style parser cb fields, IPCB/IP6CB/tipc_skb_cb/qdisc_skb_cb extensions, and driver RX-stage state - that are set before a head-mutating call (gro_pull_from_frag0, skb_gro_receive merge, or a later pskb_may_pull/pskb_expand_head/skb_cow/skb_linearize in a subsequent parse stage) and dereferenced afterwards. Because skb->cb survives both head reallocation and function return, the derivation and the stale use can be separated across functions and RX stages with no visible reallocating call in the consuming function; record the cb field, where it is set, the invalidating call, and the stale read or write through the cb-held alias.",
-      "origin": "reason",
-      "sources": [
-        "f014",
-        "f024",
-        "f029",
-        "f023",
-        "f027"
-      ]
-    },
-    {
-      "name": "stale-offset-rebase-after-pull",
-      "definition": "Search the offset-arithmetic form of the invariant: a header offset, index, or pointer-difference saved relative to skb->data before a call that advances or relocates the head (pskb_pull, pskb_may_pull, __pskb_pull_tail, skb_cow, skb_cow_head, skb_ensure_writable) and afterwards re-based on the new skb->data or reused to index, slice, bounds-check, checksum, or store into the head. Since pskb_pull advances skb->data and pskb_expand_head relocates the head, a re-based offset resolves to the wrong head bytes or past the head end, giving an out-of-bounds or incorrect-data read/write rather than a use-after-free through a stale pointer. Prioritise transmit/tunnel prep that saves an inner-header offset across a cow (ip_vs_prepare_tunneled_pkt-shaped paths), checksum-store addressing, and option/exthdr offsets carried across a pull.",
-      "origin": "reason",
-      "sources": [
-        "f005",
-        "f010",
-        "f022"
-      ]
-    },
-    {
-      "name": "bpf-helper-pkt-ptr-invalidation",
-      "definition": "Search the verifier-enforced packet-pointer trust boundary around skb-mutating BPF and LWT helpers in net/core/filter.c, net/core/lwt_bpf.c, net/bpf/test_run.c and tc act_bpf/act_ife call-ins: helpers such as bpf_skb_pull_data, bpf_skb_store_bytes, bpf_skb_load_bytes_relative, bpf_l3_csum_replace, bpf_l4_csum_replace, bpf_skb_adjust_room and bpf_skb_change_head/proto/tail that call skb_ensure_writable, pskb_expand_head or __skb_grow. Two legs: (1) inside the helper implementation, a pointer into skb data cached across the helper's own reallocating call; (2) the helper's registration with the BPF verifier - every helper that can move or reallocate skb data must invalidate previously loaded direct packet-access data/data_end pointers, so a missing or wrong change-type lets a program keep and dereference a stale packet pointer across the call.",
-      "origin": "reason",
-      "sources": [
-        "f010",
-        "f025",
-        "f028"
-      ]
-    },
-    {
-      "name": "skb-header-pointer-fallback-alias",
-      "definition": "Search the dual-return contract of skb_header_pointer() and its siblings (__skb_header_pointer, cloned/with-buffer variants): the return value is either a pointer into the skb head, when the requested range is linear, or the caller-supplied fallback buffer, with no flag distinguishing the two. Find callers that (a) pass one shared stack buffer to successive skb_header_pointer calls while a pointer from an earlier call is still live, so the earlier alias silently re-reads the later parse's contents and a check/use pair operates on two different headers; (b) write through the returned pointer expecting to modify the packet when it may target the private stack copy; (c) keep the returned pointer across a later pull/expand of the same skb, where the stale dereference is conditional on the data having been linear, so non-linear input silently reads the still-valid stack copy and hides the bug.",
-      "origin": "reason",
-      "sources": [
-        "f009",
-        "f011",
-        "f015"
-      ]
-    },
-    {
-      "name": "percpu-kernel-state-skb-ptr",
-      "definition": "Search kernel-side state that is neither a local variable nor skb->cb - per-CPU scratch, global/session structs, or route/lwtunnel-lifetime objects - that caches a pointer into skb linear data and is dereferenced after an indirect actor between the cache and the use reallocates or frees the head. Lead shape: seg6_bpf_srh_state->srh in net/ipv6/seg6_local.c, set via get_srh()/get_and_validate_srh() and read and written (around seg6_local.c:470-471, reached via 499/519) after bpf_prog_run of an LWT_SEG6LOCAL program whose bpf_skb_pull_data/bpf_try_make_writable/bpf_lwt_seg6_adjust_srh helpers can pskb_expand_head or linearize the head; the BPF verifier invalidates only the program's own data/data_end packet pointers, so kernel-side caches are never refreshed. Generalize to any kernel-held packet pointer in per-CPU, per-connection (beyond one nested call), or per-route/lwtstate objects surviving indirect head-mutating actors (BPF/LWT program execution, tc call-ins, hook dispatch) where no reallocating call is visible in the consuming function; record the state object and field, the caching site, the indirect mutator, and the stale read or write.",
-      "origin": "reason",
-      "sources": [
-        "f036",
-        "f039"
+        "f002"
       ]
     }
   ],
-  "reason_fact_count": 38,
+  "reason_fact_count": 1,
   "reason_hint_count": 1
 }

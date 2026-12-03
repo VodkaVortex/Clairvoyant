@@ -1,7 +1,7 @@
 {
   "version": 1,
   "intent_id": "i007",
-  "branch": "head-realloc-alias-cow",
+  "branch": "head-realloc-stale-pointer",
   "execution_status": "complete",
   "snapshots_checked": [
     "s01"
@@ -10,81 +10,118 @@
     {
       "snapshot": "s01",
       "path": "net/ipv4/ip_tunnel_core.c",
-      "start": 197,
-      "end": 241,
-      "quote": "\tconst struct iphdr *iph = ip_hdr(skb);\n\tstruct icmphdr *icmph;\n\tstruct iphdr *niph;\n\tstruct ethhdr eh;\n\tint len, err;\n\n\tif (!pskb_may_pull(skb, ETH_HLEN + sizeof(struct iphdr)))\n\t\treturn -EINVAL;\n\n\tskb_copy_bits(skb, skb_mac_offset(skb), &eh, ETH_HLEN);\n\tpskb_pull(skb, ETH_HLEN);\n\tskb_reset_network_header(skb);\n\n\terr = pskb_trim(skb, 576 - sizeof(*niph) - sizeof(*icmph));\n\tif (err)\n\t\treturn err;\n\n\tlen = skb->len + sizeof(*icmph);\n\terr = skb_cow(skb, sizeof(*niph) + sizeof(*icmph) + ETH_HLEN);\n",
+      "start": 195,
+      "end": 252,
+      "quote": "static int iptunnel_pmtud_build_icmp(struct sk_buff *skb, int mtu)\n{\n\tconst struct iphdr *iph = ip_hdr(skb);",
       "confidence": "medium",
-      "reason": "UNTRUSTED SOURCE: skb on a tunnel TX/encap PMTU error path (iptunnel_pmtud_build_icmp, called on packets whose head can be cloned or non-linear). VIOLATED INVARIANT: iph = ip_hdr(skb) is cached at line 197, then pskb_may_pull(skb, ETH_HLEN+sizeof(struct iphdr)) at 203 and skb_cow(skb, sizeof(*niph)+sizeof(*icmph)+ETH_HLEN) at 215 can both reallocate/free the skb head (pskb_may_pull->__pskb_pull_tail; skb_cow->pskb_expand_head when cloned or headroom short), and iph is never refetched. UNSAFE USE: stale iph is read after the cow at lines 238, 240, 241 (iph->ttl, iph->daddr, iph->saddr) to build the new IP header. IMPACT: slab UAF read of freed skb head (KASAN-detectable); analogous to seed pep_get_sb but via the cow/may_pull reallocation entries. COUNTEREVIDENCE CHECKED: function body 195-249 shows no refetch of iph; niph (230) and icmph (219) are both taken via skb_push after the cow, so only iph is stale; if skb is already writable, linear and has headroom the cow is a no-op and iph stays valid, and pskb_pull (207) only advances data, so exploitability depends on a cloned/non-linear skb reaching this path, which was not confirmed.",
-      "conclusion": "iptunnel_pmtud_build_icmp caches iph=ip_hdr(skb) at 197 and reads iph->ttl/daddr/saddr at 238-241 after pskb_may_pull(203) and skb_cow(215) may free the old skb head, a likely UAF read pending reachability confirmation."
+      "reason": "UNTRUSTED SOURCE: skb is an attacker-supplied L2-bridged tunnel packet (vxlan_core.c:2449/2507, geneve.c:836/943, bareudp.c:320/384 call skb_tunnel_check_pmtu which dispatches reply=true, pkt_type!=PACKET_HOST packets to iptunnel_pmtud_check_icmp and thence this builder), so the IPv4 header bytes are remote-controlled. MISSING GUARANTEE: iph is captured at line 197 before pskb_may_pull(203), pskb_trim(210) and skb_cow(215); pskb_trim on a non-linear skb and skb_cow on a cloned skb both reach pskb_expand_head which frees the old head, and iph is never re-derived anywhere in the function. UNSAFE USE: iph->ttl, iph->daddr and iph->saddr are read at lines 238/240/241 to fill the ICMP Frag-Needed quote after the potential realloc. CONSEQUENCE: conditional slab-UAF read (KASAN slab-use-after-free) whose freed bytes become the emitted ICMP TTL and addresses, plus downstream ICMP to an attacker-influenced destination. COUNTEREVIDENCE: forwarding/encap skbs are frequently linear and uncloned at this point so pskb_trim takes the ___pskb_trim fast path and skb_cow skips pskb_expand_head; the path is TX-side rather than softirq RX dissect, so the non-linear precondition was not demonstrated. VERIFIED PRIMITIVES: __skb_cow (include/linux/skbuff.h:3577-3586) calls pskb_expand_head whenever headroom delta or skb_cloned; ___pskb_trim (net/core/skbuff.c:2515-2524) calls pskb_expand_head when skb_cloned.",
+      "conclusion": "iptunnel_pmtud_build_icmp caches iph before pskb_trim/skb_cow which can pskb_expand_head the head, then reads iph->ttl/.saddr/.daddr stale: conditional slab-UAF read on attacker-triggered tunnel PMTU ICMP replies."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_tunnel_core.c",
+      "start": 288,
+      "end": 345,
+      "quote": "static int iptunnel_pmtud_build_icmpv6(struct sk_buff *skb, int mtu)\n{\n\tconst struct ipv6hdr *ip6h = ipv6_hdr(skb);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: identical skb_tunnel_check_pmtu reply dispatch as the IPv4 variant but for skb->protocol==ETH_P_IPV6, so the attacker controls the IPv6 header bytes of the bridged tunnel payload. MISSING GUARANTEE: ip6h captured at line 290 before pskb_may_pull(297), pskb_trim(304) and skb_cow(309), each able to reach pskb_expand_head and free the old head; ip6h is never re-derived in the function. UNSAFE USE: ip6h->hop_limit, ip6h->daddr and ip6h->saddr are copied into nip6h at lines 329/330/331 after the potential realloc. CONSEQUENCE: conditional slab-UAF read whose stale values are echoed into the ICMPv6 Packet Too Big message and its routing. COUNTEREVIDENCE: same linear/uncloned-precondition uncertainty as the v4 variant and the same TX-side character. VERIFIED PRIMITIVES: __skb_cow (include/linux/skbuff.h:3577-3586) calls pskb_expand_head whenever headroom delta or skb_cloned; ___pskb_trim (net/core/skbuff.c:2515-2524) calls pskb_expand_head when skb_cloned.",
+      "conclusion": "iptunnel_pmtud_build_icmpv6 caches ip6h before pskb_trim/skb_cow can free the old head and then copies ip6h->hop_limit/.saddr/.daddr stale: conditional slab-UAF read on tunnel PMTU ICMPv6 replies."
     }
   ],
   "candidates": [
     {
       "snapshot": "s01",
-      "path": "net/phonet/pep.c",
-      "line": 55,
+      "path": "net/ipv6/exthdrs.c",
+      "line": 118,
+      "status": "unresolved",
+      "reason": "ip6_parse_tlv caches nh = skb_network_header(skb) at line 118 and the while loop keeps reading nh[off]/nh[off+1] after callbacks; the IPV6_TLV_HAO branch calls ipv6_dest_hao() which can pskb_expand_head (line 267) when skb_cloned, but ipv6_dest_hao itself correctly re-derives hao and ipv6h at 271-273. Whether the caller's nh cursor becomes stale depends on the cloned-RX-skb precondition, which was argued but not proven in this snapshot.",
+      "conclusion": "Follow up: prove a cloned IPv6 RX skb reaches ipv6_destopt_rcv so ipv6_dest_hao's pskb_expand_head makes ip6_parse_tlv's loop-carried nh cursor stale for subsequent nh[off] reads."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 375,
       "status": "safe",
-      "reason": "This is the seed demonstration site (pep_get_sb, pskb_may_pull variant), present unfixed in s01; it is excluded from reporting by task rules and belongs to the pull-branch, not the head-realloc-alias-cow branch (no linearize/cow/expand call in the function).",
-      "conclusion": "Seed site only, not reportable; no head-reallocating call from the assigned branch occurs in pep_get_sb."
+      "reason": "ipv6_srh_rcv re-derives hdr from skb_transport_header(skb) immediately after its pskb_expand_head at lines 441, and the looped_back re-entry at 472 re-reads hdr only from the current skb; no stale dereference found in the 366-478 range read.",
+      "conclusion": "ipv6_srh_rcv is safe: hdr is refetched after pskb_expand_head at line 441 and re-derived at each looped_back iteration."
     },
     {
       "snapshot": "s01",
-      "path": "net/batman-adv/routing.c",
-      "line": 367,
+      "path": "net/ipv6/exthdrs.c",
+      "line": 505,
       "status": "safe",
-      "reason": "Read lines 340-427: icmph=(struct batadv_icmp_header *)skb->data at 367, but the code refetches icmph from skb->data at 381 after skb_linearize+skb_cow (and ethhdr at 380), and again at 408 after the second skb_cow(skb, ETH_HLEN) at 405; every post-realloc dereference uses the refetched pointer.",
-      "conclusion": "batadv_recv_icmp_packet refetches icmph after each linearize/cow, so the cached-pointer invariant holds; no finding."
+      "reason": "ipv6_rpl_srh_rcv re-derives hdr from skb_transport_header(skb) at every looped_back iteration (505) and re-derives oldhdr = ipv6_hdr(skb) at 599 immediately after the pskb_expand_head at 591; hdr uses after 591 are only skb-independent arithmetic on hdrlen already read.",
+      "conclusion": "ipv6_rpl_srh_rcv is safe: oldhdr is refetched after pskb_expand_head at 599 and hdr is re-derived at each looped_back entry."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv4/ipmr.c",
-      "line": 1897,
-      "status": "unresolved",
-      "reason": "grep shows skb_cow(skb, encap) at ipmr.c:1897 in a decap/tunnel path; ip_tunnel_core.c:215/309 show the analogous skb_cow(skb, sizeof(*niph)+...) ICMP error paths, and calipso.c:1325/1380 shows ipv6_hdr(skb) cached before skb_cow. Each needs the surrounding function read to confirm whether a pre-cow header pointer is dereferenced after.",
-      "conclusion": "Read ipmr.c:1860-1950, ip_tunnel_core.c:180-340 and calipso.c:1300-1400 to check for stale cached header pointers after skb_cow."
+      "path": "net/mac80211/wpa.c",
+      "line": 267,
+      "status": "safe",
+      "reason": "ieee80211_crypto_tkip_decrypt caches hdr at 267 but explicitly reloads hdr = (void *)skb->data at line 284 immediately after skb_linearize(rx->skb) at 282, before any hdr->addr1 use at 297.",
+      "conclusion": "tkip_decrypt is safe: hdr is reloaded at line 284 right after skb_linearize, so the later hdr->addr1 read uses the new head."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv4/ip_tunnel_core.c",
-      "line": 309,
-      "status": "unresolved",
-      "reason": "Second skb_cow(skb, sizeof(*nip6h)+sizeof(*icmp6h)+ETH_HLEN) site in the IPv6 twin (likely iptunnel_pmtud_build_icmp6) was never read; by symmetry it may cache an ipv6hdr pointer before the cow.",
-      "conclusion": "Read net/ipv4/ip_tunnel_core.c around 280-340 to check whether the IPv6 PMTU ICMP builder reuses a cached ipv6hdr across skb_cow."
+      "path": "net/mac80211/wpa.c",
+      "line": 706,
+      "status": "safe",
+      "reason": "ieee80211_crypto_gcmp_decrypt caches hdr at 706 but the comment at 730 and code at 731 reload hdr = (void *)rx->skb->data after both the pskb_may_pull (721) and skb_linearize (726) branches; the later ieee80211_is_frag(hdr) at 768 uses the reloaded pointer, and pskb_trim at 773 never frees the head.",
+      "conclusion": "gcmp_decrypt is safe: hdr is reloaded at line 731 after pskb_may_pull/skb_linearize and pskb_trim at 773 does not reallocate the head."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv6/calipso.c",
-      "line": 1325,
-      "status": "unresolved",
-      "reason": "grep shows skb_cow(skb, skb_headroom(skb)+len_delta) at 1325 with ip6_hdr = ipv6_hdr(skb) at 1329 commented 'Reset as skb_cow() may have moved it', proving the hazard is known here, but the 1380 skb_cow site and whether every earlier-derived pointer is refetched were not read.",
-      "conclusion": "Read net/ipv6/calipso.c 1300-1420 to verify all cached header pointers are refetched after each skb_cow."
+      "path": "net/ipv4/netfilter/ipt_ECN.c",
+      "line": 28,
+      "status": "safe",
+      "reason": "set_ect_ip re-derives iph = ip_hdr(skb) at line 34 immediately after skb_ensure_writable at 32 before the oldtos/tos writes; set_ect_tcp likewise re-derives tcph at 63 after skb_ensure_writable at 61.",
+      "conclusion": "ipt_ECN is safe: both set_ect_ip and set_ect_tcp refetch their header pointer right after skb_ensure_writable before any dereference."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv4/ipmr.c",
-      "line": 1897,
-      "status": "unresolved",
-      "reason": "skb_cow(skb, encap) at 1897 in a multicast tunnel decap path was never read; unknown whether a header pointer captured before the cow is used after.",
-      "conclusion": "Read net/ipv4/ipmr.c 1850-1950 to check for a stale header pointer across skb_cow(skb, encap)."
+      "path": "drivers/net/ethernet/asix/ax88796c_main.c",
+      "line": 445,
+      "status": "safe",
+      "reason": "ax88796c_rx_fixup caches rxhdr = (struct rx_header *)rx_skb->data at 445 and passes it to ax88796c_skb_return after pskb_trim(rx_skb, len) at 489; ax88796c_skb_return reads rxhdr->flags (415-421) after the trim. The skb is freshly netdev_alloc_skb'd and filled by skb_put, so it is linear and unshared, making pskb_trim's realloc path unlikely; but whether a trim that shrinks to a fully-linear tail can still call pskb_expand_head was not verified. pskb_trim -> ___pskb_trim only calls pskb_expand_head when skb_cloned (net/core/skbuff.c:2520-2522), and this rx_skb is freshly netdev_alloc_skb'd and never cloned, so the head cannot move; the stale rxhdr->flags read in ax88796c_skb_return (lines 415-421) is therefore unreachable through the realloc path.",
+      "conclusion": "ax88796c_rx_fixup is safe: ___pskb_trim only reallocates cloned skbs and the freshly allocated RX skb is never cloned, so rxhdr->flags reads in ax88796c_skb_return cannot hit a freed head."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv6/seg6_iptunnel.c",
-      "line": 140,
+      "path": "drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_rxtx.c",
+      "line": 50,
       "status": "unresolved",
-      "reason": "Five skb_cow_head() sites (140, 233, 329, 487, 568) in seg6 TX encapsulation, plus analogous sites in ioam6_iptunnel.c (230/268/349) and rpl_iptunnel.c (156/245/289), were only grep-counted, not read.",
-      "conclusion": "Read the seg6/ioam6/rpl iptunnel push helpers to check whether SRH or IPv6 header pointers cached before skb_cow_head are reused after it."
+      "reason": "mlx5e_ipsec_remove_trailer caches ipv6hdr and ipv4hdr at 50-51, pskb_trim(skb, skb->len - trailer_len) at 62 can free the old head when the skb is non-linear, and ipv4hdr->tot_len / ipv6hdr->payload_len are read-modify-written at 66-70 after the trim. TX-side (mlx5e_ipsec_handle_tx_skb) and post-ESP-decrypt skbs are commonly non-linear, which would make this a real stale-head write; the skb state at this point was not proven.",
+      "conclusion": "Follow up: verify whether skb reaching mlx5e_ipsec_remove_trailer can be non-linear so pskb_trim reallocates the head and the ipv4hdr->tot_len/ipv6hdr->payload_len RMWs at 66-70 are stale-head UAF writes."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_output.c",
+      "line": 496,
+      "status": "safe",
+      "reason": "ip6_forward caches hdr = ipv6_hdr(skb) at 496 but explicitly re-derives hdr = ipv6_hdr(skb) at 654 immediately after skb_cow at 648 before the hdr->hop_limit-- write at 658, with the comment 'Mangling hops number delayed to point after skb COW'.",
+      "conclusion": "ip6_forward is safe: hdr is refetched at 654 after skb_cow before the hop_limit decrement, as the in-tree comment documents."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mt7925/mcu.c",
+      "line": 494,
+      "status": "unresolved",
+      "reason": "mt7925_mcu_rx_event caches rxd = (struct mt7925_mcu_rxd *)skb->data at 494, calls skb_linearize(skb) at 496 which frees the old head of a non-linear MCU event skb, then reads rxd->option at 499 from the stale pointer. The skb originates from the mt76 firmware event path (mt7925/mac.c:1201), not from a remote attacker, so the untrusted-source requirement of this intent is weak; and firmware events are typically linear.",
+      "conclusion": "Follow up: determine whether mt76 firmware-event skbs can be non-linear so skb_linearize in mt7925_mcu_rx_event frees the head and the rxd->option read at 499 is stale; source is firmware, not remote attacker."
     }
   ],
   "coverage_gaps": [
-    "The ~136 skb_linearize / 24 __skb_linearize / 120 skb_cow_head / 41 skb_cow / 80 pskb_expand_head / 30 skb_realloc_headroom / 23 skb_unshare / 49 skb_share_check / 50 skb_copy_expand call sites in net/ and drivers/ were counted but never individually read.",
-    "drivers/ (outside drivers/net focus), fs/, net/mac80211, net/bluetooth, net/batman-adv, net/openvswitch and net/sched TX/encap paths were not manually reviewed for cached skb-data pointers surviving cow/linearize.",
-    "Patterns where a saved header *offset* (not pointer) or an skb->data-derived alias is carried across a loop were only covered by an unvalidated heuristic scanner, not by reading source.",
-    "No compilation, KASAN build, or reproducer harness was run against s01 to empirically confirm or reject any candidate."
+    "229 functions containing branch head-mover primitives were enumerated but only the ten strongest were deep-read; driver TX/TSO skb_cow_head users (ice, idpf, mana, gianfar, tg3, bnx2x, netvsc) and mac80211 defrag/wep paths were never opened.",
+    "Receive-side candidates flagged in earlier same-branch intents on other snapshots (macsec skb_unshare in macsec_handle_frame, rxrpc_input_packet skb_unshare, tipc_msg_* skb_linearize, sctp_rcv, ipcomp_input, caif cfpkt_extr_head/trail, netfilter xt_DSCP/xt_HL/nf_nat enlarge_skb) were listed by th...",
+    "Cross-function pointer propagation (pointer returned to caller or cached in skb->cb/struct member before a head mover in a different function) was not scanned; the automated detector only sees acquisition and use in the same function body.",
+    "skb_clone/pskb_copy/skb_copy_expand_head-based head replacement (e.g. macsec_handle_frame skb_unshare, tipc_clone_to_loopback pskb_copy) was enumerated but no candidate whose stale pointer is dereferenced after the clone was confirmed or excluded.",
+    "Whether real PMTU-reply and MCU-event skbs are actually non-linear or cloned at the reported sites was not measured: no .config exists in the snapshot and no kernel was built, so every conditional UAF rests on the pskb_trim/skb_cow -> pskb_expand_head relocation reading alone.",
+    "The seed location net/phonet/pep.c:52-66 is present unpatched in s01 but is the pskb_may_pull demonstration already reported by intents i002/i012; per branch rules it was not re-reported and pskb_may_pull-only sites were left to those intents."
   ],
   "limitations": [
-    "The line-based heuristic scanner (function splitting + derived-pointer tracking) returned zero hits over the whole s01 tree and was never validated on a known-positive control, so its negative result is weak evidence only.",
-    "The scanner's function-splitting heuristic can miss static inline functions, functions with the opening brace on the signature line, and macros, so a real violation in those shapes would be missed.",
-    "Search was stopped by the finalize directive before any targeted Read of the highest-risk TX/encap call sites; no candidate was confirmed or refuted by deep reading."
+    "No kernel was built or run: the snapshot has no top-level Makefile/.config, so no KASAN reproducer or compiler check was possible under $TMPDIR; both findings rest on static reading of pskb_trim/skb_cow -> pskb_expand_head freeing the old head.",
+    "Both reported findings are conditional: the UAF requires the tunnel reply skb to be non-linear (pskb_trim path) or cloned (skb_cow path) at iptunnel_pmtud_build_icmp/v6, and reachability of reply=true with pkt_type != PACKET_HOST from a remote-triggerable vxlan/geneve/bareudp xmit was inferred fr...",
+    "Investigation was stopped by the finalize instruction after the automated acquisition-before-mover scan (13 ordered hits) and deep reads of exthdrs.c, ip_tunnel_core.c, wpa.c, ipt_ECN.c, ax88796c, mlx5e ipsec_rxtx, ip6_output.c and mt7925 mcu.c; the six remaining scan files (ip_tunnel_core iptunn...",
+    "The automated scanner's function-boundary detection is a column-0 heuristic, so multi-line or ifdef-heavy definitions can be mis-scoped, producing both false negatives and candidate misattribution; only 13 raw hits survived, which suggests the acquisition regex misses multi-statement declarations."
   ]
 }

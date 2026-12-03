@@ -1,103 +1,145 @@
 {
  "version": 1,
  "intent_id": "i031",
- "branch": "skb-ownership-transfer-alias",
+ "branch": "gro-fraglist-accessor-stale-pointer",
  "execution_status": "complete",
  "snapshots_checked": [
   "s05"
  ],
- "findings": [
-  {
-   "snapshot": "s05",
-   "path": "net/mac80211/rx.c",
-   "start": 2469,
-   "end": 2558,
-   "quote": "struct ethhdr *ehdr = (struct ethhdr *) rx->skb->data;",
-   "confidence": "low",
-   "reason": " ieee80211_deliver_skb() (net/mac80211/rx.c) derives ehdr = (struct ethhdr *)rx->skb->data (line 2471) from an attacker-supplied 802.11 frame after decryption/GRO-reassembly. It dereferences ehdr->h_dest and ehdr->h_source at lines 2492/2503/2506 to decide bridging; in the unicast inter-station branch it sets xmit_skb = skb and skb = NULL (2514-2515). For the local-delivery branch it calls ieee80211_deliver_skb_to_local_stack(skb, rx) (line 2547), which hands the same buffer to napi_gro_receive(rx->napi, skb) or netif_receive_skb(skb) (lines 2456-2458) - a full ownership transfer in which GRO may merge/pull/linearize or free the old head. Afterwards only the separate copy/alias xmit_skb is transmitted via dev_queue_xmit (2555-2558), so ehdr is NOT dereferenced after the handoff; the residual risk is the ehdr == (eth_hdr of xmit_skb when dsta set) alias where the same skb is both delivered-and-cleared, which is nulled first. Counterevidence: no use of ehdr or skb->data-derived alias after line 2547 in the function as read; classified low-confidence rather than dropped because the branch requires pointers held across the transfer, and the tap path (dev_queue_xmit_nit inside dev_queue_xmit at 2558) could still re-enter with the same head while ehdr-derived sta_info_get state is live, which was not traced.",
-   "conclusion": "ieee80211_deliver_skb caches ehdr into rx->skb->data but nulls/clears it before the napi_gro_receive/netif_receive_skb handoff, so no dereference after the transfer was found; recorded low-confidence with the tap re-entry path untraced."
-  }
- ],
+ "findings": [],
  "candidates": [
   {
    "snapshot": "s05",
-   "path": "net/bluetooth/bnep/core.c",
-   "line": 497,
+   "path": "net/ipv4/gre_offload.c",
+   "line": 126,
    "status": "safe",
-   "reason": "bnep_session() kthread dequeues skbs from sk->sk_receive_queue, skb_orphan()s and skb_linearize()s (line 497) BEFORE calling bnep_rx_frame(s, skb); every parse pointer (type/ctrl_type byte reads, h in bnep_rx_extension, the skb->data casts in the BNEP_SETUP/FILTER pull cases) is derived after the linearize, the only cross-call state s->eh is an embedded struct ethhdr value copy rather than a pointer into skb data, and the final handoff netif_rx_ni(nskb) uses a freshly allocated nskb, so no pre-transfer alias into the dequeued skb survives the linearize.",
-   "conclusion": "BNEP session kthread linearizes dequeued skbs before parsing and keeps no skb-data pointer in the session struct, so no ownership-transfer stale alias exists in the path as read."
+   "reason": "gre_gro_receive re-fetches greh via skb_gro_header_slow at 128 and again at 167 after recomputing hlen from greh->flags; skb_gro_postpull_rcsum(skb,greh,grehlen) at 214 precedes call_gro_receive at 218, and greh is never read after the nested callback.",
+   "conclusion": "No stale gro header pointer: greh is re-derived after every skb_gro_header_slow and not used after the nested gro_receive."
   },
   {
    "snapshot": "s05",
-   "path": "net/bluetooth/hidp/core.c",
-   "line": 1210,
+   "path": "net/ipv4/fou.c",
+   "line": 332,
+   "status": "safe",
+   "reason": "gue_gro_receive fetches guehdr at 332/334, refetches at 362 after optlen-driven skb_gro_header_slow, and gue_gro_remcsum()->skb_gro_remcsum_process (netdevice.h:2823-2828) re-derives ptr itself; data=&guehdr[1] recomputed at 394 after remcsum; proto=guehdr->proto_ctype read at 426 before nested call_gro_receive at 447.",
+   "conclusion": "GUE gro path re-derives guehdr/data after each linearizing accessor; no post-callback dereference of a pre-pull pointer."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ipv6/ip6_offload.c",
+   "line": 199,
+   "status": "safe",
+   "reason": "ipv6_gro_receive caches iph at 199-204; in the no-ops branch it does __pskb_pull+ipv6_gso_pull_exthdrs (216-218) which pskb_may_pull, but re-fetches iph=ipv6_hdr(skb) at 227 before the comparison loop and skb_gro_postpull_rcsum at 278; ipv6_gso_pull_exthdrs (40-66) itself re-reads opth=(void*)skb->data after each pskb_may_pull at 57/63.",
+   "conclusion": "IPv6 gro re-fetches iph after the exthdr pull loop and each loop iteration re-derives opth, so no stale cursor."
+  },
+  {
+   "snapshot": "s05",
+   "path": "drivers/net/geneve.c",
+   "line": 487,
+   "status": "safe",
+   "reason": "geneve_gro_receive fetches gh at 487/489, computes gh_len from gh->opt_len, refetches gh at 500 after skb_gro_header_slow for off_gnv+gh_len; memcmp(gh,gh2,gh_len) at 511 and skb_gro_postpull_rcsum at 525 both use the post-pull gh, and gh is not read after call_gro_receive at 526.",
+   "conclusion": "Geneve gro refetches gh after the opt_len-driven slow accessor; post-pull gh is the one compared and checksummed."
+  },
+  {
+   "snapshot": "s05",
+   "path": "drivers/net/vxlan.c",
+   "line": 736,
+   "status": "safe",
+   "reason": "vxlan_gro_receive fetches vh at 736/738, and vxlan_gro_remcsum->skb_gro_remcsum_process re-derives ptr internally (netdevice.h:2823-2828) and returns it, so the post-remcsum vh used at 763-765 is the re-derived pointer; vh not read after call_gro_receive(eth_gro_receive) at 771.",
+   "conclusion": "VXLAN remcsum gro returns the re-derived pointer from skb_gro_remcsum_process, so the list-loop comparison uses a live pointer."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ipv4/tcp_offload.c",
+   "line": 197,
+   "status": "safe",
+   "reason": "tcp_gro_receive double-fetches th at 197/199 and again at 209/210 once thlen=th->doff*4 is known; after skb_gro_receive(p,skb) at 266 the only dereference is tcp_flag_word(th2)|=... at 273 where th2=tcp_hdr(p) points into the kept skb p, whose head skb_gro_receive never reallocates; th (into skb) is not read after the merge.",
+   "conclusion": "TCP gro merge writes only into the kept skb p's header via th2; the merged skb's cached th is never dereferenced afterwards."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ipv4/udp_offload.c",
+   "line": 392,
+   "status": "safe",
+   "reason": "udp_gro_receive_segment reads uh->source/uh->check/uh->len (359-381) strictly before skb_gro_receive(p,skb) at 392; after the merge only ntohs(uh2->len) with uh2=udp_hdr(p) (into p's head, never reallocated) and NAPI_GRO_CB(p)->count are read, and the function returns immediately.",
+   "conclusion": "UDP gro segment path performs no dereference of the merged skb's cached uh pointer after skb_gro_receive."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ipv4/af_inet.c",
+   "line": 1412,
+   "status": "safe",
+   "reason": "inet_gro_receive fetches iph once at 1412-1414 (fast frag0 or slow pskb_may_pull pointer), performs all iph reads (protocol, 0x45 check, csum, id, list comparison) before skb_gro_pull at 1504 and the nested indirect gro_receive at 1506; iph is not used after the nested callback.",
+   "conclusion": "IPv4 gro uses a single accessor fetch whose uses all precede the nested gro_receive; no cross-callback stale read."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/ethernet/eth.c",
+   "line": 460,
+   "status": "safe",
+   "reason": "eth_gro_receive fetches eh once at 460-462, all eh reads (compare_ether_header in the list loop, eh->h_proto) precede skb_gro_pull/skb_gro_postpull_rcsum at 489-490 which precede call_gro_receive at 491; same shape in net/8021q/vlan_core.c:470-498.",
+   "conclusion": "Ethernet and VLAN gro fetch the header once and finish all reads plus rcsum postpull before the nested callback."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/core/dev.c",
+   "line": 5791,
+   "status": "safe",
+   "reason": "napi_frags_skb fast path takes eth=(const struct ethhdr*)skb->data at 5811 where skb_headlen==0 and skb->data==tail, then gro_pull_from_frag0(skb,hlen) at 5812 memcpy's the eth header from frags[0] exactly to skb_tail_pointer(skb)==eth, so the eth->h_proto read at 5823 reads freshly copied live head bytes; the slow path returns the post-pskb_may_pull skb->data.",
+   "conclusion": "napi_frags_skb's cached eth pointer is filled in by the very gro_pull_from_frag0 copy that follows, so the read is of valid head data."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/core/dev.c",
+   "line": 5618,
+   "status": "safe",
+   "reason": "dev_gro_receive's trailing gro_pull_from_frag0(skb,grow) at 5618-5621 runs after the whole gro_receive callback chain has returned, so no accessor pointer acquired inside a callback is live across it; flush is forced for skb_has_frag_list(skb) at 5552 so frag-list skbs never enter the same-flow merge.",
+   "conclusion": "The only post-callback frag0 linearization happens after all callbacks returned, and frag_list skbs are flushed before merging."
+  },
+  {
+   "snapshot": "s05",
+   "path": "net/core/skbuff.c",
+   "line": 3828,
+   "status": "safe",
+   "reason": "skb_gro_receive never reallocates or frees p->head or skb->head during a gro_receive callback: frag-steal path (3852-3874) moves skb frags into lp and defers freeing to the caller, head_frag path (3875-3900) turns skb's head page into a p frag that keeps the page mapped, merge path (3903-3923) only __skb_pull's skb and links it into frag_list.",
+   "conclusion": "GRO merging mutates shinfo/frags only; both skbs' linear heads stay mapped during the callback, so p->data-based and accessor pointers remain valid."
+  },
+  {
+   "snapshot": "s05",
+   "path": "include/linux/netdevice.h",
+   "line": 2842,
    "status": "unresolved",
-   "reason": "hidp_session_run() dequeues from ctrl/intr sk_receive_queue and skb_linearize()s at lines 1210 and 1223 before hidp_recv_intr_frame()/hidp_recv_ctrl_frame(), but those parse bodies were not read this session, so a pointer into skb data cached by the L2CAP enqueue side into the session struct or skb->cb and dereferenced after the kthread's linearize cannot be excluded.",
-   "conclusion": "Read hidp_recv_intr_frame/hidp_recv_ctrl_frame and the L2CAP enqueue side for a session-struct or skb->cb pointer into skb data dereferenced after the kthread's skb_linearize()."
+   "reason": "skb_gro_remcsum_cleanup runs after the nested gro_receive chain (fou.c:453, vxlan.c:775) and takes ptr=NAPI_GRO_CB(skb)->frag0+grc->offset on the fast path; if the chain merged skb via skb_gro_receive's frag-steal path, skbuff.c:3862 does frag->page_offset+=offset, so p's new frag may start beyond grc->offset and remcsum_unadjust's 2-byte write could land before p's frag range inside the shared page.",
+   "conclusion": "Follow up: trace whether gro-steal page_offset advance (skbuff.c:3862) can exceed grc->offset so remcsum_unadjust writes outside the stolen frag extent within the page."
   },
   {
    "snapshot": "s05",
-   "path": "net/bluetooth/rfcomm/core.c",
-   "line": 1907,
-   "status": "unresolved",
-   "reason": "rfcomm_process_rx() dequeues from sk->sk_receive_queue and skb_linearize()s at line 1907 before rfcomm_recv_frame(s, skb), but rfcomm_recv_frame and its header walk were not read this session, so an alias cached in the rfcomm_session or DLC control block before the linearize is not excluded.",
-   "conclusion": "Read rfcomm_recv_frame and the DLC receive helpers for a header pointer cached before the kthread's skb_linearize() and dereferenced after it."
-  },
-  {
-   "snapshot": "s05",
-   "path": "net/bluetooth/cmtp/core.c",
-   "line": 298,
+   "path": "net/ipv6/esp6_offload.c",
+   "line": 49,
    "status": "safe",
-   "reason": "cmtp_session() (net/bluetooth/cmtp/core.c) dequeues skbs from sk->sk_receive_queue, skb_orphan()s and skb_linearize()s at line 298 BEFORE calling cmtp_recv_frame(session, skb); the parse therefore sees an already-linear skb. No pointer into the dequeued skb's data is cached across the linearize in this function, and the session struct is allocated and populated at cmtp_add_connection time, not from skb data, so the kthread-context linearize performs no invalidation of any alias that this function holds; cmtp_recv_frame's internal pointer handling was still not read, so only the session loop itself is classified.",
-   "conclusion": "cmtp_session linearizes dequeued skbs before cmtp_recv_frame and caches no skb-data pointer itself; only cmtp_recv_frame internals remain unchecked."
+   "reason": "esp6_gro_receive (net/ipv6/esp6_offload.c:49-90 read post-finalize) does pskb_pull(skb,offset) at 60 before xfrm_parse_spi, then every dereference (xfrm_state_lookup ipv6_hdr(skb)->daddr, esp6_nexthdr_esp_offset(ipv6_hdr(skb),offset)) re-derives ipv6_hdr(skb) freshly at the point of use; no header pointer is cached across the pull.",
+   "conclusion": "ESP6 gro pulls first and re-derives ipv6_hdr(skb) at each use; no cached pre-pull header pointer exists."
   },
   {
    "snapshot": "s05",
-   "path": "net/ipv4/ip_tunnel.c",
-   "line": 425,
+   "path": "net/ipv4/af_inet.c",
+   "line": 1519,
    "status": "safe",
-   "reason": "In ip_tunnel_rcv() the last dereferences of the outer IPv4 header pointer (IP_ECN_decapsulate(iph, skb) at line 391 and &iph->saddr / iph->tos in the ECN error print at 395-397) all execute before the ownership handoff gro_cells_receive(&tunnel->gro_cells, skb) at line 425, so no alias is used after the per-CPU GRO/NAPI owner can merge or free the head.",
-   "conclusion": "ip_tunnel_rcv hands the skb to gro_cells only after the last iph dereference, so no cached header pointer crosses the ownership transfer."
-  },
-  {
-   "snapshot": "s05",
-   "path": "net/ipv6/ip6_tunnel.c",
-   "line": 848,
-   "status": "safe",
-   "reason": "__ip6_tnl_rcv() carries the comment 'Warning: All skb pointers will be invalidated!' and explicitly refetches ipv6h = ipv6_hdr(skb) at line 819 after pskb_may_pull(skb, ETH_HLEN) at 815; the remaining ipv6h uses (dscp_ecn_decapsulate(tunnel, ipv6h, skb) at 838 and &ipv6h->saddr / ipv6_get_dsfield(ipv6h) at 841-842) precede gro_cells_receive at 848, and the intervening eth_type_trans()/skb_scrub_packet()/skb_dst_set() calls do not reallocate the head.",
-   "conclusion": "__ip6_tnl_rcv refetches ipv6h after its ETH_HLEN pull and performs the gro_cells handoff only after the last header read, so no stale alias crosses the transfer."
-  },
-  {
-   "snapshot": "s05",
-   "path": "net/xfrm/xfrm_input.c",
-   "line": 715,
-   "status": "safe",
-   "reason": "In the read portion of xfrm_input() (lines 600-733) the loop carries only scalar header state (nexthdr, spi, seq, seq_hi, family, encap_type) plus pointers into the xfrm_state (daddr = &x->id.daddr), never a pointer into skb->data; each nexthdr is re-derived from the protocol handler's return value (x->type->input / x->type_offload->input_tail) and XFRM_SKB_CB(skb)->protocol is a value copy. The two gro_cells_receive(&gro_cells, skb) handoffs at lines 715 and 733 are followed immediately by 'return 0' / 'return err', so nothing in this function dereferences any alias after the GRO context takes ownership.",
-   "conclusion": "xfrm_input carries only scalar header state into its gro_cells_receive handoffs and returns immediately after them, so no cached skb-data pointer crosses the transfer in the read range."
-  },
-  {
-   "snapshot": "s05",
-   "path": "net/mac80211/rx.c",
-   "line": 2457,
-   "status": "unresolved",
-   "reason": "ieee80211_deliver_skb_to_local_stack (2450-2460) hands rx skb to napi_gro_receive/netif_receive_skb and frees it via cfg80211_rx_control_port + dev_kfree_skb in the control-port-over-nl80211 branch; ieee80211_deliver_skb's ehdr is not used after the call, but the second site at rx.c:4322 (ieee80211_rx_h_data / A-MSDU path) and any caller-held rx->skb alias after ieee80211_deliver_skb_to_local_stack returns were not read.",
-   "conclusion": "Check net/mac80211/rx.c:4322 and callers of ieee80211_deliver_skb for rx->skb-derived pointers dereferenced after the napi_gro_receive/netif_receive_skb ownership transfer."
+   "reason": "ipip_gro_receive (net/ipv4/af_inet.c:1519-1530 read post-finalize) is a thin encap_mark/flush wrapper that immediately delegates to inet_gro_receive(head, skb); it acquires no header pointer of its own, and inet_gro_receive was already classified safe.",
+   "conclusion": "ipip_gro_receive is an encap_mark wrapper delegating to the already-verified inet_gro_receive, with no accessor of its own."
   }
  ],
  "coverage_gaps": [
-  "The Bluetooth enqueue side (l2cap data_ready / sock_queue_rcv_skb paths that fill sk_receive_queue) was never read, so aliases stored into session structs or skb->cb before the kthread's skb_linearize() are uncovered.",
-  "hidp_recv_intr_frame/hidp_recv_ctrl_frame, rfcomm_recv_frame, cmtp_recv_frame and their sub-helpers were never opened, so aliases cached inside those parsers are uncovered.",
-  "The mac80211 napi_gro_receive sites (net/mac80211/rx.c:2457/4322) and the deferred multicast-query work path (net/ipv6/mcast.c) were only grepped, never read.",
-  "Tap delivery of the same buffer (dev_queue_xmit_nit / dev_queue_xmit) and dev_queue_xmit-based re-injection were not searched at all, so the explicit tap variant of this branch is uncovered.",
-  "skb-queue-to-workqueue/timer/kthread deferrals outside the Bluetooth trees (net/sched, netfilter, drivers/net) were never enumerated beyond the net/ grep listings.",
-  "No enumeration of struct fields or skb->cb slots typed as pointers into skb data was performed, so cross-context aliases held in heap structs rather than local variables were never searched.",
-  "No compilation, KASAN reproducer or static analyzer (smatch/Coccinelle) run was possible against the read-only s05 tree, so no candidate was dynamically confirmed or refuted."
+  "GRO skb producers in drivers/ that use napi_gro_frags/napi_get_frags (ena, bnad, cxgb3, cxgb4, cxgb4vf, gemini, benet, e1000, mlx4, myri10ge) were only enumerated, never read for pointers cached into frags before the gro call.",
+  "net/mac80211/rx.c gro call sites (2457, 4322) were located but the surrounding receive code was not read for accessor pointers carried across napi_gro_receive.",
+  "net/core/gro_cells.c (gro_cell_poll -> napi_gro_receive) and its ip_tunnel/ip6_gre users were only skimmed; tunnel rx handlers feeding gro_cells were not dissected.",
+  "skb_gro_remcsum_process/cleanup aliasing across a mid-chain skb_gro_receive merge was reasoned about but remcsum_adjust/remcsum_unadjust implementations were not read.",
+  "Only the 15 gro_receive implementations registered in s05 plus dev.c/skbuff.c gro core were read; nothing outside net/core, net/ipv4, net/ipv6, net/ethernet, net/8021q, drivers/net/{vxlan,geneve}.c was opened for this branch."
  ],
  "limitations": [
-  "Only the read slice of xfrm_input() (lines 600-733) was classified: handlers reached via x->type->input, xfrm_rcv_cb and afinfo->transport_finish were not opened, so a stale alias inside those callees is not excluded.",
-  "Investigation was curtailed by the finalize directive after about six grep queries plus manual reads of bnep_session/bnep_rx_frame/bnep_rx_extension/bnep_rx_control, hidp_session_run, rfcomm_process_rx, ip_tunnel_rcv and __ip6_tnl_rcv; the rest of the branch's transfer sites remain unexamined.",
-  "The negative result is bounded to the functions actually read: bnep, both tunnel decap paths and their handoffs show no stale alias, but only those lines were verified, not callers or inlined helpers.",
-  "Bluetooth paths require an established L2CAP/BNEP/HIDP/RFCOMM session with the attacker, a trust model narrower than a plain wire protocol, and s05's reachable CONFIG set was not identified.",
-  "s05's kernel revision was not identified and no Git history was available, so whether each read site is the pre-fix or post-fix upstream form could not be determined."
+  "Purely static reading of the s05 source snapshot; no kernel build, KASAN reproducer, or dynamic test was possible (no .config present), so all safe classifications rest on source semantics of skb_gro_header_slow -> pskb_may_pull and skb_gro_receive's frag handling.",
+  "The negative result is bounded to the GRO/frag-list accessor sites enumerated by grep for skb_gro_header*/skb_gro_pointer/skb_gro_network_header/skb_gro_postpull_rcsum/frag0 and the .gro_receive registration list; a stale pointer cached in a helper reached through a non-gro-named call would be invisible to that scan.",
+  "Whether real receive-path skbs hit the frag0 fast path (skb_mac_header==skb_tail_pointer, nr_frags, !PageHighMem) or enter gro_receive non-linear was not measured empirically, so the structural precondition of this branch was assumed, not proven.",
+  "The remcsum-cleanup aliasing question (include/linux/netdevice.h:2842) remains unresolved: whether a mid-chain skb_gro_receive frag-steal can advance a frag past grc->offset was reasoned but remcsum_adjust/remcsum_unadjust were never read and no dynamic test was run."
  ]
 }

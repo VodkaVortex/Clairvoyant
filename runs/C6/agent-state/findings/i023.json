@@ -1,118 +1,89 @@
 {
   "version": 1,
   "intent_id": "i023",
-  "branch": "shinfo-frags-stale-alias",
+  "branch": "returned-skb-pointer-caller-pull",
   "execution_status": "complete",
   "snapshots_checked": [
     "s02"
   ],
-  "findings": [
-    {
-      "snapshot": "s02",
-      "path": "drivers/net/xen-netfront.c",
-      "start": 891,
-      "end": 900,
-      "quote": "if (shinfo->nr_frags == MAX_SKB_FRAGS) {\n\t\t\tunsigned int pull_to = NETFRONT_SKB_CB(skb)->pull_to;\n\n\t\t\tBUG_ON(pull_to <= skb_headlen(skb));\n\t\t\t__pskb_pull_tail(skb, pull_to - skb_headlen(skb));\n\t\t}\n\t\tBUG_ON(shinfo->nr_frags >= MAX_SKB_FRAGS);\n\n\t\tskb_add_rx_frag(skb, shinfo->nr_frags, skb_frag_page(nfrag),",
-      "confidence": "high",
-      "reason": "xennet_fill_frags() caches shinfo = skb_shinfo(skb) at line 882 before the loop; inside the loop it calls __pskb_pull_tail(skb, pull_to - skb_headlen(skb)) at line 895 when shinfo->nr_frags == MAX_SKB_FRAGS, then dereferences the same unrefetched shinfo at lines 891, 897 and uses shinfo->nr_frags as the skb_add_rx_frag() insertion index at line 899. __pskb_pull_tail (net/core/skbuff.c:1604-1717) calls pskb_expand_head() when eat > 0 or the skb is cloned, which allocates a new head buffer and frees the old one together with its skb_shared_info tail, so the cached shinfo points into freed slab memory; it also rewrites nr_frags and the frags array, so even without the free the stale shinfo no longer describes the skb. The untrusted source is a guest-controlled Xen netfront RX ring: the guest chooses the number of extra buffer responses, so it can drive nr_frags to MAX_SKB_FRAGS and force the pull path, and it also controls pull_to via NETFRONT_SKB_CB(skb)->pull_to. Counterevidence checked: the pointer is never re-derived inside the while loop (only nfrag = &skb_shinfo(nskb)->frags[0] is refetched, for the different skb), and there is no early exit or bail-out between the pull and the shinfo->nr_frags read other than the BUG_ON on the stale value itself; upstream fixed this exact function by moving to skb_shinfo(skb) re-reads / frag-count recalculation, and the pattern matches the shift/segment helpers that explicitly warn 'All previous frag pointers might be stale!' (skbuff.c:2684) and 'Caller cannot keep skb_shinfo related pointers past calling here!' (skbuff.c:2628). Caller confirmed: xennet_rx_poll() sets NETFRONT_SKB_CB(skb)->pull_to = rx->status (guest-controlled, clamped only to RX_COPY_THRESHOLD) at line 1023 and calls xennet_fill_frags() at 1032, so the delta passed to __pskb_pull_tail is guest-influenced; the skb itself is freshly built from guest RX responses with frags[0] set from rx->status, so data_len/tailroom are guest-chosen and the pskb_expand_head branch (eat > 0, skbuff.c:1610-1616) is reachable. Literal source at drivers/net/xen-netfront.c:891-900 verified by direct read.",
-      "conclusion": "xennet_fill_frags caches shinfo=skb_shinfo(skb) at 882, __pskb_pull_tail(skb,guest-chosen delta) at 895 can pskb_expand_head and free the old head+shinfo, then shinfo->nr_frags is read at 891/897/899 as the skb_add_rx_frag index: slab UAF read/OOB write on netfront RX."
-    }
-  ],
+  "findings": [],
   "candidates": [
     {
       "snapshot": "s02",
-      "path": "net/core/skbuff.c",
-      "line": 3053,
+      "path": "drivers/net/hyperv/netvsc_drv.c",
+      "line": 302,
       "status": "safe",
-      "reason": "skb_segment() derives frag = skb_shinfo(head_skb)->frags, list_skb = frag_list, mss and nfrags at 3052-3064, but the only reallocating call is skb_cow_head(nskb,...) at 3168 and __skb_linearize(nskb) at 3282, both on the newly allocated/clone segment nskb, never on head_skb, list_skb or frag_skb; the loop refreshes nfrags/frag from skb_shinfo(list_skb) whenever it advances (3139-3140, 3230-3233) and the tail gso_type/gso_size reads at 3304-3305 also target head_skb, which is never reallocated.",
-      "conclusion": "No follow-up needed: skb_segment never reallocates the skb whose shinfo/frags its cached pointers alias."
+      "reason": "Only hit of the interprocedural scan (489 acquisition helpers x all pull-containing callers). netvsc_get_slots reads char *data = skb->data but returns an int slot count (slots + frag_slots), and the caller variable num_data_pgs in netvsc_start_xmit is an int used in page accounting, not a pointer into skb head; no stale pointer dereference exists.",
+      "conclusion": "netvsc_get_slots returns an int derived from skb->data arithmetic, not a head pointer, so the single automated cross-reference hit is a false positive and no stale dereference exists."
     },
     {
       "snapshot": "s02",
-      "path": "net/core/skbuff.c",
-      "line": 1501,
-      "status": "safe",
-      "reason": "___pskb_trim() caches nfrags = skb_shinfo(skb)->nr_frags at 1501 and calls pskb_expand_head(skb,0,0,GFP_ATOMIC) at 1506, but the pre-pull nfrags read is intentional (it is the pre-expansion frag count used only as the loop bound for dropping the same pre-existing frags) and every actual frags[] access goes through a fresh skb_shinfo(skb) dereference (1514, 1521, 1524, 1527); no cached pointer to shinfo or frags[] is held across the expand.",
-      "conclusion": "No follow-up needed: only the integer nfrags is cached and all frags[] accesses refetch skb_shinfo(skb)."
+      "path": "net/ipv6/calipso.c",
+      "line": 914,
+      "status": "unresolved",
+      "reason": "calipso_skbuff_optptr is an acquisition helper that returns a raw pointer into the IPv6 hop-by-hop options inside the skb head; its callers (net/calipso/calipso.c attr setters/delattr on label receive paths) were not yet read for a skb_cow_head/pskb_may_pull between return and dereference.",
+      "conclusion": "Follow up: read calipso_skbuff_optptr callers (calipso_skbuff_setattr/delattr, calipso_deli... in net/calipso/calipso.c) for a skb_cow_head/pskb_may_pull between the returned opt pointer and its dereference."
     },
     {
       "snapshot": "s02",
-      "path": "net/core/skbuff.c",
-      "line": 2653,
-      "status": "safe",
-      "reason": "skb_shift()/skb_prepare_for_shift() is the in-tree exemplar of the invariant: after pskb_expand_head(skb,0,0,GFP_ATOMIC) at 2632 the code explicitly re-derives fragfrom/fragto (2685-2686, 2710-2711, 2738-2739) with the comment 'All previous frag pointers might be stale!' and 'Caller cannot keep skb_shinfo related pointers past calling here!' (2628), so no stale alias survives.",
-      "conclusion": "No follow-up needed: skb_shift refetches all frag pointers after pskb_expand_head, confirming the invariant it obeys."
+      "path": "net/ipv4/cipso_ipv4.c",
+      "line": 1069,
+      "status": "unresolved",
+      "reason": "cipso_v4_optptr returns a struct ipoption * into the IPv4 options area of the skb head; callers such as cipso_v4_error(), cipso_v4_skbuff_setattr()/netlbl_skbuff_setattr() may skb_cow_head or otherwise relocate the head before using the returned opt pointer; not yet read.",
+      "conclusion": "Follow up: read cipso_v4_optptr callers (cipso_v4_error, cipso_v4_skbuff_setattr in net/netlabel) for a head-moving skb_cow_head/pskb_may_pull between the returned opt pointer and its read/write use."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/ethernet/apm/xgene/xgene_enet_main.c",
-      "line": 360,
-      "status": "safe",
-      "reason": "xgene_enet_work_msg() caches the plain integer mss = skb_shinfo(skb)->gso_size at 360 and nr_frags/len at 363-364, then may call skb_linearize(skb) at 371, which frees the frag pages and moves the shinfo; afterwards mss is only read as a value (376, 379, 383) and nr_frags is not reused after line 371, so no pointer into the skb metadata is dereferenced post-linearize (only the value copies are stale, which is semantically identical because linearize does not change gso_size).",
-      "conclusion": "No follow-up needed: only value copies of gso_size/nr_frags survive the linearize, no shinfo/frag pointer is dereferenced."
+      "path": "net/ipv6/mcast_snoop.c",
+      "line": 97,
+      "status": "unresolved",
+      "reason": "ipv6_mc_check_mld_msg returns a struct mld_msg * into the skb head after internal ipv6_mc_may_pull calls; whether any caller (br_multicast, other MLD snoopers) performs a further pull/linearize before dereferencing the returned pointer was not checked.",
+      "conclusion": "Follow up: check whether any ipv6_mc_check_mld_msg caller (net/bridge/br_multicast.c MLD report/query paths) pulls or linearizes the skb again before dereferencing the returned struct mld_msg pointer."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/ethernet/broadcom/tg3.c",
-      "line": 7929,
-      "status": "safe",
-      "reason": "tg3_start_xmit() caches the integer mss = skb_shinfo(skb)->gso_size at 7929 before skb_cow_head(skb, 0) at 7933 and then reads mss at 7961, 7976; gso_size is unaffected by cow_head, and iph = ip_hdr(skb) is correctly derived at 7936 after the cow, with tcph = tcp_hdr(skb) likewise at 7967, so no shinfo-derived pointer is held across the realloc.",
-      "conclusion": "No follow-up needed: only the gso_size value is cached; iph/tcph are derived after skb_cow_head."
+      "path": "net/ipv6/exthdrs_core.c",
+      "line": 65,
+      "status": "unresolved",
+      "reason": "ipv6_find_tlv / ip6_parse_tlv (net/ipv6/exthdrs.c:74) walk attacker-controlled hop-by-hop/destination TLVs and hand out positions/pointers into the skb head; the three-function chain from these helpers through ipv6_rthdr_rcv/ipv6_parse_tlv to a head-moving call was not traced.",
+      "conclusion": "Follow up: trace ip6_parse_tlv and ipv6_find_tlv callers in net/ipv6/exthdrs.c for a cached TLV pointer or pre-pull copy of opt->len that survives a later pskb_may_pull inside the loop or in a caller."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/ethernet/intel/e1000e/netdev.c",
-      "line": 5765,
-      "status": "safe",
-      "reason": "e1000_xmit_frame() caches the integer mss = skb_shinfo(skb)->gso_size at 5765, may call __pskb_pull_tail(skb, pull_size) at 5781 inside the TSO workaround, then reads mss at 5791; __pskb_pull_tail does not modify gso_size, and len is explicitly re-read via len = skb_headlen(skb) at 5786 after the pull, so only a value copy survives and no shinfo/frag pointer is dereferenced after the pull.",
-      "conclusion": "No follow-up needed: len is refetched after __pskb_pull_tail and mss is only a gso_size value copy."
+      "path": "net/openvswitch/flow.c",
+      "line": 455,
+      "status": "unresolved",
+      "reason": "OVS key_extract caches arp_hdr/ip_hdr style pointers (arphdr_ok helper at flow.c:171 returns a pointer into skb head) and the OVS receive path may linearize; not read in this session.",
+      "conclusion": "Follow up: read net/openvswitch/flow.c key_extract/arphdr_ok and its callers for a pointer into skb head that is dereferenced after a pull/linearize performed by a caller or by check_header helpers."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c",
-      "line": 2079,
-      "status": "safe",
-      "reason": "The netxen TX path caches frag_count = skb_shinfo(skb)->nr_frags + 1 at 2079, calls __pskb_pull_tail(skb, delta) at 2091, and then explicitly recomputes frag_count = 1 + skb_shinfo(skb)->nr_frags after the pull, so the stale value is overwritten before use.",
-      "conclusion": "No follow-up needed: frag_count is recomputed from a fresh skb_shinfo() read after the pull."
+      "path": "drivers/net/usb/cdc_ncm.c",
+      "line": 930,
+      "status": "unresolved",
+      "reason": "cdc_ncm_ndp returns a struct usb_cdc_ndp * into the skb head and cdc_ncm_rx_fixup walks attacker-controlled NDP datagram tables on the USB receive path; possible pull/cow between iterations was not checked.",
+      "conclusion": "Follow up: read cdc_ncm_rx_fixup's use of cdc_ncm_ndp-returned pointers across its loop for a head-moving call (pskb_may_pull/skb_cow) between acquiring an NDP/dagram pointer and dereferencing it."
     },
     {
       "snapshot": "s02",
-      "path": "drivers/net/ethernet/qlogic/qlcnic/qlcnic_io.c",
-      "line": 675,
-      "status": "safe",
-      "reason": "Identical shape to netxen: frag_count = skb_shinfo(skb)->nr_frags + 1 at 675 precedes __pskb_pull_tail(skb, delta) at 684 but is recomputed as frag_count = 1 + skb_shinfo(skb)->nr_frags after the pull before any use.",
-      "conclusion": "No follow-up needed: frag_count is recomputed from a fresh skb_shinfo() read after the pull."
-    },
-    {
-      "snapshot": "s02",
-      "path": "drivers/staging/unisys/visornic/visornic_main.c",
-      "line": 164,
-      "status": "safe",
-      "reason": "numfrags = skb_shinfo(skb)->nr_frags at 164 precedes skb_linearize(skb) at 174 but is immediately recomputed as numfrags = skb_shinfo(skb)->nr_frags after the linearize, so the pre-linearize value is discarded before use.",
-      "conclusion": "No follow-up needed: numfrags is recomputed from a fresh skb_shinfo() read after skb_linearize."
-    },
-    {
-      "snapshot": "s02",
-      "path": "net/core/skbuff.c",
-      "line": 3346,
-      "status": "safe",
-      "reason": "skb_gro_receive() derives skbinfo = skb_shinfo(skb) and pinfo = skb_shinfo(lp) at 3346/3357 but performs no head-mutating/reallocating call on any of skb, p or lp (only __skb_pull and list linking), so the aliases cannot go stale within the function.",
-      "conclusion": "No follow-up needed: no pskb_expand_head/cow/pull is applied to the skbs whose shinfo pointers are cached."
+      "path": "net/mac80211/rx.c",
+      "line": 667,
+      "status": "unresolved",
+      "reason": "ieee80211_get_mmie_keyidx (rx.c:667) and ieee80211_parse_qos (rx.c:602) return/header-pointer-style accessors on the 802.11 receive path; a caller-side pskb_may_pull/skb_linearize between their result and use was not traced.",
+      "conclusion": "Follow up: trace ieee80211_get_mmie_keyidx/ieee80211_parse_qos callers in net/mac80211/rx.c for a head-moving call between the returned mmie pointer and its dereference."
     }
   ],
   "coverage_gaps": [
-    "Only within-function flows were scanned: shinfo/frag/frag_list pointers returned by helpers, stored in structs, skb->cb, or held by a caller while a callee pulls/linearizes were never traced interprocedurally.",
-    "net/ protocols were under-covered: of the 97 files with both skb_shinfo() and a realloc helper, only net/core/skbuff.c, xgene/tg3/e1000e/netxen/qlcnic/visornic/xen-netfront were read; GRO/GSO offload (net/ipv4/*_offload.c, net/ipv6/*_offload.c, net/sctp/offload.c), netfilter reassembly (nf_conntrack_reasm.c, reassembly.c), appletalk/ddp.c, bluetooth/l2cap_core.c, openvswitch/flow.c, packet/af_packet.c, tipc/msg.c, iucv, xfrm_ipcomp, ppp_generic, ip6_input.c and udp.c hits were never opened.",
-    "Frag-walking transmit loops that cache skb_frag_t *frag across an skb_orphan_frags()/skb_cow_head() boundary (the skb_segment pattern) were only checked inside skb_segment itself, not in the ~55 files that call skb_frag_address/skb_frag_page together with a realloc helper.",
-    "Cross-file helper-internal reallocation (pskb_expand_head inside nf_nat_mangle_*_packet, skb_make_writable/pskb_expand_head inside ipvs, h323, sip helpers flagged by Fact f015) was not re-audited for callers that additionally hold shinfo/frag/frag_list aliases, only for linear-head aliases in prior intents.",
-    "No compilation, KASAN harness or static-analyzer run was performed against s02; the xen-netfront finding and all safe classifications rest on source reading only.",
-    "The automated scans are line- and brace-based, so multi-line declarations, #ifdef'd bodies, >400-line functions and macros that hide skb_shinfo() derivations can hide additional candidates."
+    "The interprocedural scan only matched textual 'var = helper(...)' assignments in the same caller function; helper results consumed inline, stored into structs/skb->cb, or dereferenced in a third function of a longer chain were invisible.",
+    "The 489-entry acquisition-helper index is heuristic (any function whose return statement mentions skb->data, skb_*_header, *_hdr(skb) or skb_header_pointer); accessor macros and differently-named custom wrappers not returning such patterns were not enumerated as helpers.",
+    "Pull wrappers beyond the grep set (skb_share_check, __skb_pull_tail, ipv6_mc_may_pull, ip_mc_may_pull, driver-private linearize helpers, pskb_carve callers) were only partially modeled, so caller-side invalidations through them could be missed.",
+    "The reverse split (acquisition inline in the caller, head-moving call hidden in a callee like ip_mc_check_igmp/ipv6_mc_check_mld/ipv6_find_tlv) was only screened, not deep-read; prior facts f009/f012 already flagged pieces of it.",
+    "Bluetooth (hci_*, l2cap_core.c), mac80211 wpa.c/rx.c, NFC, CAN, 6lowpan, DSA tag and the ~90 driver-side pull sites flagged in earlier facts were not re-audited from the returned-pointer perspective.",
+    "No compilation, KASAN run, or reproducer was performed (snapshot has no .config), so every conclusion rests on static reading of pskb_may_pull/pskb_expand_head relocation semantics."
   ],
   "limitations": [
-    "Investigation was stopped by the finalize directive after five automated passes (file-intersection, function-scoped derivation-before-realloc scans with three different pointer-derivation regexes) and deep reading of the strongest ten candidates; the remaining ~85 skb_shinfo+realloc files were never opened.",
-    "The xen-netfront finding is a static hypothesis: it requires CONFIG_XEN_NETDEV_FRONTEND, a malicious/compromised guest driving the RX ring to MAX_SKB_FRAGS extra buffers, and a cloned or tailroom-exhausted skb so that __pskb_pull_tail actually calls pskb_expand_head and frees the old head; no runtime or KASAN confirmation was possible in this read-only workspace.",
-    "The impact of the reported site is bounded: the primary use is a stale read of shinfo->nr_frags at lines 891/897/899 feeding skb_add_rx_frag()'s frag index, which becomes a use-after-free read and, if the value is stale-high, an out-of-bounds write into the new (or freed) skb_shared_info frags array; no kernel-version or upstream-fix metadata was available to confirm the fix state.",
-    "Value-only caches (plain integers copied from skb_shinfo()->nr_frags/gso_size) were classified safe on the argument that the head-mutating helpers preserve those scalar values; this was verified for __pskb_pull_tail and skb_cow_head by reading the helpers, but not for every helper at every site.",
-    "Function-boundary detection used brace counting on unpreprocessed source, so a stale alias inside a macro, an inline in a header, or a function with the opening brace on its own line could have been missed by all passes."
+    "Search was stopped by the finalize directive after the acquisition index (489 helpers), a 1631-line pull-site index and one interprocedural cross-reference scan (single false-positive hit at drivers/net/hyperv/netvsc_drv.c:351); no candidate was confirmed as a stale-pointer UAF.",
+    "Function-boundary detection is regex-based (column-0 signatures, comment stripping), so multi-line signatures, macro-defined functions and static inline header helpers may be mis-scoped, producing both false negatives and misattributed hits.",
+    "The top unresolved candidates (calipso, cipso, mcast_snoop, exthdrs, OVS, cdc_ncm, mac80211 rx) each rest on helper-shape evidence only; their caller bodies were not read before the deadline, so they are follow-up hypotheses, not findings."
   ]
 }

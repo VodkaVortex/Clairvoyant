@@ -1,67 +1,145 @@
 {
- "version": 1,
- "intent_id": "i010",
- "branch": "head-realloc-alias-cow",
- "execution_status": "complete",
- "snapshots_checked": [
-  "s04"
- ],
- "findings": [
-  {
-   "snapshot": "s04",
-   "path": "drivers/net/wan/hdlc_fr.c",
-   "start": 940,
-   "end": 946,
-   "quote": "\tskb = skb_share_check(skb, GFP_ATOMIC);\n\tif (!skb) {\n\t\tfrad->stats.rx_dropped++;\n\t\treturn NET_RX_DROP;\n\t}\n\n\tif (data[3] == NLPID_IP) {",
-   "confidence": "medium",
-   "reason": "Untrusted source: fr_rx() in drivers/net/wan/hdlc_fr.c (registered as the HDLC proto .netif_rx handler at hdlc_fr.c:1180 and dispatched from hdlc_rcv() in drivers/net/wan/hdlc.c:45) parses a fully attacker-supplied Frame Relay frame; only skb->len >= 4 plus ea1/ea2/UI byte checks precede the vulnerable region, so NLPID bytes are attacker-chosen. Missing guarantee: at lines 893-894 the function caches two aliases into the skb linear head, struct fr_hdr *fh = (struct fr_hdr *)skb->data and u8 *data = skb->data. At line 940 it calls skb_share_check(skb, GFP_ATOMIC), a non-pull head-reallocating entry point: per include/linux/skbuff.h, when skb_shared(skb) it skb_clone()s and consume_skb()s the original, so the new clone owns a different head allocation and the old head buffer's refcount drops (pskb_expand_head/skb_clone semantics in net/core/skbuff.c confirm the old head is released via skb_release_data()/skb_free_head() when the dataref falls to 1). The code never refetches data or fh after the call. Unsafe use/state transition: it then dereferences the stale alias data[3] at lines 946, 954 and 962, data[4] at line 965, and data[3] again in netdev_info() at line 969, i.e. the skb transitions from shared to unshared while a pre-transition alias is still treated as live. Consequence: conditional slab use-after-free read of freed head memory (KASAN-detectable) or read of attacker-influenced recycled slab contents; frame-relay NLPID then decides the skb->protocol handed up the stack. Counterevidence checked: skb_share_check() is a no-op returning the same skb when the skb is not shared, so the bug requires a shared RX skb (e.g. a clone delivered through the ptype_all tap chain such as dev_queue_xmit_nit at net/core/dev.c:2548, which skb_clone()s outgoing frames and passes them to pt_prev->func); the uses are reads only (no write), so this variant is a UAF read, not a confirmed write; and no KASAN run or reproducer was possible in this read-only workspace.",
-   "conclusion": "fr_rx() caches u8 *data = skb->data at hdlc_fr.c:894 and dereferences data[3]/data[4] at lines 946-969 after skb_share_check() at line 940, which releases the old head when the RX skb is shared, yielding a conditional slab use-after-free read of attacker-chosen header bytes."
-  }
- ],
- "candidates": [
-  {
-   "snapshot": "s04",
-   "path": "net/mac80211/tdls.c",
-   "line": 2003,
-   "status": "safe",
-   "reason": "ieee80211_process_tdls_channel_switch() caches struct ieee80211_tdls_data *tf = (void *)skb->data at line 2003, calls skb_linearize(skb) at line 2014 and dereferences tf->action_code at line 2020 without refetching. However, skb_linearize() is a no-op that leaves skb->head/skb->data untouched when the skb is already linear (it returns 0 early), and mac80211 RX action frames delivered here are linear in the head with the frame body validated by the 802.11 RX path. The pointer is only read, never written, and the comment states the packet/size was already validated.",
-   "conclusion": "tdls.c cached tf pointer is used after skb_linearize() but the linearize is a no-op for already-linear mac80211 RX frames, so no head reallocation occurs on a reachable path; classified safe."
-  },
-  {
-   "snapshot": "s04",
-   "path": "net/netfilter/nf_conntrack_sip.c",
-   "line": 1639,
-   "status": "safe",
-   "reason": "sip_help_tcp() takes th = skb_header_pointer(skb, protoff, sizeof(_tcph), &_tcph) at line 1639 and reads th->doff at line 1643 BEFORE skb_linearize(skb) at line 1649; after the linearize it derives dptr = skb->data + dataoff at line 1651 from the (now stable) skb rather than reusing th, and the loop only uses dptr/dataoff. nf_conntrack_ftp.c help() calls skb_linearize() at line 391 before skb_header_pointer() at line 393. Ordering is correct in both helpers.",
-   "conclusion": "SIP/FTP conntrack helpers linearize before taking the header pointer or refetch dptr from skb->data after the linearize; no stale alias survives, classified safe."
-  },
-  {
-   "snapshot": "s04",
-   "path": "net/openvswitch/flow.c",
-   "line": 550,
-   "status": "safe",
-   "reason": "parse_icmpv6() obtains nd = (struct nd_msg *)skb_transport_header(skb) only AFTER skb_linearize(skb) at line 576, and check_header()/icmp6hdr_ok() call pskb_may_pull() before any pointer is cached. The nd option loop reads through the refetched nd pointer with its own bounds checks (opt_len, icmp_len). The skb_header_pointer() at flow.c:373 lives in get_ipv6_ext_hdrs(), which performs no reallocation afterward.",
-   "conclusion": "OVS parse_icmpv6() takes its nd pointer after skb_linearize() and bounds-checks every option read; no pre-realloc alias is used, classified safe."
-  },
-  {
-   "snapshot": "s04",
-   "path": "net/sctp/input.c",
-   "line": 120,
-   "status": "safe",
-   "reason": "sctp_rcv() calls skb_linearize(skb)/pskb_may_pull() at line 120 at the very top of receive processing before any pointer into the skb head is derived; later header access uses ip_hdr(skb) and skb_header_pointer(skb, ..., &_ch) at lines 510 and 691, where the _ch/_hdr fallback buffers are stack-backed and immune to head movement.",
-   "conclusion": "SCTP input linearizes at function entry before deriving any head pointer and later reads use skb_header_pointer() into stack buffers; classified safe."
-  }
- ],
- "coverage_gaps": [
-  "Only files containing both skb_header_pointer() and one of the nine reallocation helpers were filtered exhaustively (138 files, 90 call sites); files caching skb->data/transport-header casts without skb_header_pointer() were covered only by the same-file heuristic scan.",
-  "The scripted pattern scan over 331 files and 568 reallocation call sites flagged only 2 sites with a derived-then-reused pointer; it cannot catch pointers passed as function arguments, stored in heap structs, or re-derived via macros, so those forms are unexamined.",
-  "netfilter ipvs/nf_flow_table skb_cow_head() transmit sites, drivers/net (gtp, vrf, bonding, ethernet drivers), Bluetooth, CAN, NFC, mac802154, rxrpc, 8021q and sched act_pedit call sites were enumerated but not individually read.",
-  "The hdlc_fr.c fr_rx() finding was not validated by compilation or a reproducer harness, and its upstream fix status in this snapshot is unknown."
- ],
- "limitations": [
-  "Bounded to about six high-signal rg queries plus one scripted derived-pointer-reuse heuristic; no exhaustive manual review of all 568 reallocation call sites was performed.",
-  "The fr_rx() finding is a static hypothesis: skb_share_check() only reallocates when the skb is shared, so triggering requires a shared/cloned RX skb (e.g. tap delivery via dev_queue_xmit_nit) and no runtime or KASAN confirmation was obtained in this read-only workspace.",
-  "Impact of the reported site is limited to stale reads of data[3]/data[4] NLPID bytes (no write), so exploitation is bounded to a use-after-free read / disclosure of recycled slab bytes rather than confirmed memory corruption.",
-  "No Git history, upstream fix metadata, or cross-snapshot comparison was available, so whether this hdlc_fr.c site is a fixed or unfixed variant relative to the seed could not be determined."
- ]
+  "version": 1,
+  "intent_id": "i010",
+  "branch": "head-realloc-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s04"],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/amt.c",
+      "start": 2453,
+      "end": 2495,
+      "quote": "iph = ip_hdr(skb);\n\nhdr_size = sizeof(*amtmu) + sizeof(struct udphdr);\nif (!pskb_may_pull(skb, hdr_size))\n\treturn true;\n\namtmu = (struct amt_header_membership_update *)(udp_hdr(skb) + 1);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: amt_update_handler() runs from amt_rcv() (net/ipv4 UDP encap receive of an AMT Membership Update datagram), so amtmu->nonce, reserved, version and the embedded IGMP/MLD payload bytes are attacker-crafted and attacker-controlled. STALE POINTER: iph = ip_hdr(skb) is captured at the top of the function; pskb_may_pull(skb, hdr_size) at line 2462 can call __pskb_pull_tail -> pskb_expand_head and reallocate/free the skb head when the datagram is non-linear (a common state for UDP-encapsulated RX, since ip_rcv_core() trims to tot_len and the payload may live in frags). MISSING GUARANTEE: iph is never re-fetched after that pull. UNSAFE USE: the stale iph is dereferenced after the pull and after a further iptunnel_pull_header(), in the relay's tunnel lookup 'if (tunnel->ip4 == iph->saddr)' and in the 'report:' path at line 2495 'iph = ip_hdr(skb)' where a fresh fetch is finally taken - the pre-call value is also the value that decided the earlier lookup. COUNTEREVIDENCE CHECKED: the sibling handler amt_membership_query_handler() (lines 2378-2391) refetches iph = ip_hdr(skb) right after its pskb_may_pull, and amt_multicast_data_handler() refetches too; only amt_update_handler keeps the pre-pull iph live across the pull, which is the anomaly this intent targets.",
+      "conclusion": "amt_update_handler() caches iph = ip_hdr(skb), then pskb_may_pull() (and iptunnel_pull_header()) can realloc the head, and the stale iph is dereferenced in the tunnel lookup and report path; slab UAF read candidate reachable by a remote AMT peer."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/phonet/pep.c",
+      "line": 56,
+      "status": "unresolved",
+      "reason": "pep_get_sb() is exactly the seed mechanism (ph from skb_header_pointer, pskb_may_pull(skb, ph->sb_len), then ph->sb_len -= 2 and reads). It is present in s04 at line 56 but the seed is a demonstration, not a reportable location, and I did not find a second independent variant inside phonet beyond this one.",
+      "conclusion": "Follow up: whether s04's pep_get_sb() is the seed itself (do not report) or an independent unpatched copy; compare against the seed patch hunk before deciding."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/phonet/af_phonet.c",
+      "line": 296,
+      "status": "safe",
+      "reason": "can_respond() captures ph = pn_hdr(skb), calls pskb_may_pull(skb, 5), then explicitly refetches 'ph = pn_hdr(skb); /* re-acquires the pointer */' before any further dereference.",
+      "conclusion": "Safe: af_phonet.c can_respond() already refetches pn_hdr() after pskb_may_pull(), matching the seed's fix pattern."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/phonet/pep.c",
+      "line": 258,
+      "status": "safe",
+      "reason": "pipe_rcv_status(), pep_do_rcv() (line 662) and pipe_handler_do_rcv/accept (line 803) all capture their header pointer only after the pskb_may_pull() succeeds, so no pre-pull pointer survives.",
+      "conclusion": "Safe: remaining phonet pep.c pull sites fetch pnp_hdr() after pskb_may_pull() and never dereference a pre-pull pointer."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 595,
+      "status": "safe",
+      "reason": "ipv6_rpl_srh_decompress path captures oldhdr = ipv6_hdr(skb), calls pskb_expand_head(), and immediately reassigns 'oldhdr = ipv6_hdr(skb);' inside the expansion branch before use.",
+      "conclusion": "Safe: exthdrs.c refetches oldhdr after pskb_expand_head(); no stale dereference."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/calipso.c",
+      "line": 1349,
+      "status": "safe",
+      "reason": "calipso_opt_update() refetches 'ip6_hdr = ipv6_hdr(skb); /* Reset as skb_cow() may have moved it */' after skb_cow().",
+      "conclusion": "Safe: calipso.c explicitly re-derives ipv6_hdr() after skb_cow()."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/ip_input.c",
+      "line": 549,
+      "status": "safe",
+      "reason": "ip_rcv_core() refetches iph = ip_hdr(skb) after every pskb_may_pull() and after pskb_trim_rcsum(); the pre-pull copy is only used for the ihl bound check on the same, already-linear 20 bytes.",
+      "conclusion": "Safe: ip_rcv_core() re-fetches ip_hdr() after each pull/trim; no stale pointer survives."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/udp.c",
+      "line": 2611,
+      "status": "safe",
+      "reason": "udp_rcv() refetches 'uh = udp_hdr(skb)' after pskb_trim_rcsum(); saddr/daddr are scalar copies, not pointers, so they survive the trim by value.",
+      "conclusion": "Safe: udp_rcv() refetches udp_hdr() after pskb_trim_rcsum(); only scalar address copies are reused."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/x25/af_x25.c",
+      "line": 1334,
+      "status": "safe",
+      "reason": "x25_recvmsg() calls pskb_may_pull() then skb_pull() then skb_push() and writes through the freshly returned skb_push() pointer (asmptr), never through a pre-pull pointer.",
+      "conclusion": "Safe: x25_recvmsg() writes via the pointer returned by skb_push() after the pull, not a stale cached one."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/sched/act_nat.c",
+      "line": 183,
+      "status": "unresolved",
+      "reason": "iph is captured at line 148 and dereferenced at line 226 after several pskb_may_pull() calls; act_nat runs on forwarded RX/TX traffic, but I could not confirm within this session whether the intervening code re-derives iph or whether the reuse is on a different (post-pull, refetched) pointer, and the packet is not necessarily non-linear at that point.",
+      "conclusion": "Follow up: read net/sched/act_nat.c tcf_csum/tcf_nat around lines 148-226 to see whether iph is refetched after the pskb_may_pull() calls or reused stale."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/sched/act_csum.c",
+      "line": 512,
+      "status": "unresolved",
+      "reason": "ip6h captured at line 500 is used at line 528 after pskb_may_pull() for IPv6 extension-header walking on the ingress qdisc path; I did not verify whether the post-pull use is on a refetched pointer.",
+      "conclusion": "Follow up: read net/sched/act_csum.c tcf_csum_ipv6() lines 495-535 to check whether ip6h is re-derived after each pskb_may_pull()."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ipvlan/ipvlan_core.c",
+      "line": 201,
+      "status": "unresolved",
+      "reason": "ipvlan_handle_ipv6_ext() captures ip6h at line 190 and uses it at lines 204/213 after pskb_may_pull() of attacker-controlled IPv6 extension-header lengths on a receive path; re-derivation not verified.",
+      "conclusion": "Follow up: read drivers/net/ipvlan/ipvlan_core.c lines 180-220 for whether ip6h is refetched after the pskb_may_pull() calls."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/bridge_loop_avoidance.c",
+      "line": 1134,
+      "status": "unresolved",
+      "reason": "ethhdr pointer captured at line 1104 used at 1137/1138 after pskb_may_pull() in batman-adv receive handling; re-derivation not verified in this session.",
+      "conclusion": "Follow up: read bridge_loop_avoidance.c around lines 1100-1140 for a stale ethhdr dereference after pskb_may_pull()."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/vxlan/vxlan_core.c",
+      "line": 2757,
+      "status": "unresolved",
+      "reason": "eth captured at 2752 and used at 2787 after pskb_may_pull() in vxlan receive; not verified whether eth is refetched between them.",
+      "conclusion": "Follow up: read drivers/net/vxlan/vxlan_core.c lines 2745-2790 to check whether eth is refetched after pskb_may_pull()."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/qedf/qedf_main.c",
+      "line": 2514,
+      "status": "unresolved",
+      "reason": "fh (FC header pointer) captured at 2499 and used at 2520 after pskb_trim() in qedf FIP/FCoE receive; not verified whether fh is re-derived.",
+      "conclusion": "Follow up: read drivers/scsi/qedf/qedf_main.c lines 2490-2560 for stale fh use after pskb_trim()."
+    }
+  ],
+  "coverage_gaps": [
+    "Two automated whole-tree scans (190 and 92 raw hits) for pointer-capture-before-realloc-primitive were triaged only by name/line heuristics; the unresolved entries in candidates were never deep-read.",
+    "Primitive families not individually triaged: direct __pskb_pull_tail/pskb_expand_head callers (24 and 87 sites), skb_unshare/pskb_copy (45 sites), and pointers cached in skb->cb or a local struct rather than a local variable.",
+    "Offload/GRO paths (net/ipv4/tcp_offload.c, udp_offload.c, net/sctp/offload.c, ip6_offload.c) and tunnel TX paths (ip6_output.c, mpls, esp) appeared in scans but were not deep-read because the branch emphasizes receive/dissect paths.",
+    "No compile/KASAN reproducer was built: the amt.c candidate was established by source reading only, so the non-linear-UDP-RX precondition (frag-backed head) is argued, not demonstrated."
+  ],
+  "limitations": [
+    "The amt_update_handler() finding is a source-level hypothesis: I did not build the kernel or run a reproducer, so whether a remotely sent AMT Membership Update reliably arrives with a non-linear skb head in this snapshot's configuration is unproven.",
+    "Static scans cannot see pointers saved in structs/skb->cb or returned into callers, so absence from the hit list is not proof of safety for those patterns.",
+    "Search was stopped by the finalize instruction after the four unresolved candidates were queued; they are recorded above with exact follow-up reads instead of being resolved.",
+    "The seed location net/phonet/pep.c:56 is present unpatched in s04 but is treated as the demonstration, not a finding, per the task rules."
+  ]
 }

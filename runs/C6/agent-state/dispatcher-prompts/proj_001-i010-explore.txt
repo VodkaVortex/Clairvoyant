@@ -69,7 +69,7 @@ project:
   id: proj_001
   title: linux-variant-0f71f852a96a
   status: active
-  created_at: 1795884281198
+  created_at: 1795923540168
   reason: null
 facts:
 - id: origin
@@ -78,13 +78,13 @@ facts:
   description: Search every independent snapshot for credible variants of the seed's root-cause mechanism; preserve exact source evidence and resolve every promising candidate.
 - id: f001
   description: |-
-    Mechanism pattern: Untrusted source: an attacker-supplied, potentially non-linear sk_buff arriving on a protocol receive path (packet contents, header lengths, and SB/TLV element lengths are fully attacker-chosen). Missing guarantee: a raw pointer into the skb's linear head data (obtained via skb_header_pointer(), a cast of skb->data / skb_transport_header(), or a pointer carried across a loop) is assumed to remain valid across a later call that may reallocate, move, or re-linearize the skb head (pskb_may_pull()/__pskb_pull_tail(), but equally pskb_expand_head(), skb_linearize(), skb_cow()/skb_cow_head(), skb_unshare()/skb_share_check(), skb_realloc_headroom()); the code never refetches the pointer after the potentially reallocating call. Unsafe use/state transition: the stale pointer is dereferenced (read, and in sibling sites written) after the pull/expand, i.e. the skb transitions from partially-linear to linear while a pre-transition alias is still treated as live. Security-relevant consequence: slab use-after-free read of freed head memory (KASAN-detectable), which can also become a use-after-free write or out-of-bounds access in analogous sites, yielding memory corruption or disclosure of recycled slab contents. Invariant to search for: any cached pointer into skb linear data that survives an skb head-mutating/reallocating call before use.
+    Mechanism pattern: Mechanism: raw pointer into an sk_buff's linear head data is captured, then a call that may relocate/free that head data (pskb_may_pull and friends) executes, and the pre-call pointer is dereferenced afterwards. UNTRUSTED SOURCE: bytes of a remotely received, attacker-crafted packet (attacker controls header/TLV length and type fields that decide how much is pulled and how the header is interpreted) arriving on a receive/dissect path; the skb is typically non-linear, so the pull actually reallocates the head. MISSING GUARANTEE: no invariant that a pointer into skb head data survives a linearization/pull - the code lacks re-fetch (or re-validation) of the header pointer after the call that can move the data, and it also trusts the pre-pull copy of the header fields. UNSAFE USE: read and read-modify-write of the stale pointer (length/type field loads and decrements) after the reallocation, in a helper that runs in softirq receive context. CONSEQUENCE: slab use-after-free read/write on the old head allocation (KASAN 'slab-use-after-free'), potential disclosure of freed-memory bytes into parsed protocol fields and downstream OOB parsing, reachable by any unprivileged remote/local peer able to send the dissected protocol. Transferable invariant: any cached pointer (header pointer, cursor, data+offset) into a mutable skb buffer must be re-derived after every call that can pskb_pull/linearize/expand the head, and length decisions must be made on the post-pull bytes.
 
     Registered branches:
-    - pskb-may-pull-stale-ptr: Find functions that capture a raw pointer into skb head data (skb_header_pointer() result, cast of skb->data/skb_network_header/skb_transport_header, or a 'void *h = skb->data' style local) BEFORE calling pskb_may_pull(), pskb_may_pull_reason(), pskb_pull(), __pskb_pull_tail(), or skb_try_pull_headroom, and then read or write through that pointer AFTER the call. For each candidate, record the exact lines of the pointer derivation, the pull call, and the stale dereference, and verify the pull can actually reallocate (non-linear or short-head skb) so the alias is genuinely invalid. Exclude cases where the pointer is refetched after the pull.
-    - head-realloc-alias-cow: Same invariant via the non-pull reallocation entry points: functions that derive a pointer into skb data and later call skb_linearize(), __skb_linearize(), skb_cow(), skb_cow_head(), pskb_expand_head(), skb_realloc_headroom(), skb_unshare(), skb_share_check(), or skb_copy_expand() and then use the previously derived pointer or previously saved header offset instead of re-reading from the skb. Focus on transmit, encapsulation, and header-push paths where a cloned/shared or non-linear skb forces a real copy that frees the old head.
-    - pull-inside-parse-loop: Find variable-length element parsers (TLV, option, attribute, SB, control-block walks) that iterate over skb data and call a pull/linearize helper inside or between iterations while reusing a pointer that was derived before the loop or in an earlier iteration, so the pull in iteration N invalidates the pointer used in iteration N+1. Include helpers invoked in a loop by a caller that owns the skb. Look for loops whose body both calls pskb_may_pull()/pskb_pull() and dereferences a pointer whose derivation sits outside that iteration.
-    - helper-internal-realloc: Find cases where a pointer into skb data is passed into a helper or stored in per-connection/per-request state, and the helper (or a later call on the same skb) internally performs a pull, linearize, or head expansion that the caller cannot see, leaving the caller's alias dangling. Look for callbacks/dispatch tables invoked with (skb, ptr) pairs, skb-data pointers stored in structs that outlive a nested skb call, and API pairs where one function returns a pointer into an skb that a second function may then mutate. Verify by showing the realloc inside the callee and the dereference in the caller.
+    - pskb-may-pull-stale-pointer: Find functions (mainly under net/, any protocol family) that capture a raw pointer into skb data - via skb_header_pointer(), a cast of skb->data, or an skb_*_header() accessor - then call pskb_may_pull()/pskb_may_pull_reason() and afterwards dereference the pre-call pointer (load, store, or arithmetic like len--/ptr+=) without re-fetching it. For each candidate record function, file, the pointer acquisition, the pull call, and the stale dereference site; exclude cases where the pointer is re-derived or the skb is already known linear.
+    - head-realloc-stale-pointer: Same stale-pointer invariant but with other primitives that can move or free skb head data: skb_linearize(_offset), skb_cow/skb_cow_head, pskb_expand_head, __pskb_pull_tail called directly, pskb_trim/pskb_trim_rcsum, skb_(re)alloc/pskb_copy/skb_unshare. Look for a pointer into skb->data, a paged fragment, or an offloaded header captured before such a call and used after it (including through saved skb->h/nh/mac pointers and pointers cached in skb->cb or a local struct). Record the primitive, the stale pointer's origin, and the post-call use.
+    - dissector-loop-stale-cursor: Focus on iterative packet dissection: while/for loops over skb->len or a header length that walk TLV, option, attribute, or sub-block structures using a pointer/offset cursor into skb data, where an iteration (or a helper called inside it) pulls, trims, or linearizes the skb and the cursor or a nested header pointer is carried into the next iteration or used after the loop without re-validation. Record the loop, the cursor variable, the per-iteration mutating call, and the loop-carried dereference; also flag length fields read before the pull that steer later parsing.
+    - callee-hidden-pull-invalidation: Focus on inter-procedural invalidation: a caller holds a pointer into skb data while calling a helper (custom *_hdr/get_*/parse_*/pull helper, pskb_carve, skb_pull_rcsum, tunnel or reassembly entry points) that internally performs pskb_may_pull/linearize/expand, so the invalidation is invisible at the call site. Trace helpers that can reallocate the head, find callers that keep and later use a pre-call pointer or that pass back pointers into the old head, and record the callee's realloc, the caller's stale pointer, and the dereference.
 intents:
 - id: i001
   sources:
@@ -93,214 +93,214 @@ intents:
   description: derive a transferable Linux-kernel vulnerability mechanism profile
   creator: dispatcher.bootstrap
   worker: linux-variant-bootstrap
-  last_heartbeat_at: 1795884476060
-  created_at: 1795884281254
-  concluded_at: 1795884476060
+  last_heartbeat_at: 1795923624746
+  created_at: 1795923540220
+  concluded_at: 1795923624746
 - id: i002
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s01; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795884476157
-  created_at: 1795884476131
+  last_heartbeat_at: 1795923624851
+  created_at: 1795923624831
   concluded_at: null
 - id: i003
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s02; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s02 and no other snapshot.
+  description: SNAPSHOT=s02; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795884476160
-  created_at: 1795884476132
+  last_heartbeat_at: 1795923624854
+  created_at: 1795923624832
   concluded_at: null
 - id: i004
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s03; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s03 and no other snapshot.
+  description: SNAPSHOT=s03; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795884476156
-  created_at: 1795884476133
+  last_heartbeat_at: 1795923624855
+  created_at: 1795923624833
   concluded_at: null
 - id: i005
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795884476158
-  created_at: 1795884476134
+  last_heartbeat_at: 1795923624852
+  created_at: 1795923624834
   concluded_at: null
 - id: i006
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s05; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s05 and no other snapshot.
+  description: SNAPSHOT=s05; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
-  worker: null
-  last_heartbeat_at: null
-  created_at: 1795884476136
+  worker: linux-variant-explore
+  last_heartbeat_at: 1795923624853
+  created_at: 1795923624835
   concluded_at: null
 - id: i007
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s01; BRANCH=head-realloc-alias-cow; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=head-realloc-stale-pointer; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476137
+  created_at: 1795923624836
   concluded_at: null
 - id: i008
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s02; BRANCH=head-realloc-alias-cow; Search only snapshots/s02 and no other snapshot.
+  description: SNAPSHOT=s02; BRANCH=head-realloc-stale-pointer; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476138
+  created_at: 1795923624836
   concluded_at: null
 - id: i009
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s03; BRANCH=head-realloc-alias-cow; Search only snapshots/s03 and no other snapshot.
+  description: SNAPSHOT=s03; BRANCH=head-realloc-stale-pointer; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476139
+  created_at: 1795923624837
   concluded_at: null
 - id: i010
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=head-realloc-alias-cow; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=head-realloc-stale-pointer; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476140
+  created_at: 1795923624838
   concluded_at: null
 - id: i011
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s05; BRANCH=head-realloc-alias-cow; Search only snapshots/s05 and no other snapshot.
+  description: SNAPSHOT=s05; BRANCH=head-realloc-stale-pointer; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476140
+  created_at: 1795923624838
   concluded_at: null
 - id: i012
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s01; BRANCH=pull-inside-parse-loop; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476141
+  created_at: 1795923624839
   concluded_at: null
 - id: i013
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s02; BRANCH=pull-inside-parse-loop; Search only snapshots/s02 and no other snapshot.
+  description: SNAPSHOT=s02; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476142
+  created_at: 1795923624839
   concluded_at: null
 - id: i014
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s03; BRANCH=pull-inside-parse-loop; Search only snapshots/s03 and no other snapshot.
+  description: SNAPSHOT=s03; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476143
+  created_at: 1795923624840
   concluded_at: null
 - id: i015
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=pull-inside-parse-loop; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476144
+  created_at: 1795923624841
   concluded_at: null
 - id: i016
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s05; BRANCH=pull-inside-parse-loop; Search only snapshots/s05 and no other snapshot.
+  description: SNAPSHOT=s05; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476144
+  created_at: 1795923624841
   concluded_at: null
 - id: i017
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s01; BRANCH=helper-internal-realloc; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476145
+  created_at: 1795923624842
   concluded_at: null
 - id: i018
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s02; BRANCH=helper-internal-realloc; Search only snapshots/s02 and no other snapshot.
+  description: SNAPSHOT=s02; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476146
+  created_at: 1795923624842
   concluded_at: null
 - id: i019
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s03; BRANCH=helper-internal-realloc; Search only snapshots/s03 and no other snapshot.
+  description: SNAPSHOT=s03; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476147
+  created_at: 1795923624843
   concluded_at: null
 - id: i020
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=helper-internal-realloc; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476148
+  created_at: 1795923624843
   concluded_at: null
 - id: i021
   sources:
   - f001
   target_fact: null
-  description: SNAPSHOT=s05; BRANCH=helper-internal-realloc; Search only snapshots/s05 and no other snapshot.
+  description: SNAPSHOT=s05; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795884476148
+  created_at: 1795923624844
   concluded_at: null
 hints:
 - id: h001
   content: Use only the public workspace. Never inspect Git metadata or hidden evaluation data. Plan complementary semantic branches rather than only seed-name searches.
   creator: variant-adapter
-  created_at: 1795884281198
+  created_at: 1795923540168
 
 ```
 
@@ -311,6 +311,6 @@ i010
 
 ### Current Intent Description
 ```
-SNAPSHOT=s04; BRANCH=head-realloc-alias-cow; Search only snapshots/s04 and no other snapshot.
+SNAPSHOT=s04; BRANCH=head-realloc-stale-pointer; Search only snapshots/s04 and no other snapshot.
 ```
 

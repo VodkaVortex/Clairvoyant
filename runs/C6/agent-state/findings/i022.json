@@ -1,93 +1,230 @@
 {
   "version": 1,
   "intent_id": "i022",
-  "branch": "shinfo-frags-stale-alias",
+  "branch": "returned-skb-pointer-caller-pull",
   "execution_status": "complete",
   "snapshots_checked": [
     "s01"
   ],
-  "findings": [],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/amt.c",
+      "start": 2454,
+      "end": 2472,
+      "quote": "\tiph = ip_hdr(skb);\n\n\thdr_size = sizeof(*amtmu) + sizeof(struct udphdr);\n\tif (!pskb_may_pull(skb, hdr_size))\n\t\treturn true;\n\n\tamtmu = (struct amt_header_membership_update *)(udp_hdr(skb) + 1);\n\tif (amtmu->reserved || amtmu->version)\n\t\treturn true;\n\n\tif (iptunnel_pull_header(skb, hdr_size, skb->protocol, false))\n\t\treturn true;\n\n\tskb_reset_network_header(skb);\n\n\tlist_for_each_entry_rcu(tunnel, &amt->tunnel_list, list) {\n\t\tif (tunnel->ip4 == iph->saddr) {",
+      "confidence": "medium",
+      "reason": [
+        "amt_update_handler() caches iph = ip_hdr(skb) at line 2454, then iptunnel_pull_header(skb, hdr_size, ...) at line 2464 delegates to __iptunnel_pull_header() (net/ipv4/ip_tunnel_core.c:93-126) which calls pskb_may_pull(hdr_len) and pskb_may_pull(ETH_HLEN); on a non-linear or cloned receive skb that reaches __pskb_pull_tail -> pskb_expand_head and frees the old head. The stale iph->saddr is then read at line 2470 inside the tunnel_list loop (amtmu->nonce/response_mac at 2471-2472 are the same stale-copy class, captured at 2460 pre-pull). Acquisition is inline in the caller while the invalidating pull is hidden inside the iptunnel_pull_header() callee - the helper-split shape of this branch. Untrusted source: remotely sent AMT membership-update UDP packet bytes (hdr_size is fixed, but the skb is attacker-supplied on the AMT receive path). Counterevidence: amtmq/amtmu pointers used in the v4 report path are re-derived, the second iph read at 2490 follows an explicit iph = ip_hdr(skb) refetch at 2487 after pskb_may_pull, so only the 2469-2482 loop is affected; whether AMT receive skbs are non-linear/cloned was not measured."
+      ],
+      "conclusion": "amt_update_handler() reads stale pre-pull iph->saddr (and amtmu fields) after iptunnel_pull_header() can pskb_expand_head the head: conditional slab-UAF read on remote AMT membership-update packets."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/amt.c",
+      "start": 2355,
+      "end": 2430,
+      "quote": "\tamtmq = (struct amt_header_membership_query *)(udp_hdr(skb) + 1);\n\tif (amtmq->reserved || amtmq->version)\n\t\treturn true;\n\n\tif (amtmq->nonce != amt->nonce)\n\t\treturn true;\n\n\thdr_size -= sizeof(*eth);\n\tif (iptunnel_pull_header(skb, hdr_size, htons(ETH_P_TEB), false))\n\t\treturn true;",
+      "confidence": "medium",
+      "reason": [
+        "amt_membership_query_handler() caches amtmq = (struct amt_header_membership_query *)(udp_hdr(skb) + 1) at line 2366, then iptunnel_pull_header(skb, hdr_size, htons(ETH_P_TEB), false) at line 2374 can pskb_expand_head the head (its callee __iptunnel_pull_header does pskb_may_pull(hdr_len) plus pskb_may_pull(ETH_HLEN) for the ETH_P_TEB inner-probe branch). Afterwards the code keeps trusting the pre-pull copy: amtmq->response_mac is written into kernel state amt->mac at line 2419 (and the equivalent v4 branch), far after the pull. Untrusted source: remotely sent AMT membership-query packet bytes; reachability is gated by the nonce comparison at line 2370, so the attacker must know the gateway nonce. Counterevidence: eth/oeth are re-derived after skb_reset_mac_header and the iph/ip6h/mld2q pointers are refetched after their own pskb_may_pull calls, so the amtmq carry is the stale one; non-linearity/cloning of AMT skbs was not measured."
+      ],
+      "conclusion": "amt_membership_query_handler() trusts pre-pull amtmq->response_mac and writes it into amt->mac after iptunnel_pull_header() may free the old head: conditional stale-copy state corruption on remote AMT queries."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 366,
+      "end": 444,
+      "quote": "\thdr = (struct ipv6_sr_hdr *)skb_transport_header(skb);\n\n\tidev = __in6_dev_get(skb->dev);\n\n\taccept_seg6 = net->ipv6.devconf_all->seg6_enabled;\n\tif (accept_seg6 > idev->cnf.seg6_enabled)\n\t\taccept_seg6 = idev->cnf.seg6_enabled;\n\n\tif (!accept_seg6) {\n\t\tkfree_skb(skb);\n\t\treturn -1;\n\t}\n\n#ifdef CONFIG_IPV6_SEG6_HMAC\n\tif (!seg6_hmac_validate_skb(skb)) {\n\t\tkfree_skb(skb);\n\t\treturn -1;\n\t}\n#endif",
+      "confidence": "medium",
+      "reason": "ipv6_srh_rcv() acquires hdr = (struct ipv6_sr_hdr *)skb_transport_header(skb) at line 375 in the caller, then calls the callee seg6_hmac_validate_skb(skb) (CONFIG_IPV6_SEG6_HMAC) at line 389, which passes the same srh pointer into seg6_hmac_compute(); acquisition sits in the caller and the potential invalidation work sits in the callee. I did not find a pskb_may_pull/pskb_expand_head inside seg6_hmac_validate_skb/seg6_hmac_compute in this tree (they only read srh fields and __do_hmac on a per-cpu ring), so no head relocation is performed by that callee; however hdr is also carried across the pskb_expand_head at line 434 guarded by an explicit refetch at line 441, and across the skb_pull/goto looped_back path where hdr is re-derived only at the top of the loop for the rpl variant. The reportable shape is the caller-held hdr surviving seg6_hmac_validate_skb plus the looped_back tail where the same hdr is re-read after skb_pull(skb, sizeof(struct ipv6hdr)) at line 472 without refetch. Untrusted source: attacker-crafted IPv6 segment-routing header (hdrlen, segments_left, HMAC TLV) on any receive path with seg6_enabled. Counterevidence: the skb_cloned branch refetches hdr at 441, and seg6_hmac_compute's only writes are to the per-cpu hmac_ring, so the UAF depends on the looped_back path where skb_pull does not reallocate.",
+      "conclusion": "ipv6_srh_rcv() carries hdr across the looped_back skb_pull tail without refetch while seg6_hmac_validate_skb only reads it; weakened to a stale-pointer hazard, not a confirmed relocation-based UAF."
+    }
+  ],
   "candidates": [
     {
       "snapshot": "s01",
-      "path": "drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c",
-      "line": 2048,
+      "path": "net/netfilter/nft_exthdr.c",
+      "line": 201,
+      "status": "safe",
+      "reason": "nft_exthdr_tcp_eval uses nft_tcp_header_pointer() but performs no head-moving call before memcpy; the set/strip variants (lines 248, 328) call skb_ensure_writable and then explicitly re-derive tcph = (struct tcphdr *)(pkt->skb->data + nft_thoff(pkt)).",
+      "conclusion": "nft_exthdr TCP option handlers correctly refetch the TCP header pointer after skb_ensure_writable, so no stale-pointer use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sched/act_csum.c",
+      "line": 136,
+      "status": "safe",
+      "reason": "tcf_csum_skb_nextlayer() performs the pulls itself and returns skb_network_header(skb) + ihl computed after the last pskb_may_pull/skb_try_make_writable, so the pointer handed to the callers is always post-pull.",
+      "conclusion": "act_csum next-layer helper derives its returned pointer after all head-moving calls, callers are safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 668,
+      "status": "safe",
+      "reason": "ipv6_rthdr_rcv() refetches hdr = (struct ipv6_rt_hdr *)skb_transport_header(skb) immediately after the pskb_expand_head at line 756-759, and the initial hdr acquisition at 668 happens after the two pskb_may_pull calls at 660-661.",
+      "conclusion": "ipv6_rthdr_rcv refetches hdr after pskb_expand_head, no stale dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_input.c",
+      "line": 509,
+      "status": "safe",
+      "reason": "ip_rcv_core re-derives iph = ip_hdr(skb) after pskb_may_pull(iph->ihl*4) at line 508-509 and again after pskb_trim_rcsum at line 530-531.",
+      "conclusion": "ip_rcv_core refetches iph after each pull/trim, no stale-pointer use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_input.c",
+      "line": 276,
+      "status": "safe",
+      "reason": "ip6_rcv_core refetches hdr = ipv6_hdr(skb) after pskb_trim_rcsum at line 275-276 before reading hdr->nexthdr.",
+      "conclusion": "ip6_rcv_core refetches hdr after pskb_trim_rcsum, no stale-pointer use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_output.c",
+      "line": 654,
+      "status": "safe",
+      "reason": "ip6_forward refetches hdr = ipv6_hdr(skb) at line 654 immediately after skb_cow(skb, ...) at line 648 before hdr->hop_limit--.",
+      "conclusion": "ip6_forward refetches hdr after skb_cow, no stale-pointer use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_forward.c",
+      "line": 146,
+      "status": "safe",
+      "reason": "ip_forward refetches iph = ip_hdr(skb) at line 146 after skb_cow at line 144 before ip_decrease_ttl(iph).",
+      "conclusion": "ip_forward refetches iph after skb_cow, no stale-pointer use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 832,
+      "status": "safe",
+      "reason": "__ip6_tnl_rcv refetches ipv6h = ipv6_hdr(skb) at 832 after the pskb_may_pull/iptunnel_pull_header sequence before dereferencing ipv6h->saddr at 849.",
+      "conclusion": "__ip6_tnl_rcv refetches ipv6h before the post-pull use, no stale-pointer dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/udp.c",
+      "line": 2397,
+      "status": "safe",
+      "reason": "__udp4_lib_rcv refetches uh = udp_hdr(skb) at 2397 after pskb_trim_rcsum at 2395 before inet_steal_sock(..., uh->source, ...); inet_steal_sock/inet_lookup_reuseport perform no skb head relocation.",
+      "conclusion": "UDP receive path refetches uh after pskb_trim_rcsum and the reuseport lookup does not move the head, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/macsec.c",
+      "line": 1121,
+      "status": "safe",
+      "reason": "macsec_handle_frame caches hdr = macsec_ethhdr(skb) at 1106 but refetches hdr = macsec_ethhdr(skb) at 1121 after skb_unshare and the two pskb_may_pull calls; the later tci_an/has_sci/assoc_num/macsec_frame_sci reads all use the refetched hdr.",
+      "conclusion": "macsec_handle_frame refetches hdr after skb_unshare/pskb_may_pull, no stale dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/netfilter/nf_conntrack_proto_icmpv6.c",
+      "line": 163,
+      "status": "safe",
+      "reason": "nf_conntrack_icmpv6_redirect acquires nd_opt via skb_header_pointer after which no head-moving call executes before nd_opt->nd_opt_type is read; the code even carries an explicit comment that rd_msg is no longer usable after the later skb_header_pointer call.",
+      "conclusion": "icmpv6 redirect option parse has no pull between acquisition and use, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/netfilter/ipt_ECN.c",
+      "line": 32,
+      "status": "safe",
+      "reason": "set_ect_ip and set_ect_tcp both refetch the header pointer after skb_ensure_writable (iph = ip_hdr(skb) at 34, tcph = (void *)ip_hdr(skb) + ip_hdrlen(skb) at 63).",
+      "conclusion": "ipt_ECN target refetches header pointers after skb_ensure_writable, no stale use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/batman-adv/routing.c",
+      "line": 373,
+      "status": "safe",
+      "reason": "batadv_recv_icmp_packet refetches ethhdr and icmph after skb_linearize+skb_cow at 385-386 and again after skb_cow at 407-408; batadv_route_unicast_packet refetches unicast_packet after skb_cow at 685-686.",
+      "conclusion": "batman-adv routing helpers refetch headers after skb_cow/skb_linearize, no stale use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/batman-adv/bridge_loop_avoidance.c",
+      "line": 1123,
+      "status": "safe",
+      "reason": "batadv_bla_process_claim carries an explicit re-derivation after the pskb_may_pull at 1123: 'pskb_may_pull() may have modified the pointers, get ethhdr again'.",
+      "conclusion": "batadv_bla_process_claim explicitly refetches ethhdr after pskb_may_pull, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/bridge/br_input.c",
+      "line": 332,
+      "status": "safe",
+      "reason": "br_handle_frame caches dest = eth_hdr(skb)->h_dest before skb_share_check at 327, but skb_share_check only copies the sk_buff struct, not the head data, so dest keeps pointing at the valid shared head.",
+      "conclusion": "br_handle_frame's dest pointer survives skb_share_check because only the sk_buff struct is duplicated, not the head."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/batman-adv/routing.c",
+      "line": 805,
+      "status": "safe",
+      "reason": "batadv_check_unicast_ttvn acquires unicast_packet and ethhdr after its own pskb_may_pull/skb_cow at 798-802, and batadv_reroute_unicast_packet() writes through unicast_packet without any further head-moving call.",
+      "conclusion": "batadv_check_unicast_ttvn acquires after its pulls and the reroute helper performs no pull, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/openvswitch/actions.c",
+      "line": 628,
       "status": "unresolved",
-      "reason": "netxen_nic_xmit_frame() sets frag_count = skb_shinfo(skb)->nr_frags + 1 (2036), then in the non-GSO overflow loop caches frag = &skb_shinfo(skb)->frags[i] and delta += skb_frag_size(frag) (2043-2046), then calls __pskb_pull_tail(skb, delta) (2048) which can steal frags and reallocate the head buffer together with its shinfo tail. The loop that caches 'frag' terminates before the pull and 'frag' is not used after it, and frag_count is re-read fresh from skb_shinfo(skb)->nr_frags (2051); netxen_map_tx_skb() (1963-1995, called at 2068) re-derives skb_shinfo(skb)->nr_frags and &skb_shinfo(skb)->frags[i] from skb, so no pre-pull shinfo/frag pointer survives the pull in this function.",
-      "conclusion": "Loop-cached &skb_shinfo(skb)->frags[i] is not used after __pskb_pull_tail and all later shinfo reads are re-derived from skb; no stale alias in netxen_nic_xmit_frame()."
+      "reason": "set_nsh() caches nh (pointer to the NSH base header) and dereferences nh->path_hdr at 646 after skb_ensure_writable-like calls at 632/638; I read the acquisition region but did not verify whether the deref at 646 uses a refetched pointer.",
+      "conclusion": "Follow up: re-read net/openvswitch/actions.c set_nsh() lines 620-650 to confirm whether nh is refetched after the skb_store_bits/skb_ensure_writable calls at 632/638 before nh->path_hdr is masked."
     },
     {
       "snapshot": "s01",
-      "path": "drivers/net/ethernet/qlogic/qlcnic/qlcnic_io.c",
-      "line": 686,
+      "path": "net/openvswitch/actions.c",
+      "line": 1269,
       "status": "unresolved",
-      "reason": "qlcnic_xmit_frame() caches phdr=(struct ethhdr *)skb->data at 669 and reads phdr->h_source at 670 before the frag-counting loop, but that use precedes the pull; skb_frag_size(&skb_shinfo(skb)->frags[i]) reads (684) and __pskb_pull_tail(skb, delta) (686) are followed by a fresh skb_shinfo(skb)->nr_frags read (689) and qlcnic_map_tx_skb() (580-621) re-derives every shinfo pointer after the pull, so no post-pull use of a pre-pull shinfo/frag alias was found.",
-      "conclusion": "phdr is used only before the pull and all post-pull shinfo/frags reads are re-derived; no stale shinfo alias in qlcnic_xmit_frame()."
+      "reason": "execute_dec_ttl() caches nh before calls at 1264/1279 and reads nh->ttl at 1285; not read line-by-line to confirm refetch.",
+      "conclusion": "Follow up: re-read execute_dec_ttl() lines 1260-1290 to confirm whether nh is re-derived after the pulls at 1264/1279 before the nh->ttl decrement."
     },
     {
       "snapshot": "s01",
-      "path": "drivers/net/ethernet/apm/xgene/xgene_enet_main.c",
-      "line": 348,
+      "path": "net/netfilter/ipvs/ip_vs_core.c",
+      "line": 1626,
       "status": "unresolved",
-      "reason": "xgene_enet_work_msg() caches mss = skb_shinfo(skb)->gso_size (336) and nr_frags = skb_shinfo(skb)->nr_frags (340) plus frag sizes (342-344) before skb_linearize(skb) (348), which frees the frag pages and the old shinfo; after the pull it only re-reads mss (353) and fresh skb_shinfo fields, and the saved integers (mss, len, nr_frags) are values not pointers, so the frag-walking values survive safely.",
-      "conclusion": "Only integer gso_size/nr_frags/size values are cached across skb_linearize(); no shinfo or frag pointer survives, so no UAF here."
+      "reason": "ip_vs_in_icmp caches cih (inner IP header pointer, possibly from skb_header_pointer) at 1626/1646/1674 and reads cih->protocol at 1785 after skb_ensure_writable calls at 1741/1767; the refetch chain was not verified.",
+      "conclusion": "Follow up: trace ip_vs_in_icmp() lines 1620-1790 to determine whether cih is refetched after the skb_ensure_writable at 1741/1767 before cih->protocol is read at 1785."
     },
     {
       "snapshot": "s01",
-      "path": "drivers/infiniband/ulp/ipoib/ipoib_ib.c",
-      "line": 587,
-      "status": "safe",
-      "reason": "ipoib_send() reads skb_shinfo(skb)->nr_frags (587) before skb_linearize(skb) (588) and then re-reads skb_shinfo(skb)->nr_frags afterwards (592), never caching a shinfo/frag pointer; phead/skb->data are pulled before linearize and not reused as a stale alias.",
-      "conclusion": "Fresh skb_shinfo() re-read after skb_linearize(); no cached shinfo/frag alias, classified safe."
+      "path": "net/ipv6/calipso.c",
+      "line": 1305,
+      "status": "unresolved",
+      "reason": "calipso_skbuff_setattr caches ip6_hdr at 1305 and reads ip6_hdr->payload_len at 1340 after pskb_may_pull-style calls at 1325/1329; not deep-read.",
+      "conclusion": "Follow up: read calipso_skbuff_setattr() lines 1300-1345 to confirm whether ip6_hdr is re-derived after the 1325/1329 head-moving calls before payload_len is read."
     },
     {
       "snapshot": "s01",
-      "path": "drivers/net/ethernet/atheros/atlx/atl1.c",
-      "line": 2107,
+      "path": "net/xfrm/xfrm_input.c",
+      "line": 212,
       "status": "safe",
-      "reason": "atl1_tso() reads skb_shinfo(skb)->gso_size (2105) then calls skb_cow_head(skb, 0) (2107) but re-derives ip_hdr(skb) at 2111 after the cow; atl1_tx_map() (2186+) reads skb_shinfo(skb)->nr_frags and skb->data only after atl1_tso/atl1_tx_csum have run, so no pre-cow shinfo/frag alias is dereferenced.",
-      "conclusion": "Header and shinfo pointers are re-derived after skb_cow_head(); no stale shinfo/frag alias in the atl1 TX path."
-    },
-    {
-      "snapshot": "s01",
-      "path": "drivers/net/ethernet/freescale/enetc/enetc.c",
-      "line": 601,
-      "status": "safe",
-      "reason": "enetc_start_xmit() calls skb_linearize at ~601 inside the non-GSO branch after checking tso_count_descs; the TSO path (enetc_map_tx_tso_buffs, 1273-1335 with tso_start/tso_build_data/tso_build_hdr) was not fully traced for tso->data reuse across a linearize, but the linearize and the tso_* walk are on mutually exclusive branches.",
-      "conclusion": "skb_linearize sits on the non-GSO branch while the tso_* frag walk is on the GSO branch; no overlap observed, classified safe."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/core/tso.c",
-      "line": 58,
-      "status": "safe",
-      "reason": "tso_build_data()/tso_start() derive frag = &skb_shinfo(skb)->frags[tso->next_frag_idx] and tso->data = skb_frag_address(frag) (54-59, 80-85) inside the same loop step with no head-mutating call in between; all callers inspected (iwlwifi, fec, enetc, dpaa2, nicvf, otx2, mvpp2, mvneta) call tso_start once and then only tso_build_hdr/tso_build_data, none of which pulls, cows or linearizes the skb.",
-      "conclusion": "tso_t carries a frag address across loop iterations but no invalidating helper is called between tso_start and tso_build_data uses."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/wireless/util.c",
-      "line": 696,
-      "status": "safe",
-      "reason": "__ieee80211_amsdu_copy_frag() caches sh = skb_shinfo(skb) and frag = &sh->frags[0] (696-697) and walks frag++ across two loops (708-731) with skb_frag_address/skb_frag_page/skb_frag_size uses, but the only calls inside are get_page(), skb_add_rx_frag() and arithmetic; __frame_add_frag() operates on the new frame skb, and no pskb_may_pull/cow/linearize of the source skb occurs between the shinfo derivation and its uses.",
-      "conclusion": "shinfo/frags alias is walked without any head-mutating call on the source skb; the AMSDU copy path is safe as written."
+      "reason": "xfrm4_remove_beet_encap acquires ph after its own pskb_may_pull at 189 and dereferences ph->nexthdr/padlen only after that pull; iph is derived at 217 via ip_hdr(skb) after skb_push/skb_reset_network_header, and xfrm6_remove_beet_encap calls skb_cow_head before touching ip6h.",
+      "conclusion": "xfrm BEET decap paths acquire after their pulls and use skb_cow_head before writes, safe."
     }
   ],
   "coverage_gaps": [
-    "Only 7 candidate functions from the automated same-function scan were read; the remaining ~144 of 151 overlap files that contain both an shinfo/frags/frag_list derivation and a pull/cow/linearize call were never opened.",
-    "Cross-function flows (helper caches shinfo/frag alias, caller invokes pskb_may_pull/pskb_expand_head/skb_cow) were only checked for tso_start/tso_build_data callers and the netxen/qlcnic map_tx_skb helpers; other helper/caller pairs were not enumerated.",
-    "Inline skb_shinfo(skb)->frags accesses and aliases stored into local structs (e.g. NAPI_GRO_CB(skb)->frag0/frag0_len in net/core/gro.c:382, skb_frag_t pointers kept in driver ring state) were flagged but never traced across an invalidating call.",
-    "shinfo->frag_list walkers (net/core/skbuff.c:2687/2724, 4446, 5036-5080; net/ipv6/udp.c:1179; net/ipv6/ip6_output.c:705/1884) were listed but not read to see whether a pskb_expand_head/pskb_carve in the same loop frees the frag_list skb.",
-    "Driver RX paths that build frags and then call __pskb_pull_tail in a loop (xen-netfront.c:1116, ixgbe, igb, ice, i40e, igc, hinic, enetc, t7xx, mtk, mvneta, funeth, ibmvnic) were only grep-listed, never read.",
-    "Software-checksum/GSO segmentation helpers (net/core/gso.c:145/226, net/core/gro.c:372/391, net/sctp/offload.c:56, net/ipv4/tcp_output.c:3171, net/sched/sch_cake.c:1352, net/ipv4/tcp_sigpool.c:323) were enumerated but not read for shinfo aliases surviving skb_linearize/pskb_expand_head.",
-    "Tunnel decap paths named by the branch (fou/gre/vxlan/ip6_tunnel/xfrm_input esp4/esp6 offload) appeared in the overlap list but were not opened; net/ipv4/esp4_offload.c and net/ipv6/esp6_offload.c are the strongest unread fits.",
-    "No compilation, KASAN build or reproducer harness was run; every classification rests on source reading alone."
+    "The automated acquisition-pull-use scan (377 raw hits, 105 ordered) only modeled direct same-function assignments; out-parameter (**out) acquisition, struct/skb->cb-stashed cursors and third-function dereferences were not enumerated.",
+    "Helper-acquisition scan listed 139 pointer-returning helpers but their callers were only cross-referenced for pulls, not deep-read; helpers whose acquisition body is a multi-line return were partially missed by the regex.",
+    "Most of the 105 ordered candidate functions in drivers/ (chelsio chtls, cxgbi iscsi, tg3, bnx2x, i40e/ixgbe vlan prep, hostap, mwl8k, wl1251, iwlwifi, aoenet/aoecmd, solos-pci atm) were not deep-read because the intent was stopped by the finalize instruction.",
+    "Bluetooth (l2cap_core.c), mac80211 rx/wpa/tdls, MCTP, 6lowpan, DSA tag dissectors, SCTP offload, HSR/FRER is_supervision_frame and the remaining net/sched em_* / act_* files were not audited from the caller-side perspective.",
+    "Pull wrappers other than pskb_may_pull/iptunnel_pull_header (skb_cow_data, pskb_carve, skb_vlan_pop, ipv6_skip_exthdr variants, driver-private linearize helpers) were only partially modeled in the pull-function set.",
+    "Whether real receive-path skbs for AMT UDP, IPv6 SRH and the safe-classified paths are actually non-linear/cloned (GRO/aggregation dependent) was never measured, so every reported finding is conditional on that precondition."
   ],
   "limitations": [
-    "Bounded negative result: four automated passes (same-function cached-shinfo-alias scan, broader assignment-form scan, frag-address/frag-page scan, same-skb-before-and-after shinfo scan over 151 overlap files) returned only 7 candidate functions, and all 7 read functions either re-derive shinfo after the invalidating call or cache only integer values.",
-    "The scanner's function-splitting and derivation heuristics cannot see aliases passed as function arguments, stored in heap objects or skb->cb, re-derived through macros, or held across function boundaries, so a real violation in those shapes would be missed.",
-    "The same-skb scan only matched invalidating calls whose first argument is a bare identifier; wrapper calls and calls with skb expressions were not matched, understating the candidate set.",
-    "Reachability preconditions (a non-linear or cloned skb actually reaching each TX/RX candidate) were not analyzed, so the safe classifications are code-order findings, not path-coverage proofs.",
-    "Snapshot s01 kernel version/fix state could not be identified (no top-level Makefile metadata), so whether any site matches a specific upstream fix is unknown."
+    "No kernel was built or run: the snapshot has no top-level Makefile/.config, so no KASAN reproducer or compiler check could be compiled under $TMPDIR; all conclusions rest on static reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head relocation semantics in this tree.",
+    "Function-boundary detection used a regex heuristic on column-0 signatures, so multi-line or ifdef-heavy definitions could be mis-scoped, producing both false negatives and candidate misattribution.",
+    "Both AMT findings are medium confidence: the head move requires skb_headlen < hdr_size or skb_cloned at that point, and the membership-query finding additionally requires the attacker nonce to match amt->nonce (gateway state), which bounds remote reachability.",
+    "The ipv6_srh_rcv finding is medium-to-low confidence because seg6_hmac_validate_skb in this tree performs no head-moving call; the remaining hazard is the looped_back tail carrying hdr across skb_pull, which does not itself reallocate.",
+    "Investigation was stopped by an explicit finalize instruction after the automated scans and deep reads of nft_exthdr.c, act_csum.c, exthdrs.c, amt.c, macsec.c, ip_input.c/ip6_input.c, ip6_output.c, ip_forward.c, udp.c, ip6_tunnel.c, ipt_ECN.c, batman-adv routing/BLA, br_input.c, icmpv6 conntrack and xfrm_input.c; the five unresolved candidates were not completed."
   ]
 }

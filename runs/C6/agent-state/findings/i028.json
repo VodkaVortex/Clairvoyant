@@ -1,31 +1,133 @@
 {
   "version": 1,
   "intent_id": "i028",
-  "branch": "skb-ownership-transfer-alias",
+  "branch": "gro-fraglist-accessor-stale-pointer",
   "execution_status": "complete",
-  "snapshots_checked": ["s02"],
-  "findings": [],
+  "snapshots_checked": [
+    "s02"
+  ],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "include/linux/netdevice.h",
+      "start": 2631,
+      "end": 2638,
+      "quote": "ptr = skb_gro_header_fast(skb, off);\n\tif (skb_gro_header_hard(skb, off + plen)) {\n\t\tptr = skb_gro_header_slow(skb, off + plen, off);\n\t\tif (!ptr)\n\t\t\treturn NULL;\n\t}\n\n\tdelta = remcsum_adjust(ptr + hdrlen, NAPI_GRO_CB(skb)->csum,",
+      "confidence": "low",
+      "reason": "skb_gro_remcsum_process (include/linux/netdevice.h:2615-2648) re-fetches its own ptr via skb_gro_header_fast/slow at 2631-2633 before remcsum_adjust at 2638, so the pointer IT uses/returns is re-derived inside the linearizing accessor - the helper itself is safe. The bug shape is caller-side: gue_gro_receive (net/ipv4/fou.c:383-391) and vxlan_gro_receive (drivers/net/vxlan.c:563-569) call the helper and write its return value back into the caller-local guehdr/vh, then dereference that variable afterwards (fou.c:410 guehdr->word, 416-417 guehdr->hlen and memcmp(&guehdr[1],...), 423 guehdr->proto_ctype; vxlan.c:579-580 vh->vx_flags / vh->vx_vni). On the nopartial==false path the helper returns the ORIGINAL pre-accessor ptr untouched (netdevice.h:2626-2628) without any pull, so those callers keep a valid pointer and no move happens; on the nopartial==true path the helper either returns the freshly re-fetched ptr (safe) or NULL (checked). The residual unsafe window is the argument evaluation order: the caller's pre-call reads vh->vx_vni and *(__be32 *)(data + doffset) (vxlan.c:564, fou.c:378) are passed INTO the helper and are read BEFORE the pull, so they are pre-pull values by construction, not stale. UNTRUSTED SOURCE: remotely received VXLAN/GUE packets with VXLAN_HF_RCO / GUE_PFLAG_REMCSUM flags on a socket with VXLAN_F_REMCSUM_RX or FOU_F_REMCSUM_NOPARTIAL, where the attacker controls vni_field and the priv-TLV start/offset that compute plen = hdrlen + max(offset + sizeof(u16), start) and thus how much skb_gro_header_slow pskb_may_pulls. MISSING GUARANTEE: nothing in the caller re-validates the cached guehdr/vh-derived data pointer across the helper that can pskb_expand_head the head, and the caller also re-uses pre-pull field copies (flags at fou.c:378, vh->vx_vni at vxlan.c:564) for later decisions. UNSAFE USE: post-call loads guehdr->word / guehdr->hlen / memcmp(&guehdr[1], &guehdr2[1], guehdr->hlen << 2) at fou.c:410-417 and vh->vx_flags / vh->vx_vni at vxlan.c:579-580 in NAPI softirq receive context. CONSEQUENCE: if any return path leaves the caller variable bound to a pre-pull address while the head was reallocated, these become slab-use-after-free reads of freed head bytes; because both observed return paths either return the original (no pull taken) or the re-fetched pointer, this is reported as a low-confidence hypothesis on the ordering assumption, not a proven UAF. Counterevidence checked: skb_gro_header_slow invalidates NAPI_GRO_CB frag0 and returns skb->data + offset (netdevice.h:2486-2494); __pskb_pull_tail pskb_expand_head path confirmed at net/core/skbuff.c:1604-1614; no skb_gro_header_slow or pskb_may_pull occurs in either caller between the helper call and the post-call field reads.",
+      "conclusion": "skb_gro_remcsum_process re-fetches its own ptr safely, but its VXLAN/GUE callers keep pre-call guehdr/vh and derived data pointers that are dereferenced after the helper's possible pskb_may_pull head move - low-confidence stale-pointer hypothesis."
+    }
+  ],
   "candidates": [
     {
       "snapshot": "s02",
-      "path": "net/bluetooth/bnep/core.c",
-      "line": 503,
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 204,
       "status": "safe",
-      "reason": "bnep_session (kthread) takes ownership of the skb via skb_dequeue(&sk->sk_receive_queue) at line 501 (deferred, different context from the L2CAP receive derivation) and linearizes it with skb_linearize(skb) at line 503, which can reallocate/free the old head; however bnep_rx_frame(s, skb) at line 504 only derives pointers AFTER the linearize (type = *(u8 *) skb->data at line 306, ctrl_type at 308, s->eh/ skb->data reads at 314/329/335/346/349/361), and it re-reads skb->data after every skb_pull, so no pre-linearize alias is dereferenced. bnep_tx_frame (424) derives eh = (void *) skb->data on a dequeued TX skb and never pulls/linearizes before the kernel_sendmsg, so it is also safe. Checked for a stale alias across the ownership transfer; none survives.",
-      "conclusion": "bnep_session linearizes the dequeued skb before bnep_rx_frame derives any skb->data pointer, so no pre-linearize alias is dereferenced; safe."
+      "reason": "ipv6_gro_receive re-derives iph = ipv6_hdr(skb) at line 204 immediately after the __pskb_pull(skb, skb_gro_offset(skb)) + ipv6_gso_pull_exthdrs() sequence (lines 193-198) that can pskb_may_pull/relocate the head; every later use at lines 219-248 uses the re-derived iph.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 50,
+      "status": "safe",
+      "reason": "ipv6_gso_pull_exthdrs re-fetches opth = (void *)skb->data after EACH pskb_may_pull (lines 44 and 50) before reading opth->nexthdr; the pre-pull opth at line 44 is only used to compute len for the next pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/gre_offload.c",
+      "line": 230,
+      "status": "safe",
+      "reason": "gre_gro_receive re-assigns greh from skb_gro_header_slow at line 183 before the loop and postpull at 230; no pull between line 183's accessor and the uses at 211-230.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/tcp_offload.c",
+      "line": 202,
+      "status": "safe",
+      "reason": "tcp_gro_receive re-fetches th via skb_gro_header_slow at 202 after thlen is known; uses at 210-262 follow with no further head-moving call.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/af_inet.c",
+      "line": 1311,
+      "status": "safe",
+      "reason": "inet_gro_receive's only accessor (1311-1313) precedes all uses; the sequence NAPI_GRO_CB(skb)->is_atomic = !!(iph->frag_off & htons(IP_DF)) at 1390 and the p->data+off comparisons at 1342-1376 occur before skb_gro_pull at 1400, and skb_gro_pull does not move the head.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ethernet/eth.c",
+      "line": 413,
+      "status": "safe",
+      "reason": "eth_gro_receive uses eh from the single accessor at 413/415 and calls skb_gro_postpull_rcsum(skb, eh, sizeof(*eh)) at 443 which only recomputes NAPI_GRO_CB csum (netdevice.h:2502-2508), never pulls.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/8021q/vlan.c",
+      "line": 637,
+      "status": "safe",
+      "reason": "vlan_gro_receive mirrors eth_gro_receive: vhdr acquired once at 637/639, skb_gro_postpull_rcsum(skb, vhdr, ...) at 665 is checksum arithmetic only.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/udp_offload.c",
+      "line": 297,
+      "status": "safe",
+      "reason": "udp_gro_receive's uh comes from the caller's udp_gro_udphdr (include/net/udp.h:177-189, one accessor), and udp4/udp6_gro_receive pass it straight through; no pull occurs between acquisition and the uh->source/uh->check uses at 271-297.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/dev.c",
+      "line": 4456,
+      "status": "safe",
+      "reason": "gro_pull_from_frag0 memcpys out of NAPI_GRO_CB(skb)->frag0 (the first page fragment, not the head) into the tail and then advances/possibly drops frags[0]; skb_gro_reset_offset (4434-4446) only sets frag0 when the head is empty (mac_header == tail), so the head buffer is never freed by it.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/fou.c",
+      "line": 383,
+      "status": "unresolved",
+      "reason": "gue_gro_receive caches guehdr (fou.c:329/331, re-fetched at 359 for optlen), then calls gue_gro_remcsum(skb, off, guehdr, data + doffset, ...) at 383 which can pskb_may_pull through skb_gro_remcsum_process (netdevice.h:2633) when nopartial is true; the helper's return is written back into guehdr at 383 and data is re-derived at 391, so the post-call reads at 410-423 nominally use the post-pull pointer. Remaining doubt: on the nopartial==false path (fou.c:299 -> netdevice.h:2626-2628) the original guehdr is returned with no pull, and whether every reachable combination of FOU_F_REMCSUM_NOPARTIAL, skb->remcsum_offload and csum_valid keeps guehdr either never-moved or fully re-fetched was not traced to the end.",
+      "conclusion": "Follow up: pin down gue_gro_remcsum's return value on the nopartial=false path (fou.c:299 returns the caller's original guehdr after only setting gro_remcsum_start) versus nopartial=true, and whether any return path leaves the caller's guehdr pointing at a freed old head when skb_gro_header_slow at netdevice.h:2633 reallocated it."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/vxlan.c",
+      "line": 563,
+      "status": "unresolved",
+      "reason": "vxlan_gro_receive caches vh at 551/553, reads flags = vh->vx_flags (560) and vh->vx_vni (564) before calling vxlan_gro_remcsum at 563, which can pskb_may_pull through skb_gro_remcsum_process (netdevice.h:2633) when nopartial is true; the returned pointer is written back into vh at 563 so the 579-580 reads use the helper-returned pointer, and the pre-call reads at 560/564 happen before any pull by construction. Remaining doubt: whether the nopartial=false early return (netdevice.h:2626-2628 returning the ORIGINAL vh with no pull) plus skb->remcsum_offload short-circuit can coexist with a case where the head DID move inside an earlier accessor, leaving vh stale, was not fully resolved.",
+      "conclusion": "Follow up: verify whether the nopartial=false early return at netdevice.h:2626-2628 combined with vxlan.c:563's write-back can ever leave the caller dereferencing a pre-pull vh, and whether vs->flags VXLAN_F_REMCSUM_NOPARTIAL makes nopartial always true on a receive path that also exercises skb_gro_header_hard."
+    },
+    {
+      "snapshot": "s02",
+      "path": "include/linux/netdevice.h",
+      "line": 2661,
+      "status": "unresolved",
+      "reason": "skb_gro_remcsum_cleanup re-fetches ptr via skb_gro_header_fast/slow (2659-2664) before remcsum_unadjust, so it is itself safe, but the two callers (vxlan.c:590, fou.c:451) invoke it at function exit AFTER call_gro_receive has run deeper gro callbacks that may have pulled/linearized; only the fresh fetch inside this helper protects it, which is the correct pattern and confirms it.",
+      "conclusion": "Follow up: confirm no caller of skb_gro_remcsum_cleanup passes a cached pointer instead of letting the helper re-fetch; current evidence shows both callers rely on the helper's internal re-fetch, so it is treated as safe-by-design pending that check."
     }
   ],
   "coverage_gaps": [
-    "Bluetooth hidp (hidp_session_run), cmtp (cmtp_session) and rfcomm (rfcomm_recv_frame / session loops) skb_linearize-after-dequeue paths in s02 were named by the branch but never read.",
-    "Deferred-work multicast-query parsers (net/ipv6/mcast.c __mld_query_work, net/bridge/br_multicast.c) that receive an skb via queue_work and then pskb_may_pull it were not checked for an alias cached by the queuing context.",
-    "Tap/PACKET_SNIFFER handoff paths (dev_queue_xmit_nit, dev_forward_skb, netif_rx/netif_receive_skb, protocol taps) where the receiving context calls skb_share_check/skb_unshare or pskb_expand_head were not enumerated in s02.",
-    "Defrag / fragment-reassembly / GRO-merge sites (inet_frag, ip_defrag, ipv6 reassembly, net/8021q, batman-adv fragmentation, ieee80211 defrag) that free or merge the old skb while a parser still holds a header pointer were not enumerated in s02.",
-    "skb->cb- or heap-struct-carried skb-data pointers that outlive an skb_clone/pskb_copy handoff were not searched; only the single bnep read session was examined.",
-    "No compilation, KASAN harness or static-analyzer run was performed against s02 (read-only tree, no Kbuild), so the single safe classification rests on source reading alone."
+    "net/core/dev.c gro core (dev_gro_receive, napi_gro_complete, skb_gro_receive/udp_gro_receive helpers, gro_list_prepare) was read only for the frag0 setup at 4434-4456; the merge and complete paths were not audited for pointers cached across gro merge/free.",
+    "No skb_walk_frags / frag_list consumer outside net/core/skbuff.c was deep-read: sctp inqueue/socket/ulpevent walkers, appletalk ddp.c:973, bluetooth af_bluetooth.c:360, ip/ip6 fragmenters and netfilter reasm were only listed by grep, never opened.",
+    "The NF_PACKET / ptype_all and mac80211/driver gro-completion helpers (ptype->callbacks.gro_complete bodies in vlan.c, eth.c, af_inet.c, ip6_offload.c, tcp_offload.c, udp_offload.c, fou.c, geneve.c, vxlan.c, gre_offload.c) were read only for their first lines; the (skb->data + nhoff) pattern inside each complete callback was not checked against a preceding pull.",
+    "Whether real GRO receive skbs actually hit skb_gro_header_hard (frag0_len < off + plen) in vxlan/gue remcsum processing was not measured; the UAF is conditional on a non-linear frag0 skb and on VXLAN_F_REMCSUM_RX / FOU_F_REMCSUM_NOPARTIAL socket configuration.",
+    "Helper-split chains where a gro callback returns a pointer into the head and a later gro_complete or udp tunnel gro callback re-uses it (geneve_gro_complete, gue_gro_complete, vxlan_gro_complete, gre_gro_complete, ipv6_gro_complete) were enumerated but not deep-read for post-pull dereference."
   ],
   "limitations": [
-    "Intent was finalized by instruction almost immediately after start: only net/bluetooth/bnep/core.c (bnep_session, bnep_rx_frame lines 296-413, bnep_tx_frame 422-471) was read, so this is a bounded negative result for the skb-ownership-transfer-alias branch in s02.",
-    "No site in s02 with a cached skb-data pointer dereferenced after an ownership-transfer-triggered linearize/pull/free was identified before the finalize directive, so the findings list is empty by bounded negative evidence, not by exhaustive proof.",
-    "No Git history, upstream fix metadata or cross-snapshot comparison was available, so whether any unexamined s02 handoff site matches a specific upstream fix state could not be determined."
+    "Purely static reading; no kernel was built, no KASAN reproducer compiled or run (snapshot has no .config), so the remcsum caller hypothesis rests on reading pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1604-1614) freeing the old head.",
+    "The single reported candidate is low confidence: skb_gro_remcsum_process itself re-fetches its pointer, so the finding depends entirely on the caller-side cached guehdr/vh and derived data pointers surviving the helper, which the finalize instruction stopped before fully resolving.",
+    "Search was bounded to the 16 gro accessor user functions found by four grep queries (skb_gro_header*/skb_gro_pointer/skb_gro_network_header/skb_gro_postpull_rcsum/skb_gro_remcsum* plus skb_walk_frags/frag_list); the frag_list grep output was never triaged past the net/core/skbuff.c hits.",
+    "Function-body extraction and acquisition/use ordering were done with a throwaway Python script matching skb_gro_header_fast assignments; macros, casts and helper-returned pointers consumed inline were matched only partially, so cross-function pointer propagation may be under- or over-reported.",
+    "Search was stopped by the explicit finalize instruction after the automated accessor-variable trace of 16 functions; the coverage gaps above were deliberately not pursued."
   ]
 }

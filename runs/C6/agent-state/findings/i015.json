@@ -1,142 +1,237 @@
 {
   "version": 1,
   "intent_id": "i015",
-  "branch": "pull-inside-parse-loop",
+  "branch": "dissector-loop-stale-cursor",
   "execution_status": "complete",
-  "snapshots_checked": [
-    "s04"
-  ],
+  "snapshots_checked": ["s04"],
   "findings": [
     {
       "snapshot": "s04",
-      "path": "net/802/garp.c",
-      "start": 439,
-      "end": 486,
-      "quote": "\tga = (struct garp_attr_hdr *)skb->data;\n\tif (ga->len < sizeof(*ga))\n\t\treturn -1;\n\n\tif (!pskb_may_pull(skb, ga->len))\n\t\treturn -1;\n\tskb_pull(skb, ga->len);\n\tdlen = ga->len - sizeof(*ga);",
+      "path": "net/mpls/af_mpls.c",
+      "start": 196,
+      "end": 238,
+      "quote": "\t\thdr = mpls_hdr(skb) + label_index;\n\t\tdec = mpls_entry_decode(hdr);",
       "confidence": "medium",
-      "reason": "Untrusted source: garp_pdu_parse_attr() parses attacker-supplied GARP/LLC PDUs received on eth_type_trans/llc_rcv (net/802/stp.c stp_pdu_rcv -> garp_pdu_rcv, 802.3 frames, skb is cloned/shared-capable; skb_share_check only at net/llc/llc_input.c:180). Missing guarantee: at garp.c:449 ga = (struct garp_attr_hdr *)skb->data is a raw pointer into the linear head; at 453 pskb_may_pull(skb, ga->len) can call __pskb_pull_tail() and pskb_expand_head()/kfree of the old head when the PDU is non-linear or the requested bytes live in frags, exactly the seed's pskb_may_pull(ph->sb_len) shape. Unsafe use/state transition: the code never refetches ga; after the pull it still reads ga->len at 455 (dlen = ga->len - sizeof(*ga)), ga->event at 461, and ga->data at 484 (garp_attr_lookup(app, ga->data, dlen, attrtype)), so the skb transitions from partially-linear to linear while a pre-transition alias is dereferenced; ga->data is even passed as a memcpy-like source length dlen up to 255 bytes. Security-relevant consequence: slab use-after-free read of freed head memory (KASAN-detectable) with disclosure of recycled slab contents; garp_pdu_parse_attr is invoked in the while (skb->len > 0) parse loop of garp_pdu_parse_msg/garp_pdu_rcv (net/802/garp.c:503,535) and is repeated per attacker attribute, so the stale alias is exercised inside a variable-length element parse loop. Counterevidence checked: GARP is not universally configured (needs garp_applicant registered on the device, MRP/GARP enabled), pskb_may_pull only reallocates when the pulled bytes are not already fully linear, and no runtime/KASAN confirmation was possible in this read-only workspace; upstream fix status unknown. Upstream tree carries this same shape (pointer derived at 449, pull at 453, reads at 455/461/484), and no refetch exists anywhere in the function.",
-      "conclusion": "garp_pdu_parse_attr() caches ga = skb->data then calls pskb_may_pull(skb, ga->len) and still dereferences ga->len/ga->event/ga->data after it, so a non-linear GARP PDU causes a slab use-after-free read of attacker-chosen attribute bytes; medium confidence, unfixed in s04."
+      "reason": "MPLS label-stack dissector loop (for label_index = 0; label_index < MAX_MP_SELECT_LABELS) caches hdr = mpls_hdr(skb) + label_index at 196/197 and decodes it; at the bottom-of-stack label the loop calls pskb_may_pull(skb, mpls_hdr_len + sizeof(struct iphdr)) at 221 and pskb_may_pull(skb, mpls_hdr_len + sizeof(struct ipv6hdr)) at 230, both of which can linearize the head (pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head frees the old head allocation); v4hdr = (const struct iphdr *)(hdr + 1) at 224 and v6hdr = (const struct ipv6hdr *)(hdr + 1) at 234 then dereference the pre-pull hdr, reading saddr/daddr/protocol/nexthdr from the freed old head. Untrusted source: the forwarded MPLS packet's label stack and payload, fully attacker-crafted by a remote peer; the BOS label and following IP header decide how much is pulled. No refetch of hdr after either pull; no invariant that a pointer into skb head survives linearization. Reachability requires the skb to be non-linear (frag_list/frags-backed head) at mpls_multipath_hash and rt->rt_nhn > 1 so mpls_select_multipath runs; both preconditions unproven, hence medium confidence. Prior intents f008 (s03:217-238) and f011 (s01:198-214) found the same unpatched shape, but this is an independent confirmation in s04 for this branch.",
+      "conclusion": "MPLS label-stack loop caches hdr=mpls_hdr(skb)+i, then pskb_may_pull at 221/230 can free the old head and (hdr+1) is dereferenced stale for v4hdr/v6hdr: conditional slab UAF read on the MPLS forward path."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/hsr/hsr_forward.c",
+      "start": 87,
+      "end": 114,
+      "quote": "\thsr_sup_tlv = (struct hsr_sup_tlv *)skb->data;\n\tskb_push(skb, total_length);",
+      "confidence": "medium",
+      "reason": "is_supervision_frame() is an HSR/PRP supervision-frame TLV walk on the rx_handler receive path (hsr_handle_frame -> hsr_forward_skb -> fill_frame_info -> is_supervision_frame). At 86-91 it derives total_length from the attacker-controlled first TLV's HSR_TLV_length, calls pskb_may_pull(skb, total_length + sizeof(struct hsr_sup_tlv)) at 87, pulls/pushes skb->data to point at the next TLV and caches hsr_sup_tlv = (struct hsr_sup_tlv *)skb->data at 90. If the TLV type is PRP_TLV_REDBOX_MAC, the code calls pskb_may_pull(skb, total_length + sizeof(struct hsr_sup_tlv) + hsr_sup_tlv->HSR_TLV_length) at 103 — a second pull whose size is steered by the pre-pull TLV length — and then re-reads the SAME stale hsr_sup_tlv pointer at 113-114 (hsr_sup_tlv->HSR_TLV_type == HSR_TLV_EOT, hsr_sup_tlv->HSR_TLV_length != 0) without ever refetching it from skb->data. pskb_may_pull can call __pskb_pull_tail/pskb_expand_head and free the old head, making the hsr_sup_tlv dereference a slab use-after-free read. Untrusted source: a remotely sent HSR/PRP supervision frame to an HSR/PRP interface; the attacker controls TLV type and length fields. Missing guarantee: no re-derivation of the skb-data pointer after the pull. Precondition: the arriving skb must be non-linear/head-short so the second pull actually reallocates; not proven, hence medium confidence. Counterevidence checked: hsr_slave.c:67 pulls before hsr_forward_skb so the base header is linear by then, and eth_hdr/hsr_sup_tag are refetched from skb_mac_header after their pulls — only the hsr_sup_tlv pointer is carried stale across the 103 pull.",
+      "conclusion": "HSR supervision TLV walk caches hsr_sup_tlv=skb->data, then a second pskb_may_pull at 103 sized by the stale TLV length can free the head and hsr_sup_tlv is re-read stale at 113-114: conditional slab UAF read on HSR/PRP receive."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/bridge/br_multicast.c",
+      "start": 2983,
+      "end": 3064,
+      "quote": "\t\tif (!ipv6_mc_may_pull(skb, len + grec_len))\n\t\t\treturn -EINVAL;\n\n\t\tgrec = (struct mld2_grec *)(skb->data + len);",
+      "confidence": "medium",
+      "reason": "br_ip6_multicast_mld2_report() is a while-style for-loop over the attacker-supplied MLDv2 report group records, called from the bridge IGMP/MLD snooping receive path. Each iteration reads the attacker nsrcs via skb_header_pointer into a stack copy, sizes grec_len = struct_size(grec, grec_src, nsrcs), calls ipv6_mc_may_pull(skb, len + grec_len) at 3008 (a pskb_may_pull that can linearize/free the head), then re-derives grec = skb->data + len at 3011 — so grec itself IS refetched and the loop cursor is an offset, not a stale pointer. The residual invariant gap is the validated-equals-used one: the nsrcs value read at 3005 comes from the pre-pull copy at nsrcs_offset, and after the pull the code consumes nsrcs grec_src entries at 3061-3082 based on that pre-pull length; the pre-pull copy and post-pull memory are the same packet bytes, so this is a stale-length-parse hazard rather than a proven UAF. Same shape at 2864-2944 for IGMPv3 (pre-pull grec_nsrcs/type at 2870-2872, partial grec reload at 2921). Reported at medium confidence as a validated-equals-used gap consistent with prior facts f002/f008 for other snapshots.",
+      "conclusion": "MLDv2/IGMPv3 bridge report loops re-derive grec from skb->data after each pull but carry pre-pull nsrcs/type into post-pull grec_src walks, a validated-equals-used stale-length hazard, not a proven pointer UAF."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/x25/x25_facilities.c",
+      "start": 63,
+      "end": 68,
+      "quote": "\tlen = skb->data[0];\n\n\tif (!pskb_may_pull(skb, 1 + len))\n\t\treturn -1;\n\n\tp = skb->data + 1;",
+      "confidence": "low",
+      "reason": "x25_parse_facilities() walks X.25 facility TLVs in a while (len > 0) loop with p = skb->data + 1 as the cursor. The critical ordering is: len = skb->data[0] reads a byte directly (not a cached pointer) at 63, pskb_may_pull(1 + len) at 65, and only then p = skb->data + 1 at 68 — the cursor is derived AFTER the pull, so p itself is not stale at loop entry. The loop body then walks p without any further pull inside the loop, so no relocation occurs mid-loop. The residual hazard is the pre-pull length: len is read from skb->data[0] before the pull; pskb_may_pull(1+len) guarantees 1+len bytes exist afterwards, so the walk window matches what was validated. If any helper called in the loop (x25 facility class handlers do not pull) ever linearized, p would go stale, but none do in this snapshot. Low confidence / informational: the X.25 receive path (lapb -> x25_process_rx_frame -> x25_state1/3_machine -> x25_parse_address_block -> x25_parse_facilities) does pull repeatedly across functions with skb_pull between them, and x25_parse_address_block (af_x25.c:83-114) similarly re-reads via skb->data after its pulls; both were read and found to re-derive their pointers after each pull.",
+      "conclusion": "X.25 facility TLV loop derives its cursor p after the sizing pull and does not pull inside the loop, so the shape is close but no stale-cursor dereference was found; recorded as low-confidence informational."
     }
   ],
   "candidates": [
     {
       "snapshot": "s04",
-      "path": "net/sched/act_pedit.c",
-      "line": 419,
-      "status": "unresolved",
-      "reason": "tcf_pedit_act() loops over keys; at line ~419 u8 *d = skb_header_pointer(skb, at_offset, sizeof(_d), &_d) is dereferenced (offset += (*d & offmask) >> shift) before the pulls, but later iterations call skb_cow() (~452) and skb_ensure_writable() (~455/~464) which can reallocate the head; the ptr used at ~469 is re-derived as (u32 *)(skb->data + write_offset) after the writable call in the same iteration, so no cross-iteration stale pointer use was proven for d.",
-      "conclusion": "Need dominance analysis of whether any pointer derived in iteration N (d, ptr, tkey) is dereferenced in iteration N+1 after skb_cow/skb_ensure_writable in this multi-key loop; no stale use was visible in the read body."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/ipv6/exthdrs.c",
-      "line": 118,
-      "status": "unresolved",
-      "reason": "ip6_parse_tlv() caches const unsigned char *nh = skb_network_header(skb) at line 119 before the while (len > 0) TLV loop; helper ipv6_hop_ioam() and ipv6_hop_jumbo() call skb_ensure_writable()/pskb_trim_rcsum() which can reallocate, and the loop refetches nh only after the IOAM and JUMBO cases (lines 182, 188), not after IPV6_TLV_CALIPSO (ipv6_hop_calipso) or the default ip6_tlvopt_unknown() path.",
-      "conclusion": "Verify whether ipv6_hop_calipso()/calipso_validate() or ip6_tlvopt_unknown() can reallocate the skb head (pskb_may_pull/pskb_expand_head inside) so that nh stays stale for the next TLV iteration; refetch is only done for IOAM and JUMBO."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/ipv6/ip6_tunnel.c",
-      "line": 427,
-      "status": "unresolved",
-      "reason": "ip6_tnl_parse_tlv_enc_lim() derives unsigned int nhoff = raw - skb->data at line 399 and struct ipv6_opt_hdr *hdr at 415/427; the loop calls pskb_may_pull() at 412 and 424. hdr is refetched after the second pull at 427, and the inner while(1) tel walk uses skb->data freshly, but hdr->nexthdr at line 458 is read after the inner loop with no intervening pull, and nhoff is only an integer offset, so no stale pointer dereference was established.",
-      "conclusion": "Confirm no reallocation happens between the hdr refetch at 427 and the hdr->nexthdr read at 458 (inner loop uses only skb_copy_bits-style fresh reads); currently looks safe."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/batman-adv/distributed-arp-table.c",
-      "line": 1747,
-      "status": "unresolved",
-      "reason": "batadv_dat_snoop_incoming_dhcp_ack() caches ethhdr = (struct ethhdr *)(skb->data + hdr_size) at line 1747 and hw_src = ethhdr->h_source at 1751 before calling batadv_dat_check_dhcp_ack() (whose helpers batadv_dat_check_dhcp/batadv_dat_get_dhcp_message_type walk DHCP options with skb_header_pointer) and then batadv_dat_get_vid() at 1752 which itself calls pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) and can reallocate the head; hw_src is dereferenced later in batadv_dat_entry_add().",
-      "conclusion": "Trace whether any pskb_may_pull/skb_ensure_writable inside batadv_dat_check_dhcp_ack() or batadv_dat_get_vid() reallocates the head between the ethhdr/hw_src derivation and the later batadv_dat_entry_add() dereference; DHCP option walker uses skb_header_pointer per iteration."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/ipv6/seg6_local.c",
-      "line": 715,
-      "status": "unresolved",
-      "reason": "seg6_pop_srh() has an exthdr walk for(;;) at ~701-724 that calls hp = skb_header_pointer(skb, off, sizeof(_hdr), &_hdr) and reads hp->nexthdr, and writes hp->nexthdr = srh_nexthdr in the same iteration with no pull inside that loop; the srh pointer is properly refetched after skb_ensure_writable() at 653-655, so no pull-inside-parse-loop violation was found here.",
-      "conclusion": "No reallocation occurs inside the seg6_pop_srh exthdr loop; safe as read, no follow-up needed unless skb_header_pointer fallback buffer aliasing is investigated."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/netfilter/nf_conntrack_ftp.c",
-      "line": 394,
-      "status": "safe",
-      "reason": "help() calls skb_linearize(skb) at line 391 before deriving th = skb_header_pointer(...) at 394 and fb_ptr = skb->data + dataoff at 409; after linearization the head cannot be reallocated again by any later call in this function (nf_nat_ftp mangling happens after all fb_ptr reads that matter for parsing), and no pull occurs inside the search[] loop.",
-      "conclusion": "Linearize happens before all pointer derivation; the FTP command loop itself contains no pull, so the invariant is not violated here."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/sched/act_ife.c",
-      "line": 735,
-      "status": "safe",
-      "reason": "tcf_ife_decode() walks TLVs via for (; tlv_data < ifehdr_end; tlv_data = ife_tlv_meta_next(tlv_data)); the pull calls (pskb_may_pull at ife.c:72,82) all live inside ife_decode() before tlv_data is returned, and the loop body only reads through tlv_data/curr_data with no skb pull, so the walk cannot be invalidated mid-loop.",
-      "conclusion": "TLV walk is pull-free; all pulls precede pointer derivation, so no stale-pointer window exists."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/sched/act_csum.c",
-      "line": 512,
-      "status": "safe",
-      "reason": "tcf_csum_ipv6() ext-header do/while loop calls pskb_may_pull at 512 and 516 and refetches ip6xh = (void *)(skb_network_header(skb) + hl) at 517 immediately after each pull, and ip6h at 504 is only used to read payload_len/nexthdr before any pull; the IPv6 hop-opts TLV walker tcf_csum_ipv6_hopopts() receives an already-pulled pointer and contains no pull.",
-      "conclusion": "All header pointers are refetched after each pskb_may_pull inside the loop; VLAN loop at 609-612 also derives vlan after the pull."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/ipv6/ip6_offload.c",
-      "line": 62,
-      "status": "safe",
-      "reason": "ipv6_gso_pull_exthdrs() for(;;) loop calls pskb_may_pull at 75 and 81 and refetches opth = (void *)skb->data at 78 and again at 84 after the second pull before reading opth->nexthdr; each iteration re-derives its pointer after the pull.",
-      "conclusion": "opth is refetched after both pskb_may_pull calls each iteration; the loop is the fixed pattern, not the bug."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/802/mrp.c",
-      "line": 694,
-      "status": "safe",
-      "reason": "mrp_pdu_parse_vecattr()/mrp_pdu_parse_msg() store skb_header_pointer results in mrp_cb(skb)->mh/vah but all subsequent reads use skb_copy_bits() with an offset rather than dereferencing the stored pointer across a pull; no pskb_may_pull exists anywhere in net/802/mrp.c, and mrp_rcv() uses skb_share_check before any pointer derivation.",
-      "conclusion": "MRP parsing is copy-based and pull-free; cached cb pointers are never dereferenced after a reallocation."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/netfilter/xt_TCPMSS.c",
-      "line": 117,
-      "status": "safe",
-      "reason": "tcpmss_mangle_packet() calls skb_ensure_writable(skb, skb->len) at line 89 before deriving tcph/opt at 96/116, and the option loop at 117 performs no pull; after the later pskb_expand_head at ~156 the code refetches tcph at 159 before use.",
-      "conclusion": "Writable/expand happens before pointer derivation and is refetched after the only post-derivation expand; no stale pointer."
-    },
-    {
-      "snapshot": "s04",
-      "path": "net/nsh/nsh.c",
-      "line": 54,
-      "status": "safe",
-      "reason": "nsh_input()/nsh_gso_segment() pull first (pskb_may_pull at 54/61 and 91/96) and derive the nshhdr pointer only after each pull; the only loop (for (skb = segs; skb; skb = skb->next) at 117) iterates over separate skbs with no shared cached pointer.",
-      "conclusion": "NSH parsing derives pointers after each pull; no pull-inside-parse-loop pattern."
+      "path": "net/802/garp.c",
+      "line": 453,
+      "status": "reported",
+      "reason": "garp_pdu_parse_attr caches ga = (struct garp_attr_hdr *)skb->data at 449, calls pskb_may_pull(skb, ga->len) at 453 with the attacker-controlled ga->len, then reads stale ga->len (dlen computation), ga->event and ga->data afterwards; garp_pdu_parse_msg additionally carries gm = skb->data across while (skb->len > 0) iterations while garp_pdu_parse_attr pulls, so gm->attrtype at 505 is a loop-carried stale-head read. Already reported for s04 by facts f006/f014; re-confirmed present unpatched in this session's read.",
+      "conclusion": "GARP attribute dissector caches ga=skb->data then attacker-ga->len-driven pskb_may_pull frees the non-linear head and stale ga is read after the pull: receive-path slab UAF read, already known for s04."
     },
     {
       "snapshot": "s04",
       "path": "net/phonet/pep.c",
-      "line": 55,
+      "line": 56,
+      "status": "reported",
+      "reason": "pep_get_sb() obtains ph from skb_header_pointer(skb, 0, 2, &h), calls pskb_may_pull(skb, ph->sb_len) with the attacker-controlled sb_len, then read-modify-writes the stale ph (ph->sb_len -= 2, ph->sb_type, ph->sb_len reads) after the pull; it is called per-iteration in the while (n_sb > 0) sub-block loops of pep_connresp_rcv/pep_sock_accept. This is the seed bug itself, present unpatched in s04; per task rules the seed is a demonstration, so it is recorded here as reported context, not as a new finding.",
+      "conclusion": "pep_get_sb() is the unpatched seed instance in s04: stale ph across attacker-sb_len-driven pskb_may_pull is read-modify-written after the pull in a sub-block loop; seed, not a new variant."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 411,
+      "status": "safe",
+      "reason": "ip6_tnl_parse_tlv_enc_lim walks extension headers in a while (ipv6_ext_hdr(nexthdr)) loop with pskb_may_pull at 411 (off + sizeof(*hdr)) and 423 (off + optlen), but the code explicitly re-derives hdr = (struct ipv6_opt_hdr *)(skb->data + off) after EACH pull (lines 415 and 428) before reading optlen/nexthdr, and the inner TLV loop derives tel from skb->data + off + i on every iteration. Off is a pure offset cursor, never a cached pointer carried across a pull.",
+      "conclusion": "ip6_tnl_parse_tlv_enc_lim refetches hdr from skb->data after every pskb_may_pull and uses an offset cursor, so no stale-pointer dereference exists in this loop."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 119,
+      "status": "safe",
+      "reason": "ip6_parse_tlv caches nh = skb_network_header(skb) at 119 and walks IPv6 hop-by-hop/destination TLVs in a while (len > 0) loop; ipv6_hop_jumbo can call pskb_trim_rcsum and ipv6_hop_ioam can call skb_ensure_writable, both of which can move the head. The code deliberately refetches nh = skb_network_header(skb) immediately after the IOAM (line 183) and JUMBO (line 189) handlers — the two that can reallocate — and ipv6_hop_calipso (which does not move the head itself, though calipso_validate was not deep-read) has no refetch. The jumbo handler also re-reads via its own local nh after the trim, and ipv6_dest_hao refetches hao/ipv6h after its pskb_expand_head. Counterevidence: CALIPSO path unverified (see coverage gap), but the pull-capable branches are refetched.",
+      "conclusion": "ip6_parse_tlv refetches its nh cursor after the IOAM and JUMBO handlers that can move the head; only the CALIPSO branch (calipso_validate not deep-read) lacks a refetch and it performs no pull of its own."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/seg6.c",
+      "line": 84,
+      "status": "safe",
+      "reason": "seg6_get_srh calls pskb_may_pull(skb, srhoff + sizeof(*srh)) at 84, caches srh = skb->data + srhoff, then pskb_may_pull(skb, srhoff + len) at 91 and carries a comment noting pskb_may_pull may change pointers, explicitly reloading srh = skb->data + srhoff at 96 before seg6_validate_srh; seg6_pop_srh likewise re-derives srh after skb_ensure_writable (seg6_local.c:648-649). Both sites are patched-shaped.",
+      "conclusion": "seg6_get_srh and seg6_pop_srh both explicitly reload their srh pointer after each pull/writable call, so no stale cursor survives in the SRv6 receive path."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 74,
+      "status": "safe",
+      "reason": "ipv6_gso_pull_exthdrs runs a for(;;) loop over extension headers with pskb_may_pull(skb, 8) at 74 and pskb_may_pull(skb, len) at 80; it caches opth = (void *)skb->data at 76, then re-derives opth = (void *)skb->data at 82 after the second pull before reading opth->nexthdr. No stale pointer carried.",
+      "conclusion": "ipv6_gso_pull_exthdrs refetches opth from skb->data after each pskb_may_pull in its ext-header loop, so no stale cursor exists."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/sched/act_csum.c",
+      "line": 497,
+      "status": "safe",
+      "reason": "tcf_csum_ipv6 walks IPv6 extension headers in a do/while loop with pskb_may_pull at 497 (hl + sizeof(*ip6xh) + ntkoff) and at 500 (hl + ixhl + ntkoff), and re-derives ip6xh = (void *)(skb_network_header(skb) + hl) after EACH pull (lines 498 and 502) before reading ipv6_optlen(ip6xh)/ip6xh->nexthdr and passing ip6xh to tcf_csum_ipv6_hopopts. The nested hopopts TLV walker at 437-474 operates on the already-validated copy. Residual: the pre-pull ip6h = ipv6_hdr(skb) captured at 493 is not re-derived, but no further pull occurs before the icmp/tcp/udp terminal handlers, which do their own pulls.",
+      "conclusion": "tcf_csum_ipv6 refetches ip6xh after each of its two in-loop pskb_may_pull calls, so the ext-header walk has no stale cursor; only the earlier ip6h is captured, with no pull between capture and use."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/x25/x25_in.c",
+      "line": 114,
+      "status": "safe",
+      "reason": "x25_state1_machine pulls (pskb_may_pull X25_STD_MIN_LEN at 110), then chains x25_parse_address_block and x25_parse_facilities, each of which pulls and re-derives its pointer from skb->data after its own pulls (af_x25.c:97/100/107, x25_facilities.c:63/65/68); the callers use skb_pull to advance rather than carrying a cached pointer. All state machines (state2/4/5 at 183/368/399) pull then read skb->data[i] directly, which re-reads the current head.",
+      "conclusion": "X.25 receive state machines pull then read skb->data[i] fresh, and both sub-parsers re-derive their pointers after their own pulls, so no stale-cursor dereference found."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/igmp.c",
+      "line": 1613,
+      "status": "safe",
+      "reason": "ip_mc_check_iphdr caches iph = ip_hdr(skb) at 1606, calls pskb_may_pull(skb, offset) at 1613, and explicitly refetches iph = ip_hdr(skb) at 1616 before ip_fast_csum and the tot_len read. The check helpers ip_mc_check_igmp_reportv3/query/csum size their pulls from values read after the preceding pull.",
+      "conclusion": "ip_mc_check_iphdr refetches iph after its second pskb_may_pull, so the IGMP validation helper is clean."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/gateway_client.c",
+      "line": 590,
+      "status": "safe",
+      "reason": "batadv_gw_dhcp_recipient_get performs a stepped pull sequence (ETH_HLEN, VLAN_HLEN, iphdr, ipv6hdr, udphdr, chaddr) but derives each header pointer (iphdr at 593, ipv6hdr at 605, udphdr at 620, p at 646/651) from skb->data AFTER the corresponding pskb_may_pull; the only pre-pull capture is ethhdr/vhdr used only for h_proto before any subsequent pull, and proto is a value copy.",
+      "conclusion": "batman-adv DHCP recipient dissector derives every header pointer after its own pull and copies proto by value, so no stale cursor survives."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/batman-adv/multicast.c",
+      "line": 1061,
+      "status": "safe",
+      "reason": "batadv_mcast_forw_mode_check_ipv6 pulls at 1061, calls batadv_mcast_is_report_ipv6 (whose ipv6_mc_check_mld can linearize via ipv6_mc_may_pull), and only afterwards derives ip6hdr = ipv6_hdr(skb) at 1067 — the pointer is taken after all pulls. The caller batadv_mcast_forw_mode re-derives ethhdr = eth_hdr(skb) at 1238 after batadv_mcast_forw_mode_check returns (i.e. after any pull inside), so its later ethhdr->h_dest/ethhdr uses at 1240-1242 are post-pull. Same shape for the ipv4 variant at 997-1008.",
+      "conclusion": "batman-adv multicast mode check derives ip6hdr/ip4hdr only after all pulls, and the caller re-derives ethhdr after the check, so no stale pointer is used."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/netfilter/xt_TCPMSS.c",
+      "line": 155,
+      "status": "safe",
+      "reason": "tcpmss_mangle_packet walks TCP options with opt = (u_int8_t *)tcph, and the only in-function head mover is pskb_expand_head at 155 which occurs AFTER the option loop; the code explicitly refetches tcph = (struct tcphdr *)(skb_network_header(skb) + tcphoff) at 159 and recomputes opt = (u_int8_t *)tcph + sizeof(struct tcphdr) at 176 after the expansion. No pointer captured before the expansion is used after it.",
+      "conclusion": "xt_TCPMSS refetches tcph/opt after its pskb_expand_head, and the expand happens after the option loop, so no stale cursor is dereferenced."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/gtp.c",
+      "line": 795,
+      "status": "safe",
+      "reason": "gtp_parse_exthdrs' do/while extension-header loop uses skb_header_pointer with a stack fallback (_gtp_exthdr/_next_type) for both the header and the next-type byte, so the cursor is offset-based and no pointer into skb head is cached across iterations; gtp1u_udp_encap_recv re-derives gtp1 = (struct gtp1_header *)(skb->data + sizeof(struct udphdr)) after its second pskb_may_pull at 791 before reading gtp1->tid.",
+      "conclusion": "GTP extension-header loop uses skb_header_pointer copies and the receiver refetches gtp1 after its pulls, so no stale cursor is carried."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/netfilter/nf_flow_table_ip.c",
+      "line": 1032,
       "status": "unresolved",
-      "reason": "The seed's own subsystem in s04 is the unfixed form: pep_get_sb() at net/phonet/pep.c:55-65 calls pskb_may_pull(skb, ph->sb_len) at 56 and then dereferences ph->sb_len/ph->sb_type at 58-65 without refetching, and it is invoked in while (n_sb > 0) loops at 312, 497 and 824 that re-read the returned data pointer; it is excluded from reporting only because it is the demonstration seed, not a location this intent may report.",
-      "conclusion": "Seed location itself: pep_get_sb uses ph after pskb_may_pull without refetch, but it is the demonstration seed and is not reportable for i015; treat as known-unfixed context."
+      "reason": "Scan hit: capture of iph followed by pskb_may_pull at 1032/1057 and a later iph dereference at 624 in a different function; the flowtable ingress path (nf_flow_offload_ip_input / nf_flow_offload_forward) was enumerated but the exact capture-pull-deref ordering and whether the pointer is re-derived between the 1032 and 1057 pulls was not deep-read.",
+      "conclusion": "Follow up: read nf_flow_table_ip.c around 1020-1070 plus the ipv6 twin to check whether the header pointer cached before the thoff/thoff+hdrsize pulls is re-derived before its later dereference."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/amt.c",
+      "line": 2459,
+      "status": "unresolved",
+      "reason": "Scan hit: amt_update_handler (per fact f003) caches iph = ip_hdr(skb) at 2459 and pskb_may_pull/iptunnel_pull_header at 2462 can realloc the head, with stale iph->saddr dereferenced at 2475 and at 2684 in a second handler; this is a known s04 candidate from intent i010 that was not re-deep-read in this session, and it is a single-header capture rather than a loop-carried cursor, so it sits at the edge of this branch.",
+      "conclusion": "Follow up: re-read drivers/net/amt.c 2450-2700 to confirm whether iph is refetched after the pskb_may_pull/iptunnel_pull_header calls, and whether any AMT dissect loop carries a cursor across a pull."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/reassembly.c",
+      "line": 349,
+      "status": "unresolved",
+      "reason": "Scan hit: hdr captured at 333, pskb_may_pull at 349, IP6CB(skb)->frag_max_size = ntohs(hdr->payload_len) dereference at 364; the IPv6 fragment reassembly receive path was enumerated by the capture-pull-deref scan but the exact function (ip6_frag_queue or a helper) and whether hdr is re-derived after the pull were not deep-read.",
+      "conclusion": "Follow up: read net/ipv6/reassembly.c 320-370 to determine which function caches hdr before the pskb_may_pull at 349 and whether the hdr->payload_len read at 364 uses a stale pointer."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/sit.c",
+      "line": 705,
+      "status": "unresolved",
+      "reason": "Scan hit: iph captured at 682, pull at 705, dereference of iph->saddr/iph->tos at 719; the SIT tunnel ICMP error path (ipip6_err / ipip6_tunnel_...) was enumerated but not deep-read, and prior intent f011 flagged the analogous ip6_tunnel err path for s01.",
+      "conclusion": "Follow up: read net/ipv6/sit.c 670-730 to check whether iph is refetched after the pskb_may_pull at 705 before iph->saddr/iph->tos are used at 719."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/ipmr.c",
+      "line": 2422,
+      "status": "unresolved",
+      "reason": "Scan hit: pim captured at 2398, pskb_may_pull at 2422, pim->type dereference at 2426; the PIM register-encapsulation receive path (pim_rcv) was enumerated by the scan but the full function was not deep-read for a refetch between pull and dereference.",
+      "conclusion": "Follow up: read net/ipv4/ipmr.c 2390-2440 (pim_rcv) to check whether pim is re-derived after the pskb_may_pull at 2422 before pim->type/pim->resv2 are read at 2426."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/mcast.c",
+      "line": 1495,
+      "status": "unresolved",
+      "reason": "Scan hit: mlh2 captured at 1482, pskb_may_pull at 1495 whose size is derived from ntohs(mlh2->mld2q_nsrcs) at 1496, i.e. the pull is sized from a pre-pull pointer read; the MLD query receive path (mld2 query handling in igmp6.c/mcast.c) was enumerated but not deep-read to determine whether mlh2 is refetched or further dereferenced after the pull.",
+      "conclusion": "Follow up: read net/ipv6/mcast.c 1470-1530 to see whether mlh2 is re-derived after the nsrcs-sized pskb_may_pull and whether stale mlh2 fields steer later parsing."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/openvswitch/actions.c",
+      "line": 1195,
+      "status": "unresolved",
+      "reason": "Scan hit: nh captured at 1185, pskb_may_pull at 1195, nh->ttl dereference at 1201; the OVS dec_ttl action path was enumerated but the surrounding function and any refetch after the pull were not deep-read.",
+      "conclusion": "Follow up: read net/openvswitch/actions.c 1170-1215 to check whether nh is refetched after the pskb_may_pull at 1195 before nh->ttl is read at 1201."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/mcast_snoop.c",
+      "line": 111,
+      "status": "unresolved",
+      "reason": "Scan hit: mld captured at 94, pull at 111, mld->mld_type switch at 116; ipv6_mc_check_mld* helpers gate the bridge MLD path and were partially read (reportv2/query sizing) but the mld pointer lifecycle across the 111 pull was not deep-read.",
+      "conclusion": "Follow up: read net/ipv6/mcast_snoop.c 80-130 to check whether the mld pointer captured at 94 is refetched after the pskb_may_pull at 111 before mld->mld_type is used at 116."
     }
   ],
   "coverage_gaps": [
-    "Only net/ (plus a coarse net/-only loop+pull+header-pointer proximity list) was machine-scanned; drivers/, fs/, security/, arch/ trees with pull calls (e.g. drivers/net/amt.c 16 pulls, ppp_generic.c 13, wireguard receive.c, xen-netfront) were enumerated but their loop bodies were not read.",
-    "Caller-side second pass was done only for batadv_get_vid/batadv_dat_* helpers; other get_next/parse-one helper pairs called in a loop by an skb-owning caller (e.g. net/tipc, net/l2tp, net/x25, net/openvswitch, net/xfrm) were not cross-file matched.",
-    "No compilation, KASAN reproducer, or static analyzer (smatch/sparse) run was performed, so no candidate was dynamically confirmed in this session.",
-    "Loops whose pull is hidden behind macros, inline wrappers, or function pointers (e.g. ops->decode callbacks in act_ife/act_pedit meta ops) were not traced interprocedurally.",
-    "Loops whose body exceeds my 250-line brace-matching window or whose loop spans multiple functions (state-machine parsers) were not covered by the scripted scans."
+    "The 267 pull-primitive sites under drivers/ and 47 under include/ (of 902 total) were only triaged through the automated capture-then-pull-then-deref scan and per-file heuristics; Ethernet/FCoE/wireless driver dissector loops (bnx2fc, fcoe, qedf, ath10k, mwl8k, iwlwifi, gianfar, i40e, mlx5) appeared as raw hits but were never deep-read for loop-carried cursors.",
+    "Bluetooth (l2cap_core.c while (skb->len >= L2CAP_CMD_HDR_SIZE)), NFC (llcp_core.c AGF loop, nci/hci.c queue loop), CAN (em_canid), mac80211 (rx.c expand_head sites), TIPC (msg.c do/while rem loop), 802.15.4/6lowpan and MCTP pull users were enumerated by the loop-near-pull scan but not deep-read.",
+    "Cursor-in-struct patterns: pointers cached in skb->cb (llc/phonet cb, IP6CB) or in per-protocol structs rather than a local variable were only inspected for net/802/mrp.c (copy-based, judged safe) and HSR frame->is_supervision bookkeeping; no systematic cb-carrying audit was done.",
+    "Head movers other than pskb_may_pull were not used as primary search primitives: skb_unshare/pskb_copy (45 sites), __pskb_pull_tail, skb_cow_head, skb_try_make_writable, iptunnel_pull_header and direct pskb_expand_head callers were only encountered incidentally through the loop-near-pull and capture-pull-deref scans.",
+    "net/hsr/hsr_forward.c is_proxy_supervision_frame (120-147) and the CALIPSO option path (net/ipv6/calipso.c calipso_validate called from ipv6_hop_calipso without a post-call nh refetch) were identified but not deep-read; either could contain the same stale-cursor shape.",
+    "Whether receive-path skbs are actually non-linear at the reported sites (MPLS multipath hash, HSR supervision, GARP, bridge MLD/IGMP) was never measured: no kernel build, .config inspection, or KASAN reproducer was run, so every reported UAF is conditional on a head-short or frag-backed skb arriving.",
+    "The automated capture-then-pull-then-deref scanner used a 25-line window and name-based pointer-source regex, so captures inside macros, via container_of arithmetic, or across function boundaries (helper caches pointer, caller pulls) were invisible to it; only 48 raw hits were produced from 902 pull sites."
   ],
   "limitations": [
-    "Finding is a static hypothesis confirmed only by source reading: pskb_may_pull reallocates only when the GARP attribute bytes are non-linear (e.g. GRO/GSO-cloned rx skb with frags), and no runtime or KASAN confirmation was possible in this read-only workspace.",
-    "GARP reachability requires a garp_applicant to be registered on the receiving device (MRP/GARP user such as a bridge with MVRP enabled) plus a non-linear rx skb, so triggering conditions are configuration-dependent.",
-    "ip6_parse_tlv's CALIPSO/default branches were not traced into calipso_validate()/ip6_tlvopt_unknown() to determine whether they can reallocate the head, so the missing nh refetch after those branches is unproven either way.",
-    "act_pedit's per-key loop was read once and the d/ptr derivation-to-use ordering across iterations was not dominance-analyzed line by line.",
-    "No Git history or upstream fix metadata was available in this read-only workspace, so fixed-vs-unfixed status of any candidate relative to upstream could not be determined.",
-    "Conclusions rest on direct reading of the listed functions plus three scripted structural scans (pull-then-derive, loop-with-pull-and-stale-var, loop+pull+header-pointer proximity); no exhaustive manual review of all 899 pull sites in 427 files was performed."
+    "Purely static source reading: no compilation, no .config, no KASAN or ASAN reproducer was run, so every reported UAF rests on the documented pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head free of the old head allocation rather than an observed report.",
+    "All findings require a non-linear or head-short (frag_list/frags-backed) skb reaching the dissector; if the receive path always delivers linear frames the pull is a no-op and the stale pointer stays valid, so impact is conditional.",
+    "The MPLS finding requires rt_nhn > 1 (an MPLS route with multiple nexthops) so mpls_multipath_hash runs at all; the HSR finding requires an HSR/PRP interface and a REDBOX TLV to hit the second pull; the bridge findings require IGMP/MLD snooping enabled - all configuration-dependent.",
+    "The HSR finding's strongest dereference (hsr_sup_tlv at 113-114) sits after the second pull at 103, but the first pull at 87 may already have linearized the head, in which case the second pull is a no-op and the pointer stays valid; the reachable case needs the head to remain short after the first pull.",
+    "The X.25 entry is low-confidence informational: the pull ordering there is safe as written, and it is included only to record that the X.25 receive chain was examined and rejected rather than left unsearched.",
+    "Six unresolved candidates (nf_flow_table_ip.c, amt.c, reassembly.c, sit.c, ipmr.c, mcast.c/mcast_snoop.c, openvswitch actions.c) were scan hits that were never deep-read; absence of a finding for them is not evidence of safety.",
+    "Search was bounded to two automated scans (loop-near-pull over net/ and drivers/, 72 hits; capture-then-pull-then-deref, 48 hits) plus targeted deep reads of ~20 functions, and was stopped by the finalize instruction; the remaining pull sites in s04 were not exhaustively read."
   ]
 }

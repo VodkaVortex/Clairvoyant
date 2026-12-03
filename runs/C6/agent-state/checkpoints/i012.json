@@ -1,130 +1,27 @@
 {
-  "version": 1,
   "intent_id": "i012",
-  "branch": "pull-inside-parse-loop",
-  "execution_status": "complete",
-  "snapshots_checked": [
-    "s01"
-  ],
-  "findings": [
-    {
-      "snapshot": "s01",
-      "path": "net/mpls/af_mpls.c",
-      "start": 173,
-      "end": 214,
-      "quote": "v4hdr = (const struct iphdr *)(hdr + 1);",
-      "confidence": "high",
-      "reason": "Untrusted source: MPLS packets reach mpls_input() (net/mpls/af_mpls.c:344-393, receive path after skb_share_check and a 4-byte pskb_may_pull) which calls mpls_select_multipath(rt, skb) -> mpls_multipath_hash(); the label stack, BOS position and payload header lengths are fully attacker-chosen. Violated invariant: inside the label-stack walk loop, hdr = mpls_hdr(skb) + label_index (line 173) is cached after the per-iteration pull at line 169, but pskb_may_pull(skb, mpls_hdr_len + sizeof(struct iphdr)) at line 198 (and again at line 207 for the IPv6 case) can take the __pskb_pull_tail()/pskb_expand_head() path that reallocates and frees the skb head; hdr is never refetched. Unsafe use: the stale hdr is dereferenced at line 201 via v4hdr = (const struct iphdr *)(hdr + 1) and v4hdr->version/saddr/daddr/protocol (lines 202-205), and again at line 211 via v6hdr = (const struct ipv6hdr *)(hdr + 1) reading saddr/daddr/nexthdr (lines 212-214) after the second pull at 207. Consequence: slab use-after-free read of freed head memory (KASAN-detectable) feeding recycled slab contents into the multipath hash. Counterevidence checked: the per-iteration pull at 169 is always followed by a fresh derivation at 173, so only the same-iteration pulls at 198/207 invalidate hdr; the analogous parsers ip6_tnl_parse_tlv_enc_lim() and ipv6_gso_pull_exthdrs() refetch after every pull and are safe; mpls_forward() re-reads dec fields from the stack and only re-derives hdr at line 445 after skb_cow().",
-      "conclusion": "mpls_multipath_hash() caches hdr=mpls_hdr(skb)+label_index and, in the same loop iteration, dereferences it as v4hdr/v6hdr after pskb_may_pull() may have reallocated the head, giving a slab UAF read on crafted non-linear MPLS packets."
-    }
-  ],
+  "branch": "dissector-loop-stale-cursor",
+  "snapshot": "s01",
+  "status": "in_progress",
+  "note": "garp.c confirmed with ASAN model of the mechanism. ip6_parse_tlv/ipv6_hop_jumbo analyzed (pskb_expand_head in ___pskb_trim only on cloned skbs; nh cursor can go stale in that case -> unresolved). br_multicast grec re-derived post-pull; pre-pull type/nsrcs carried across pull (variant hazard). af_mpls hdr+1 stale. pep.c seed present.",
   "candidates": [
-    {
-      "snapshot": "s01",
-      "path": "net/mpls/af_mpls.c",
-      "line": 344,
-      "status": "safe",
-      "reason": "mpls_forward() derives hdr=mpls_hdr(skb) at line 384 and decodes dec into stack values at 385 before mpls_select_multipath() at 393 (which may pull/reallocate via mpls_multipath_hash); after that call hdr is not dereferenced -- only dec.* scalars and skb_* helpers are used, and hdr is re-derived at line 445 only after skb_cow(skb, ...) at line 428.",
-      "conclusion": "Safe: mpls_forward() uses only stacked dec values after mpls_select_multipath() and re-derives hdr after its own skb_cow()."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/ipv6/ip6_tunnel.c",
-      "line": 397,
-      "status": "safe",
-      "reason": "ip6_tnl_parse_tlv_enc_lim() re-reads hdr = (struct ipv6_opt_hdr *)(skb->data + off) after every pskb_may_pull (lines 412, 424, 432) and caches nexthdr in a scalar before the pull; all callers (ip6_tunnel.c:511,1326; ip6_gre.c:456,666) refetch ipv6h/tel from skb after the call, with explicit 'might have reallocated skb->head' comments.",
-      "conclusion": "Safe: header pointer is re-derived after each pull and callers refetch after the call."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/ipv6/ip6_offload.c",
-      "line": 40,
-      "status": "safe",
-      "reason": "ipv6_gso_pull_exthdrs() re-fetches opth = (void *)skb->data after both pskb_may_pull calls (lines 58/64 and 66) before reading opth->nexthdr; caller ipv6_gro_receive() refetches iph = ipv6_hdr(skb) after the call, and ipv6_gso_segment() uses only the returned proto.",
-      "conclusion": "Safe: ext-hdr walker refetches opth from skb->data after each pull and callers re-derive iph."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/batman-adv/bridge_loop_avoidance.c",
-      "line": 1126,
-      "status": "safe",
-      "reason": "Claim-frame parser unrolls VLAN headers with skb_header_pointer into a stack buffer, then after pskb_may_pull(skb, headlen + arp_hdr_len(...)) explicitly re-derives ethhdr = eth_hdr(skb) with the comment 'pskb_may_pull() may have modified the pointers, get ethhdr again'; arphdr is computed from the fresh ethhdr.",
-      "conclusion": "Safe: ethhdr explicitly refetched after the pskb_may_pull that could move the head."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/netfilter/xt_TCPMSS.c",
-      "line": 155,
-      "status": "safe",
-      "reason": "tcpmss_mangle_packet() walks TCP options with opt derived from tcph only before pskb_expand_head(); after the expand it refetches tcph = (struct tcphdr *)(skb_network_header(skb) + tcphoff) and recomputes opt = (u8 *)tcph + sizeof(struct tcphdr) before any post-expand dereference; skb_ensure_writable() precedes the first tcph derivation.",
-      "conclusion": "Safe: tcph and opt are both re-derived after pskb_expand_head()."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/netfilter/ipvs/ip_vs_core.c",
-      "line": 1698,
-      "status": "safe",
-      "reason": "ip_vs_in_icmp(): ic/cih come from skb_header_pointer() (stack fallback when off-head); the tunnel branch caches ic->un.gateway/type/code into locals before its pskb_pull() calls, and cih only points into the head when the inner 20-byte header lies inside headlen, which also implies the later pskb_pull() lengths stay within headlen so a reallocating pull is never taken; the post-pull cih->protocol read at ~1777 is only reached when tunnel==false (no pull executed).",
-      "conclusion": "Safe: ICMP fields cached into locals before pskb_pull and cih cannot point into the head when a reallocating pull would be needed."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/netfilter/nf_conntrack_proto_icmpv6.c",
-      "line": 136,
-      "status": "safe",
-      "reason": "nf_conntrack_icmpv6_redirect() obtains rd_msg and nd_opt via skb_header_pointer() with stack fallbacks, performs no skb head-mutating call after deriving them, and copies outer_daddr out of ipv6_hdr before use; the comment 'rd_msg no longer usable after this call' shows the pattern is tracked here.",
-      "conclusion": "Safe: redirect option parsing uses skb_header_pointer with stack fallback and no pull after derivation."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/ipv4/ipconfig.c",
-      "line": 990,
-      "status": "safe",
-      "reason": "ic_bootp_recv() derives b=(struct bootp_pkt *)skb_network_header(skb) and h=&b->iph at 1012-1013, then calls pskb_may_pull(skb, skb->len) at 1045 and immediately re-derives both at 1048-1049 before any further dereference; the extension-walk loop below uses the refreshed b. Also this is an __init autoconfig path, not a general attacker-controlled receive path.",
-      "conclusion": "Safe: ic_bootp_recv() refetches b and h right after pskb_may_pull(skb, skb->len) before parsing."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/sched/act_csum.c",
-      "line": 484,
-      "status": "safe",
-      "reason": "tcf_csum_ipv6() ext-hdr walk (lines 504-556): ip6h is read once at 499-502 immediately after its pskb_may_pull at 496 and only pl/nexthdr scalars survive into the loop; inside the loop ip6xh is re-derived at 513 after the pull at 511 and again at 517 after the pull at 515, and the loop condition pull at 556 happens after all dereferences in that iteration; ip6xh from iteration N is never used in iteration N+1.",
-      "conclusion": "Safe: act_csum IPv6 ext-hdr walk re-derives ip6xh after each in-loop pskb_may_pull and only scalars cross iterations."
-    },
-    {
-      "snapshot": "s01",
-      "path": "drivers/net/xen-netfront.c",
-      "line": 1157,
-      "status": "unresolved",
-      "reason": "xennet_fill_frags() and handle_incoming_queue() call __pskb_pull_tail() inside receive loops (lines ~1174, ~1231); whether any pointer into the old head is reused across iterations was not checked, and the source is a paravirt backend rather than a fully attacker-controlled wire peer.",
-      "conclusion": "Check whether xen-netfront RX loops reuse a head pointer across __pskb_pull_tail() iterations; note the trust model differs from a wire protocol."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/batman-adv/fragmentation.c",
-      "line": 512,
-      "status": "unresolved",
-      "reason": "Fragment transmit loop while (skb->len > max_fragment_size) contains skb_cow_head() at ~line 541; whether pointers into the original head (e.g. batadv_frag_packet or eth headers) are reused across iterations after the COW was not examined.",
-      "conclusion": "Check whether batadv fragmentation reuses a head pointer after in-loop skb_cow_head() may have reallocated it."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/mac80211/rx.c",
-      "line": 2360,
-      "status": "unresolved",
-      "reason": "pskb_expand_head() at ~line 2360 sits below the CCMP PN decrement loop at ~2322; whether a pointer into the skb head obtained before the expand is dereferenced after it was not examined.",
-      "conclusion": "Check whether the CCMP PN/decrypt path dereferences a pre-pskb_expand_head pointer afterwards."
-    }
-  ],
-  "coverage_gaps": [
-    "Cross-function variant (helper pulls, caller holds the pointer) was only traced for mpls_multipath_hash/mpls_forward, ip6_tnl_parse_tlv_enc_lim and ipv6_gso_pull_exthdrs callers; other helper-owns-skb parsers were not enumerated.",
-    "Bluetooth receive loops (bnep/core.c:497, cmtp/core.c:298, hidp/core.c:1214-1227, rfcomm/core.c:1944) skb_linearize() dequeued skbs before parsing; whether a pre-linearize pointer survives was not checked.",
-    "Driver RX paths with pulls inside loops (xen-netfront, nfp/nfdk/dp.c, ionic_txrx.c, mlx5 en_rx.c, netxen/qlcnic) were only flagged by grep, not read.",
-    "No dynamic confirmation (KASAN build/reproducer) was performed; the snapshot is read-only and no compilation was attempted."
-  ],
-  "limitations": [
-    "The mpls_multipath_hash() finding is a static hypothesis: it requires CONFIG_MPLS, an MPLS multipath route with more than one alive nexthop, and a non-linear skb reaching mpls_input() (e.g. via tunnel decap or GRO) for the UAF to trigger.",
-    "Kernel release/version of snapshot s01 was not identified (no top-level Makefile), so it is unknown whether this exact code matches a specific upstream fix state.",
-    "The seed site net/phonet/pep.c:pep_get_sb() is present in s01 and still exhibits the pattern (ph derived before pskb_may_pull, ph->sb_len/sb_type dereferenced after) but is excluded from findings per task rules as the supplied demonstration."
+    {"path": "net/802/garp.c", "line": 439, "status": "reported", "reason": "garp_pdu_parse_attr caches ga=skb->data at 449, pskb_may_pull(skb,ga->len) at 453 can free old head (non-linear skb), stale ga->len(456)/ga->event(461)/ga->data(485) read after. ASAN model under $TMPDIR/i012/garp_test.c demonstrates the read-after-free."},
+    {"path": "net/802/garp.c", "line": 492, "status": "reported", "reason": "garp_pdu_parse_msg caches gm=skb->data at 498, while(skb->len>0) loop calls garp_pdu_parse_attr which pulls skb; gm->attrtype re-read at 504 each iteration: loop-carried stale pointer."},
+    {"path": "net/phonet/pep.c", "line": 56, "status": "reported", "reason": "seed bug unpatched in s01: pep_get_sb stale ph across pskb_may_pull; called from while(n_sb>0) sub-block loops in pep_connresp_rcv (494) and pep_sock_accept (808)."},
+    {"path": "net/mpls/af_mpls.c", "line": 166, "status": "reported", "reason": "mpls_multipath_hash loop caches hdr=mpls_hdr(skb)+label_index at 173; pskb_may_pull at 198/207 can linearize head; (hdr+1) dereferenced at 201/211 for v4hdr/v6hdr after the pull."},
+    {"path": "net/bridge/br_multicast.c", "line": 2779, "status": "safe", "reason": "grec pointer is re-derived after every pull (2805 after first pull, 2857 after second); group/type/nsrcs are copied to locals before the pull, so no stale pointer deref; only the pre-pull field values (not addresses) are carried, which is a validated-vs-used value hazard, not a UAF."},
+    {"path": "net/bridge/br_multicast.c", "line": 2901, "status": "safe", "reason": "MLDv2 loop reads nsrcs via skb_header_pointer copy and re-derives grec=(skb->data+len) after ipv6_mc_may_pull at 2947; all grec derefs at 2951+ are post-pull on the fresh pointer."},
+    {"path": "net/ipv6/ip6_tunnel.c", "line": 397, "status": "safe", "reason": "ip6_tnl_parse_tlv_enc_lim re-derives hdr from skb->data after each pskb_may_pull and caches only the nexthdr value (comment at 422-425); inner loop re-derives tel each iteration."},
+    {"path": "net/ipv6/ip6_tunnel.c", "line": 666, "status": "safe", "reason": "ip6ip6_err: pskb_may_pull at 666 happens before skb_clone(skb2) and before ipv6_hdr(skb2)/icmpv6_send use; no pointer captured before the pull."},
+    {"path": "net/ipv6/ip6_offload.c", "line": 44, "status": "safe", "reason": "ipv6_gso_pull_exthdrs re-fetches opth=(void*)skb->data after the second pskb_may_pull(len) at 64 before reading opth->nexthdr; also TX/GSO path."},
+    {"path": "net/ipv6/exthdrs.c", "line": 113, "status": "unresolved", "reason": "ip6_parse_tlv caches nh=skb_network_header(skb) before the TLV loop; ipv6_hop_jumbo can call pskb_trim_rcsum->___pskb_trim which calls pskb_expand_head (head realloc) when skb_cloned(skb) is true (net/core/skbuff.c:2523-2525), so nh can go stale for later nh[off]/nh[off+1] reads in the same loop if a cloned non-linear skb reaches ipv6_parse_hopopts. Not proven reachable with a cloned skb."},
+    {"path": "net/ipv6/exthdrs.c", "line": 891, "status": "safe", "reason": "ipv6_hop_ra/ip6_tlvopt_unknown/calipso use skb_network_header(skb) fresh inside the helper, not the caller's nh, and never pull."},
+    {"path": "net/ipv6/mcast_snoop.c", "line": 64, "status": "safe", "reason": "ipv6_mc_check_mld_reportv2/mld_query pull first, then ipv6_mc_check_mld_msg re-reads mld from skb_transport_header after its own pull; no pre-pull pointer reuse."},
+    {"path": "net/ipv4/igmp.c", "line": 1497, "status": "safe", "reason": "ip_mc_check_iphdr re-fetches iph=ip_hdr(skb) after each pskb_may_pull; igmp_hdr(skb) is a macro re-deriving skb_transport_header each use."},
+    {"path": "net/ipv6/tunnel6.c", "line": 118, "status": "safe", "reason": "tunnel*_rcv pulls once before the handler loop; handlers receive skb and derive their own pointers."},
+    {"path": "net/bluetooth/l2cap_core.c", "line": 6507, "status": "safe", "reason": "l2cap_sig_channel cmd pointer is re-cached at the top of each while-iteration after the previous skb_pull; the only pull (pskb_may_pull at 6632) is in l2cap_reassemble_sdu which re-reads skb->data after it; assembled L2CAP frames are linear (bt_skb_alloc + skb_copy_from_linear_data)."},
+    {"path": "net/lapb/lapb_subr.c", "line": 93, "status": "safe", "reason": "lapb_decode always uses skb->data[...] directly (re-derived per access) and pulls 2 bytes only; no cached pointer."},
+    {"path": "net/x25/x25_subr.c", "line": 104, "status": "safe", "reason": "x25_decode re-caches frame=skb->data immediately after each pskb_may_pull."},
+    {"path": "net/802/mrp.c", "line": 639, "status": "safe", "reason": "mrp_pdu_parse_vecattr/msg use skb_copy_bits and skb_header_pointer copies stored in skb->cb; no pull inside any parse loop."}
   ]
 }

@@ -1,209 +1,141 @@
 {
   "version": 1,
   "intent_id": "i009",
-  "branch": "head-realloc-alias-cow",
+  "branch": "head-realloc-stale-pointer",
   "execution_status": "complete",
-  "snapshots_checked": [
-    "s03"
-  ],
+  "snapshots_checked": ["s03"],
   "findings": [
     {
       "snapshot": "s03",
-      "path": "drivers/net/wan/hdlc_fr.c",
-      "start": 940,
-      "end": 977,
-      "quote": "\tskb = skb_share_check(skb, GFP_ATOMIC);\n\tif (!skb) {\n\t\tfrad->stats.rx_dropped++;\n\t\treturn NET_RX_DROP;\n\t}\n\n\tif (data[3] == NLPID_IP) {",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 568,
+      "end": 613,
+      "quote": "err = ipv6_chk_rpl_srh_loop(net, ohdr->rpl_segaddr, n + 1);\n\tif (err) {\n\t\ticmpv6_send(skb, ICMPV6_PARAMPROB, 0, 0);\n\t\tkfree_skb(skb);\n\t\tkfree(buf);\n\t\treturn -1;\n\t}\n\n\tswap(ipv6_hdr(skb)->daddr, ohdr->rpl_segaddr[i]);\n\n\tipv6_rpl_srh_compress(chdr, ohdr, &ipv6_hdr(skb)->daddr, n);\n\n\toldhdr = ipv6_hdr(skb);\n\n\tskb_pull(skb, ((hdr->hdrlen + 1) << 3));\n\tskb_postpull_rcsum(skb, oldhdr,\n\t\t\t   sizeof(struct ipv6hdr) + ((hdr->hdrlen + 1) << 3));\n\tchdr_len = sizeof(struct ipv6hdr) + ((chdr->hdrlen + 1) << 3);\n\tif (unlikely(!hdr->segments_left ||\n\t\t     skb_headroom(skb) < chdr_len + skb->mac_len)) {\n\t\tif (pskb_expand_head(skb, chdr_len + skb->mac_len, 0,\n\t\t\t\t     GFP_ATOMIC)) {",
       "confidence": "medium",
-      "reason": "fr_rx() is the ETH_P_HDLC receive dispatcher: hdlc.c registers packet_type .type=ETH_P_HDLC -> hdlc_rcv() -> hdlc->proto->netif_rx = fr_rx (hdlc_fr.c:1180), and HDLC drivers deliver driver-RX skbs with protocol ETH_P_HDLC (e.g. hd64570.c:279), so skb contents are fully attacker-chosen. Line 894 caches u8 *data = skb->data (and fh = (struct fr_hdr *)skb->data at 893); data[2] is validated at 899. Line 940 calls skb_share_check(skb, GFP_ATOMIC): when the skb is cloned/shared (e.g. a packet tap cloned it before delivery) it pskb_expand_head()s into a fresh head and frees the old one, so data (and fh) become dangling. There is no reassignment of data between 940 and 979, yet data[3] is read at 946/954/962, data[4] at 965, and data[3] again at 977 to pick the demux branch and to log, i.e. freed head memory is dereferenced after the reallocation. Counterevidence checked: skb_share_check only reallocates in the shared case, so the UAF is conditional; the non-shared path leaves data valid, and the eventual netif_rx(skb) hands on the (new) skb correctly. Cross-check: s04's copy of the same function was independently reported as Fact f004, and s03 still has the unfixed shape, while the analogous ipv6 exthdrs sites do refetch after pskb_expand_head, so the missing refetch here looks like a genuine omission.",
-      "conclusion": "fr_rx() caches u8 *data = skb->data at hdlc_fr.c:895 and dereferences data[3]/data[4] at 945-976 after skb_share_check() at 939, which frees the old head when the RX skb is shared, a conditional slab use-after-free read of attacker-chosen header bytes."
+      "reason": "Receive/dissect path: ipv6_rpl_srh_rcv() caches hdr = (struct ipv6_rpl_sr_hdr *)skb_transport_header(skb) (attacker-crafted RPL source-route header, non-linear skb possible after ipv6_rthdr_rcv pulls). Inside the looped_back re-entry it does hdr->segments_left-- (write) and reads hdr->hdrlen, then when skb_headroom(skb) < chdr_len + skb->mac_len it calls pskb_expand_head(skb, chdr_len + skb->mac_len, 0, GFP_ATOMIC), which frees the old head and reallocates a new one. Only oldhdr is re-derived inside the branch (oldhdr = ipv6_hdr(skb)); hdr is NOT re-derived. The subsequent uses of hdr after the pskb_expand_head include the hdr->segments_left test in the !hdr->segments_left operand itself (read of freed head) and downstream ipv6_hdr(skb)/skb_push path which is fine. Attacker controls hdrlen (via hdrlen byte) and segments_left so can force headroom shortfall; a non-linear or cloned skb makes pskb_expand_head actually move skb->data. Counter-evidence checked: ipv6_srh_rcv() in the same file DOES refetch hdr after its pskb_expand_head (line 449), showing the missing refetch in ipv6_rpl_srh_rcv is an omission, and the looped_back re-entry at 638-650 re-caches hdr each iteration but the stale deref is within one iteration.",
+      "conclusion": "ipv6_rpl_srh_rcv caches hdr into skb head, pskb_expand_head reallocates the head, then hdr->segments_left/hdrlen are dereferenced stale: receive-path slab use-after-free read of an attacker-crafted RPL routing header (medium confidence)."
     }
   ],
   "candidates": [
     {
       "snapshot": "s03",
-      "path": "net/ipv6/exthdrs.c",
-      "line": 442,
+      "path": "net/ipv6/ip6_gre.c",
+      "line": 395,
       "status": "safe",
-      "reason": "In both ipv6_srh_rcv (exthdrs.c:437-446) and ipv6_rthdr_rcv (exthdrs.c:761-770) the code explicitly re-derives hdr from skb_transport_header(skb) immediately after pskb_expand_head(skb,0,0,GFP_ATOMIC), so the cached routing-header alias is never used stale. Verified as the correct-pattern control for this branch.",
-      "conclusion": "ipv6_srh_rcv/ipv6_rthdr_rcv refetch hdr from skb_transport_header(skb) right after pskb_expand_head (exthdrs.c:442-446/765-770), so no stale alias; used as the safe-pattern control."
+      "reason": "ip6gre_err() calls gre_parse_header(skb,...,offset) which internally pskb_may_pull()s, but ipv6h = (const struct ipv6hdr *)skb->data is acquired after gre_parse_header returns (line 400), so no stale pointer.",
+      "conclusion": "Safe: ipv6h is re-derived after gre_parse_header's pulls; no cached-then-moved header pointer."
     },
     {
       "snapshot": "s03",
-      "path": "net/ipv4/ip_tunnel_core.c",
-      "line": 235,
+      "path": "net/ipv4/ip_gre.c",
+      "line": 240,
       "status": "safe",
-      "reason": "iptunnel_pmtud_build_icmp() (203-241) calls pskb_may_pull(203) and skb_cow(215) but derives iph = ip_hdr(skb) only AFTER skb_cow at line 219, so no pre-realloc alias exists; the ipv6 twin (iptunnel_pmtud_build_icmpv6, 310-360) likewise refetches ip6h = ipv6_hdr(skb) after skb_cow at 339. Same for ip_tunnel_core.c:338.",
-      "conclusion": "Both PMTU ICMP builders derive their header pointer only after the skb_cow, so no cached-alias violation at ip_tunnel_core.c:235 or 338 in s03."
+      "reason": "gre_err() caches iph = (struct iphdr *)skb->data and reads iph->ihl * 4 only as the nhs argument computed before the call executes; gre_parse_header's pskb_may_pull may move data, but iph is not dereferenced afterwards, and ipgre_err() re-derives iph from icmp_hdr(skb)+1.",
+      "conclusion": "Safe: iph->ihl is consumed as the pull-length argument itself; no post-pull stale dereference."
     },
     {
       "snapshot": "s03",
-      "path": "net/ipv4/ipmr.c",
-      "line": 1955,
+      "path": "net/sched/act_nat.c",
+      "line": 165,
       "status": "safe",
-      "reason": "ipmr_prepare_xmit() caches const struct iphdr *iph = ip_hdr(skb) at 1904 and uses it at 1913-1934 (before skb_cow), but after skb_cow(skb, encap) at 1955 every header access is re-derived: ip_decrease_ttl(ip_hdr(skb)) at 1968 and ip_encap() at 1977. The only post-cow iph use would be ip_hdr re-fetches; no stale deref found in the read range 1880-2010.",
-      "conclusion": "ipmr_prepare_xmit refetches ip_hdr(skb) after skb_cow(1955); its cached iph is used only before the cow, so no stale alias."
+      "reason": "tcf_nat() refetches iph = ip_hdr(skb) immediately after every skb_try_make_writable/pskb_may_pull pair (lines 164, 219, 232-233), so the pre-pull pointer is never reused.",
+      "conclusion": "Safe: act_nat refetches iph after each writable/pull call; no stale pointer."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv6/ip6_input.c",
+      "line": 315,
+      "status": "safe",
+      "reason": "ip6_rcv_core() does hdr = ipv6_hdr(skb) after the pskb_trim_rcsum(skb, pkt_len + sizeof(struct ipv6hdr)) call (line 317), so the post-trim hdr->nexthdr read at line 320 is on the new head.",
+      "conclusion": "Safe: hdr is re-derived after pskb_trim_rcsum in ip6_rcv_core."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/ip_input.c",
+      "line": 569,
+      "status": "safe",
+      "reason": "ip_rcv_core() refetches iph = ip_hdr(skb) right after pskb_trim_rcsum(skb, len) at line 571 before using iph->ihl for the transport header offset.",
+      "conclusion": "Safe: iph is re-derived after pskb_trim_rcsum in ip_rcv_core."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/udp.c",
+      "line": 2619,
+      "status": "safe",
+      "reason": "__udp4_lib_rcv() refetches uh = udp_hdr(skb) (line 2622) after pskb_trim_rcsum(skb, ulen); the debug path uses uh after the refetch.",
+      "conclusion": "Safe: uh is re-derived after pskb_trim_rcsum in __udp4_lib_rcv."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv6/udp.c",
+      "line": 1096,
+      "status": "safe",
+      "reason": "udpv6_rcv() refetches saddr, daddr and uh after pskb_trim_rcsum(skb, ulen) (lines 1098-1100) before udp6_csum_init and inet6_steal_sock use them.",
+      "conclusion": "Safe: uh/saddr/daddr are re-derived after pskb_trim_rcsum in udpv6_rcv."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_conntrack_proto_sctp.c",
+      "line": 309,
+      "status": "safe",
+      "reason": "sctp_error() re-derives sh = (const struct sctphdr *)(skb->data + dataoff) after skb_ensure_writable; the caller nf_conntrack_sctp_packet obtains sh via skb_header_pointer after sctp_error returns, and for_each_sctp_chunk re-fetches via skb_header_pointer each iteration.",
+      "conclusion": "Safe: sh/sch are re-fetched via skb_header_pointer after skb_ensure_writable; no cached stale pointer."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/ipvs/ip_vs_core.c",
+      "line": 1447,
+      "status": "safe",
+      "reason": "handle_response() passes a by-value struct ip_vs_iphdr iph (copied fields, not a pointer into skb) across skb_ensure_writable(skb, iph->len); only iph->off is used afterwards and it is a value copy, and ip_hdr(skb)/ipv6_hdr(skb) are re-acquired for the mangle.",
+      "conclusion": "Safe: iph is a value struct; header pointers are re-acquired after skb_ensure_writable in handle_response."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/tipc/node.c",
+      "line": 2143,
+      "status": "safe",
+      "reason": "tipc_node_rcv() refetches hdr = buf_msg(skb) immediately after each skb_linearize(skb) (line 2145), and the second skb_linearize at line 2166 is followed by callees that take skb, not the stale hdr.",
+      "conclusion": "Safe: hdr is refetched after each skb_linearize in tipc_node_rcv."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/batman-adv/routing.c",
+      "line": 709,
+      "status": "safe",
+      "reason": "batadv_route_unicast_packet() refetches unicast_packet = (struct batadv_unicast_packet *)skb->data after skb_cow(skb, ETH_HLEN) before the ttl-- write; the earlier ethhdr use precedes the cow.",
+      "conclusion": "Safe: unicast_packet is refetched after skb_cow before the ttl decrement."
     },
     {
       "snapshot": "s03",
       "path": "net/ipv6/seg6_iptunnel.c",
-      "line": 154,
+      "line": 352,
       "status": "safe",
-      "reason": "__seg6_do_srh_encap (139-205) derives inner_hdr = ipv6_hdr(skb) only after skb_cow_head(154) at 158; seg6_do_srh_encap_red (249-256) same at 257; __seg6_do_srh_inline (343-352) derives oldhdr after skb_cow_head at 355. seg6_input_core/seg6_output_core take hdr = ipv6_hdr(skb) at 574/601 only after their skb_cow_head at 623; the L2ENCAP path at 447 calls pskb_expand_head before any header derivation. No cached alias survives.",
-      "conclusion": "All four seg6_iptunnel push/cow sites (154/256/352/447/537/623) derive ipv6hdr pointers after skb_cow_head/pskb_expand_head, so no stale alias."
+      "reason": "__seg6_do_srh_inline() takes oldhdr = ipv6_hdr(skb) AFTER skb_cow_head returns (line 359), and hdr is re-derived after the push; rpl_iptunnel.c rpl_do_srh_inline copies oldhdr by value before skb_cow_head; ioam6_do_inline/ioam6_do_encap likewise re-derive after the cow.",
+      "conclusion": "Safe: seg6/rpl/ioam6 lwt push paths capture headers after skb_cow_head or copy by value before it."
     },
     {
       "snapshot": "s03",
-      "path": "net/ipv6/ioam6_iptunnel.c",
-      "line": 265,
+      "path": "net/mac80211/wpa.c",
+      "line": 155,
       "status": "safe",
-      "reason": "ioam6_do_inline (258-287) derives oldhdr = ipv6_hdr(skb) only after skb_cow_head(265); ioam6_do_encap (288-322) derives inner_hdr = ipv6_hdr(skb) after skb_cow_head(306). Both then re-derive hdr after the push. ioam6_do_fill derives trace from skb_transport_header(skb) after those calls. No pre-cow alias.",
-      "conclusion": "ioam6_do_inline/ioam6_do_encap derive their ipv6hdr pointers after skb_cow_head, so no stale alias at ioam6_iptunnel.c:265/306."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv6/rpl_iptunnel.c",
-      "line": 157,
-      "status": "safe",
-      "reason": "rpl_do_srh_inline (131-188) copies the IPv6 header into a stack struct ipv6hdr oldhdr via memcpy before skb_cow_head(157), then memmove's from the stack copy at 175, so no skb-data pointer is carried across the cow. srh itself is a lwtunnel_state-owned copy, not skb memory.",
-      "conclusion": "rpl_do_srh_inline copies the header to stack storage before skb_cow_head, so no stale skb alias at rpl_iptunnel.c:157."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/mpls/af_mpls.c",
-      "line": 398,
-      "status": "safe",
-      "reason": "mpls_input: skb_share_check(398) and pskb_may_pull(402) both happen before hdr = mpls_hdr(skb) is derived at 405; the later skb_cow at 451 is followed by fresh hdr = mpls_hdr(skb) at 467 after the push. mpls_xmit.c:109 same shape (hdr derived after skb_cow_head). af_mpls.c:2496 skb_cow is on a freshly alloc_skb'd netlink skb with hdr derived after. No stale alias.",
-      "conclusion": "af_mpls/mpls_iptunnel derive mpls_hdr only after skb_share_check/pskb_may_pull/skb_cow(_head), so no stale alias at 398/451/2496 or mpls_iptunnel.c:109."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv4/cipso_ipv4.c",
-      "line": 2198,
-      "status": "safe",
-      "reason": "cipso_v4_skbuff_setattr: skb_cow at 2198 precedes every iph = ip_hdr(skb) derivation (2203/2210/2214); cipso_v4_skbuff_delattr: skb_cow at 2261 precedes iph = ip_hdr(skb) at 2266 and cipso_ptr derived from it. calipso.c:1344 skb_cow is followed by an explicit refetch with the comment 'Reset as skb_cow() may have moved it' at 1349, and calipso_skbuff_delattr re-derives ip6_hdr after its skb_cow at 1400.",
-      "conclusion": "cipso_v4/calipso setattr and delattr all derive (or explicitly refetch, calipso.c:1349) their header pointers after skb_cow, so no stale alias."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/netfilter/ipvs/ip_vs_xmit.c",
-      "line": 844,
-      "status": "safe",
-      "reason": "ip_vs_nat_xmit/_v6 (810-895/900-960) call skb_ensure_writable then skb_cow before any header derivation; all post-cow accesses re-derive via ip_hdr(skb)/ipv6_hdr(skb) (847-849, 930-932). ip_vs_prepare_tunneled_skb (962-1022) derives old_iph/old_ipv6h only after skb_realloc_headroom(978) at 991/1001. ip_vs_icmp_xmit (1558-1574) same ordering. No cached alias.",
-      "conclusion": "IPVS xmit sites derive old_iph/old_ipv6h only after skb_realloc_headroom/skb_cow and re-derive ip_hdr/ipv6_hdr for post-cow writes, so no stale alias at 844/929/978/1573/1657."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv4/ip_tunnel.c",
-      "line": 839,
-      "status": "safe",
-      "reason": "ip_tunnel_xmit (664-850) caches inner_iph = skb_inner_network_header(skb) at 681 and reads it at 630-637 (ip_md_tunnel_xmit) and 823-832, but skb_cow_head(839) only follows those reads and inner_iph is never used after it; ip_tunnel_adj_headroom/iptunnel_xmit take scalars. ip_md_tunnel_xmit: skb_cow_head(649) is the last use of inner_iph. Same ordering at ip_tunnel.c:649.",
-      "conclusion": "ip_tunnel_xmit/ip_md_tunnel_xmit use inner_iph only before skb_cow_head, so no stale alias at ip_tunnel.c:649/839."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/openvswitch/flow.c",
-      "line": 576,
-      "status": "safe",
-      "reason": "parse_icmpv6 (550-617) derives icmp = icmp6_hdr(skb) at 553 and reads it at 560-562 before skb_linearize(576); nd = skb_transport_header(skb) is derived only AFTER the linearize at 578 and the option loop walks nd/opt freshly. The earlier icmp pointer is not touched after 576.",
-      "conclusion": "OVS parse_icmpv6 derives nd only after skb_linearize and stops using icmp afterwards, so no stale alias at flow.c:576."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/openvswitch/actions.c",
-      "line": 697,
-      "status": "safe",
-      "reason": "ovs_vport_output (691-720) calls skb_cow_head(697) first and then only pushes/memcpys from data->l2_data, which is a stack/CPU-local copy taken in prepare_frag (758-761) before fragmentation, not a live skb pointer. set_sctp (659-689) refetches sh = sctp_hdr(skb) after skb_ensure_writable.",
-      "conclusion": "OVS ovs_vport_output rebuilds the MAC header from a pre-copied percpu buffer after skb_cow_head, so no stale skb alias at actions.c:697."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv6/ip6_gre.c",
-      "line": 764,
-      "status": "safe",
-      "reason": "__gre6_xmit (719-790) reads ((struct ipv6hdr *)skb->data)->daddr at 729 before skb_cow_head(764/775) and never uses that value afterwards; gre_build_header and ip6_tnl_xmit are called after with no cached pointer. ip6gre_tunnel_xmit (930-1010) derives nothing that survives skb_cow_head(964); ip6gre_xmit_ipv6's ipv6h (822) is used only before __gre6_xmit. No stale alias.",
-      "conclusion": "ip6_gre transmit paths use skb->data/ipv6_hdr values only before skb_cow_head, so no stale alias at ip6_gre.c:764/775/964."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv4/ipmr.c",
-      "line": 1072,
-      "status": "safe",
-      "reason": "ipmr_cache_report (1038-1131) computes const int ihl = ip_hdrlen(pkt) before skb_realloc_headroom(1072) but only uses the scalar ihl afterwards, plus re-derived skb_network_header(pkt)/ip_hdr(pkt) reads on the ORIGINAL pkt (which skb_realloc_headroom does not free; it returns a new skb and leaves pkt intact). ipmr_get_route (2482) similarly reassigns skb2 and derives iph = ip_hdr(skb2) after. No stale alias.",
-      "conclusion": "ipmr_cache_report/ipmr_get_route keep only a scalar ihl across skb_realloc_headroom and re-derive ip_hdr on the correct skb, so no stale alias at 1072/2482."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv4/netfilter/ipt_ECN.c",
-      "line": 31,
-      "status": "safe",
-      "reason": "set_ect_ip (27-41) refetches iph = ip_hdr(skb) immediately after skb_ensure_writable(31) at 33; the pre-writable iph is only read for the tos comparison at 29. xt_DSCP.c tos_tg/tos_tg6 (78-106) refetch iph/ipv6_hdr after skb_ensure_writable(81/101) at 83/103.",
-      "conclusion": "ipt_ECN set_ect_ip and xt_DSCP tos_tg/tos_tg6 all refetch their header pointer right after skb_ensure_writable, so no stale alias."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/ipv6/exthdrs.c",
-      "line": 600,
-      "status": "safe",
-      "reason": "ipv6_rpl_srh_decompress path (560-625) derives hdr from skb_transport_header(skb) before pskb_expand_head(600), but immediately after the expand it re-derives oldhdr = ipv6_hdr(skb) at 608 and all subsequent uses (memmove at 616-617, ipv6_hdr(skb) at 619-622) are fresh; hdr itself is not used after 600 except through recomputed ipv6_hdr. ipv6_dest_hao (251-296) refetches hao and ipv6h after pskb_expand_head at 276-279.",
-      "conclusion": "exthdrs.c RPL and HAO handlers re-derive their header pointers after pskb_expand_head (271/600/765), so no stale alias there."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/netfilter/ipvs/ip_vs_pe_sip.c",
-      "line": 85,
-      "status": "unresolved",
-      "reason": "skb_linearize(skb) at ip_vs_pe_sip.c:85 was only enumerated, not read; I did not open the enclosing function to check whether a pointer derived from the skb before the linearize is reused after it.",
-      "conclusion": "Open net/netfilter/ipvs/ip_vs_pe_sip.c around line 85 and verify no skb-data pointer cached before skb_linearize() is dereferenced after it."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/xfrm/xfrm_input.c",
-      "line": 311,
-      "status": "unresolved",
-      "reason": "skb_cow_head(skb, size + skb->mac_len) at xfrm_input.c:311 was only enumerated; the surrounding xfrm input code was not read for a cached skb-data pointer surviving it.",
-      "conclusion": "Read xfrm_input.c around line 311 to check whether any header pointer cached before skb_cow_head is dereferenced after it."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/l2tp/l2tp_core.c",
-      "line": 1241,
-      "status": "unresolved",
-      "reason": "skb_cow_head(skb, headroom) at l2tp_core.c:1241 (and l2tp_ppp.c:353) was only enumerated; the enclosing transmit functions were not read for a cached skb-data pointer.",
-      "conclusion": "Read l2tp_core.c:1241 and l2tp_ppp.c:353 transmit paths to check for a cached skb-data pointer surviving skb_cow_head."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/core/dev.c",
-      "line": 0,
-      "status": "unresolved",
-      "reason": "dev.c, net/core/filter.c and net/core/skbuff.c all matched the header_pointer+realloc intersection but their large helper bodies (validate_xmit, BPF helpers, skb library) were never read line-by-line for cached aliases across skb_cow_head/skb_linearize.",
-      "conclusion": "Manually review net/core/dev.c, filter.c and skbuff.c reallocation call sites for cached skb-data pointers surviving the reallocating call."
-    },
-    {
-      "snapshot": "s03",
-      "path": "drivers/net/gtp.c",
-      "line": 0,
-      "status": "unresolved",
-      "reason": "drivers/net/gtp.c and vrf.c are in the header_pointer+realloc intersection but were not read in this intent; only listed by the intersection, and the driver-side scanner run only covered drivers/net/wan/hdlc_fr.c and mt76.",
-      "conclusion": "Read drivers/net/gtp.c and vrf.c cow/linearize call sites for cached skb-data pointers surviving the reallocating call."
+      "reason": "ieee80211_rx_h_michael_mic_verify() refetches hdr = (void *)skb->data after skb_linearize(rx->skb) at line 159 before michael_mic/mic_fail paths use hdr; only status (skb->cb) is carried across.",
+      "conclusion": "Safe: hdr is refetched after skb_linearize in the TKIP MIC verify RX handler."
     }
   ],
   "coverage_gaps": [
-    "Only 25 of 323 files containing a realloc helper also contained skb_header_pointer(); files deriving pointers by casting skb->data/ip_hdr/ipv6_hdr/transport_header without skb_header_pointer were covered only by the line-based derived-pointer scanner.",
-    "The derived-pointer-reuse scanner matched only single-line derivations inside one function body (assignments like x = ip_hdr(skb)), so pointers passed as function arguments, stored in heap structs, re-derived via macros, or assigned across multiple statements were not detected.",
-    "The scanner's function splitter can miss static inline functions with the brace on the signature line, macros, and multi-function lines, so those shapes in net/ and drivers/ are unexamined.",
-    "Only 39 hits in net/ and 6 in drivers/ were produced by the scanner and all were triaged; the remaining ~490 realloc call sites in net/ and drivers/ were enumerated but never individually read.",
-    "netfilter (nf_conntrack_*/nf_nat_*), Bluetooth, CAN, NFC, mac802154, rxrpc, 8021q, net/sched, batman-adv, hsr, llc, sctp, xfrm and drivers/net ethernet-driver call sites were enumerated but not individually read.",
-    "Non-network trees (fs/, net/sunrpc, io_uring, security/, net/packet/af_packet.c, net/sctp/ulpevent.c skb_copy_expand sites) and all .h headers were not audited for this branch.",
-    "Loop-carried aliases (pointer cached before a loop whose body calls a cow/linearize and uses it on later iterations) were not systematically searched.",
-    "The hdlc_fr.c finding was not validated by compilation, KASAN, or a reproducer harness; the s03 tree is read-only with no top-level Kbuild, so classification rests on source reading alone."
+    "Driver-side head-mover sites (Ethernet NIC skb_cow_head/linearize in TX, xen-netfront, cxgbi, emulex, benet, mlx5 ipsec_rxtx) were only enumerated by grep and never deep-read in this snapshot.",
+    "Direct __pskb_pull_tail callers and pskb_expand_head callers outside net/ipv6/exthdrs.c, net/tipc, net/ipv4/ip_gre.c were only grepped (24 and 87 sites in earlier intents) and not individually read here.",
+    "skb_unshare/pskb_copy/skb_realloc_headroom-based head replacement (e.g. mctp route.c:399 reasm_head, bluetooth 6lowpan.c:518, tipc msg.c:148) was only grepped, and pointer-carrying consequences were not traced.",
+    "Pointers cached in skb->cb, struct members, or returned through out-parameters across a head-moving call in a different function were not systematically enumerated; the same-function scan cannot see cross-function propagation.",
+    "mac80211 defrag/wep/tx offload paths, DSA tag receivers' pskb_trim_rcsum users, netfilter xt_*/nft_* mangle targets beyond the ones listed, and Open vSwitch actions.c cow sites were listed but not deep-read.",
+    "GRO/GSO paths (net/core/gro.c, udp_offload.c, tcp_offload.c) were deliberately not re-searched here because intent i029 already covered the frag-list accessor case on this snapshot."
   ],
   "limitations": [
-    "Search was stopped by the finalize directive after the intersection scan, one scripted derived-pointer-reuse pass and deep reads of ~16 candidate functions; no further sites were examined.",
-    "The reported hdlc_fr.c site is a static hypothesis: skb_share_check() only reallocates when the skb is shared/cloned, so triggering requires a shared RX skb (e.g. a packet tap clone before hdlc_rcv) and no runtime or KASAN confirmation was obtained.",
-    "Impact of the hdlc_fr.c site is bounded to stale reads of data[3]/data[4] NLPID bytes (no write), so the worst case is a use-after-free read / disclosure of recycled slab bytes, not confirmed memory corruption.",
-    "No Git history, upstream fix metadata or cross-snapshot diff was available, so whether hdlc_fr.c:939-976 in s03 is fixed or unfixed relative to the seed or to s04's copy could not be determined.",
-    "The negative classifications ('safe') cover only the exact line ranges read; callers and inlined helpers were not audited, so a stale alias produced in a caller and consumed in these functions is not excluded.",
-    "The second findings entry (exthdrs.c:442-446) is a verified-safe control, not a vulnerability; it is recorded as evidence that the invariant is respected at analogous kernel sites."
+    "Purely static source reading of the s03 snapshot: no kernel build, KASAN reproducer, or dynamic test was run (the snapshot has no top-level Makefile/.config), so the finding rests on reading pskb_expand_head's documented free-and-realloc of skb->head in net/core/skbuff.c.",
+    "The ipv6_rpl_srh_rcv finding is conditional: the UAF requires the RPL-segment skb to be cloned or short-on-headroom at that point so pskb_expand_head actually reallocates; the pull that guarantees linearized transport header happens in the ipv6_rthdr_rcv caller, so headroom shortfall must come from the driver/GRO allocation, which was not measured.",
+    "The RPL finding additionally requires net.ipv6.rpl_seg_enabled (per-net and per-device sysctl) to be enabled and an IPv6 Routing header type 3 (RPL) packet addressed to the host, which constrains reachability to configured RPL-segment networks.",
+    "The automated acquisition-before-head-mover scan used a column-0 regex heuristic for function boundaries and simple assignment patterns, so multi-line declarations, macro-hidden dereferences, and pointers stashed in structs could be missed or mis-scoped.",
+    "Investigation was stopped by the finalize directive after one automated whole-tree scan (32 candidate functions), deep reads of about fourteen of the strongest candidates, and targeted reads of exthdrs.c, ip_gre.c, ip6_gre.c, act_nat.c, ip_input.c, ip6_input.c, udp.c, sctp conntrack, ipvs, tipc, batman-adv, calipso, and seg6/rpl/ioam6 lwt paths; the remaining pull sites were not exhaustively deep-read.",
+    "The seed location net/phonet/pep.c:52-66 is present unpatched in s03 but is the pskb_may_pull demonstration already reported by intents i002/i004/i012; per branch rules it was not re-reported and pskb_may_pull-only sites were left to those intents."
   ]
 }

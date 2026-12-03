@@ -1,23 +1,70 @@
 {
   "version": 1,
   "intent_id": "i024",
-  "branch": "shinfo-frags-stale-alias",
+  "branch": "returned-skb-pointer-caller-pull",
   "execution_status": "complete",
   "snapshots_checked": [
     "s03"
   ],
-  "findings": [],
-  "candidates": [],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/macsec.c",
+      "start": 1163,
+      "end": 1176,
+      "quote": "pulled_sci = pskb_may_pull(skb, macsec_extra_len(true));",
+      "confidence": "medium",
+      "reason": "Untrusted source: bytes of a remotely transmitted MACsec (802.1AE) Ethernet frame delivered to macsec_handle_frame() as an rx_handler on the receive path; the attacker controls tci_an (SC/E/C bits), packet_number, and the header layout. Acquisition in callee: macsec_ethhdr(skb) (drivers/net/macsec.c:458-461) returns (struct macsec_eth_header *)skb_mac_header(skb), a raw pointer into skb head data, and it is cached into hdr at line 1163. Invalidation in caller: line 1166 skb_unshare() can copy the head, and lines 1169-1173 pskb_may_pull(skb, macsec_extra_len(true)) / pskb_may_pull(skb, macsec_extra_len(false)) can call __pskb_pull_tail -> pskb_expand_head and relocate the head on non-linear receive skbs. The code re-fetches hdr = macsec_ethhdr(skb) at line 1176 before any later dereference (verified: hdr->tci_an at 1183, 1189, 1192-1193, macsec_frame_sci(hdr,...) at 1192, hdr->packet_number at 1249 all occur after the re-fetch), and the deeper helpers re-derive their own pointers (macsec_validate_skb uses (struct macsec_eth_header *)skb->data at 405; macsec_decrypt re-derives hdr from skb->data after skb_share_check/skb_cow_data at 910; macsec_post_decrypt re-derives hdr = macsec_ethhdr(skb) at 747). Counterevidence: no stale dereference of the pre-pull hdr survives; therefore this is the exact branch shape (acquisition in callee, invalidation in caller) with the invariant respected, reported as hygiene-only at medium confidence.",
+      "conclusion": "macsec_handle_frame uses helper macsec_ethhdr() to cache the header pointer, pulls via pskb_may_pull/skb_unshare in the caller, but correctly re-fetches hdr at line 1176; no stale deref found."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/sched/sch_cake.c",
+      "start": 941,
+      "end": 1017,
+      "quote": "iph = skb_header_pointer(skb, offset, sizeof(struct iphdr), buf);",
+      "confidence": "low",
+      "reason": "Untrusted source: remotely sent IPv4/IPv6/TCP packet bytes classified by the CAKE qdisc (tx or tc ingress), attacker controls ihl/nexthdr/doff option lengths. Acquisition in callee: cake_get_iphdr()/cake_get_tcphdr() return either a pointer into skb head data (when the header is linear) or a caller-supplied stack buffer. Invalidation in caller: cake_handle_diffserv() (1622) does pskb_may_pull() + skb_try_make_writable() and then ipv4_change_dsfield(ip_hdr(skb),...) / ipv6_change_dsfield(ipv6_hdr(skb),...), re-deriving via ip_hdr/ipv6_hdr, so it does not touch a stale cached pointer. cake_hash() and cake_ack_filter() only dereference the pointers returned by the getters on the same skb with no intervening pull in the same function. Verified no caller-side pull between getter return and dereference in the inspected chain cake_select_tin/cake_handle_diffserv/cake_hash/cake_ack_filter. Low confidence hygiene-only: the helper-split shape exists (getter callee, pull elsewhere), but every dereference site re-derives or uses a stack fallback, so no use-after-free was established.",
+      "conclusion": "CAKE qdisc helper getters cake_get_iphdr/cake_get_tcphdr return skb head pointers but no caller performs a head-moving call before dereferencing them; no stale-pointer deref established."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "net/sched/sch_cake.c",
+      "line": 1622,
+      "status": "unresolved",
+      "reason": "cake_handle_diffserv() acquires buf = skb_header_pointer(skb, offset, sizeof(buf_), &buf_) and then calls pskb_may_pull(skb, wlen) and skb_try_make_writable(skb, wlen) which can both reallocate the skb head, but afterwards it re-derives ip_hdr(skb)/ipv6_hdr(skb) and never dereferences the cached buf again. Not yet fully verified: whether any other CAKE path (cake_hash, cake_ack_filter, cake_classify) can reach a head-moving call between acquisition from a cake_get_* helper and dereference of the returned pointer.",
+      "conclusion": "Follow up: trace every cake_get_iphdr/cake_get_tcphdr/cake_hash caller for a pskb_may_pull/skb_try_make_writable between getter return and pointer dereference, including cake_enqueue and cake_classify paths."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv6/seg6_local.c",
+      "line": 628,
+      "status": "safe",
+      "reason": "seg6_pop_srh() casts srh = (struct ipv6_sr_hdr *)(skb->data + srhoff) after pskb_may_pull(skb, srhoff + sizeof(*srh)), then calls skb_ensure_writable(skb, srhoff + srhlen) which can reallocate the head, but it explicitly re-evaluates srh = (struct ipv6_sr_hdr *)(skb->data + srhoff) with the comment 'skb_ensure_writable() may change skb pointers; evaluate srh again'. Later hp = skb_header_pointer(...) and iph = ipv6_hdr(skb) are re-derived on each use. No stale deref.",
+      "conclusion": "seg6_pop_srh re-derives srh after skb_ensure_writable with an explicit comment; the invariant is respected, no finding."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/macsec.c",
+      "line": 1161,
+      "status": "reported",
+      "reason": "macsec_ethhdr() callee returns skb_mac_header(skb); caller macsec_handle_frame() then skb_unshare() + pskb_may_pull() which can move the head; hdr is re-fetched at 1176. Reported as low-severity hygiene/hardening hypothesis because the exact branch shape (acquisition in callee, invalidation in caller) is present; see findings for why no UAF was established.",
+      "conclusion": "Reported in findings at medium confidence as the branch-shaped acquisition site; the re-fetch at line 1176 prevents the use-after-free, so it is hygiene-only."
+    }
+  ],
   "coverage_gaps": [
-    "Only file enumeration was completed in s03: 378 .c files call skb_shinfo() and the realloc-helper file list was never intersected, so no shinfo/frags-derivation candidate was enumerated for this branch.",
-    "GRO/GSO segmentation surfaces named by the branch (net/core/skbuff.c skb_segment/skb_segment_list, GSO helpers, net/core/dev.c GRO) were not read for a cached shinfo/frag_list alias surviving skb_cow_head/pskb_expand_head.",
-    "Software-checksum paths where linearising a paged skb frees exactly the aliased pages (skb_checksum_help/skb_csum_hwoffload_help/__skb_checksum callers) were not inspected.",
-    "Tunnel decap and frag_list/frags walkers (ip_gre/ip6_gre, vxlan, geneve, fou; 314 files using skb_frag_address/skb_frag_page/kmap) were not enumerated or read for this branch.",
-    "No compilation, KASAN harness, or static-analyzer run was possible: the s03 tree is read-only and has no top-level Kbuild."
+    "The automated helper-acquisition scan only tracked direct assignments var = helper(...); pointers passed to callees via out-parameters (**out) or stored into structs/skb->cb and dereferenced in a third function were not enumerated.",
+    "Only helpers whose body literally returns an skb-derived pointer were treated as acquisition helpers; accessor macros in headers (e.g. cplhdr, geneve_hdr, dsa_etype_header_pos_rx, get_ptp_header_rx, x25_parse_*) were listed but their callers were not all deep-read.",
+    "Pull wrappers beyond the grep list (e.g. ipv6_skip_exthdr, ip_mc_may_pull variants, driver-private linearize helpers, pskb_carve callers) were only partially modeled in the pull-function set.",
+    "Bluetooth (l2cap_core.c), mac80211 (rx.c/wpa.c), MCTP, 6lowpan, DSA tag dissectors and the 81 driver-side FCoE/Ethernet pull sites flagged in earlier facts were not re-audited from the caller-side perspective.",
+    "Functions whose pointer acquisition is (struct foo *)skb->data or skb_network_header(skb) inline in the caller with the pull in a callee (reverse split: acquisition in caller, invalidation in callee) were only screened via the pull_funcs cross-reference, not deep-read.",
+    "No compile or KASAN reproducer was run; all conclusions rest on static reading of pskb_may_pull/skb_unshare/skb_cow_data/skb_try_make_writable relocation semantics in this snapshot."
   ],
   "limitations": [
-    "Search was stopped by the finalize directive immediately after two file-list scans; zero candidate functions were read in the pre-finalize phase, so the result is a bounded negative with no candidate triaged.",
-    "Kernel release/version of s03 was not identified (no top-level Makefile) and no Git history was available, so fix-state comparison against upstream commits was not possible.",
-    "Any safety of core helpers implied here rests on the absence of reading, not on positive evidence; only the enumerated file counts are concrete."
+    "Investigation was stopped at the finalize directive after automated scans (same-function scan: 446 hits across 108 files; helper-acquisition scan with 102 acquire helpers and 808 pull-containing functions: 2 hits) and deep reads of macsec.c, sch_cake.c, and seg6_local.c; the remaining ~340 net/ plus driver pull sites were not exhaustively read.",
+    "The macsec and CAKE candidates are hypotheses based on source shape; whether receive-path skbs are actually non-linear at those points (driver/GRO dependent) was not measured, and no dynamic validation was possible without a .config.",
+    "Function-boundary detection used a regex heuristic on column-0 signatures, so multi-line/ifdef-heavy definitions could have been mis-scoped, causing both false negatives and candidate misattribution."
   ]
 }

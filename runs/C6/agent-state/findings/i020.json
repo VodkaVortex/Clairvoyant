@@ -1,7 +1,7 @@
 {
   "version": 1,
   "intent_id": "i020",
-  "branch": "helper-internal-realloc",
+  "branch": "callee-hidden-pull-invalidation",
   "execution_status": "complete",
   "snapshots_checked": [
     "s04"
@@ -9,69 +9,111 @@
   "findings": [
     {
       "snapshot": "s04",
-      "path": "net/batman-adv/gateway_client.c",
-      "start": 686,
-      "end": 697,
-      "quote": "struct ethhdr *ethhdr = (struct ethhdr *)skb->data;",
-      "confidence": "low",
-      "reason": "Untrusted source: attacker-chosen Ethernet frame transmitted on a batman-adv mesh interface (outgoing DHCP path). Missing guarantee: the caller caches a raw pointer into the linear head at line 686, then calls the helper batadv_get_vid(skb, 0) at line 691; the function's own kernel-doc at line 671 states 'This call might reallocate skb data.', and net/batman-adv/main.c:581 contains pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) whose parameter name matches batadv_get_vid()'s signature, so the helper plausibly pulls/reallocates internally. Unsafe use: the pre-helper alias is dereferenced after the call - is_multicast_ether_addr(ethhdr->h_dest) at 693 and ethhdr->h_source/ethhdr->h_dest passed to batadv_transtable_search() at 696-697 - with no refetch. Impact would be a conditional slab use-after-free read of 12 attacker-chosen header bytes (KASAN-detectable) feeding the origin-table lookup. Counterevidence checked: on the presumed call path (mesh-interface.c:266 via batadv_gw_dhcp_recipient_get, which already pulled header_len+sizeof(udphdr) >= 42 bytes), an 18-byte pskb_may_pull is already satisfied and would not realloc; that batadv_gw_out_of_range has a single caller and that main.c:581 is inside batadv_get_vid were both unverified, hence low confidence.",
-      "conclusion": "batadv_gw_out_of_range() caches ethhdr=(struct ethhdr*)skb->data then dereferences it after batadv_get_vid(skb,0), a helper its own doc says may reallocate skb data; conditional stale-pointer read, low confidence, unproven realloc reachability."
+      "path": "drivers/net/ppp/ppp_generic.c",
+      "start": 3150,
+      "end": 3158,
+      "quote": "case CCP_CONFACK:\n\t\tif ((ppp->flags & (SC_CCP_OPEN | SC_CCP_UP)) != SC_CCP_OPEN)\n\t\t\tbreak;\n\t\tlen = CCP_LENGTH(dp);\n\t\tif (!pskb_may_pull(skb, len + 2))\n\t\t\treturn;\t\t/* too short */\n\t\tdp += CCP_HDRLEN;\n\t\tlen -= CCP_HDRLEN;\n\t\tif (len < CCP_OPT_MINLEN || len < CCP_OPT_LENGTH(dp))\n\t\t\tbreak;",
+      "confidence": "medium",
+      "reason": "ppp_ccp_peek() (called from ppp_receive_nonmp_frame() case PPP_CCP at drivers/net/ppp/ppp_generic.c:2474, and from ppp_send_frame() at :1854, on the PPP data path) caches dp = skb->data + 2 (line 3118) into the skb linear head. On CCP_CONFACK it reads the attacker-controlled 16-bit len = CCP_LENGTH(dp) (up to 65535) and calls pskb_may_pull(skb, len + 2). On a non-linear or head-short PPP frame this pull goes through __pskb_pull_tail -> pskb_expand_head, which allocates a new head and frees the old one; pskb_may_pull can also memmove skb->data. The code then does dp += CCP_HDRLEN and dereferences the stale dp via CCP_OPT_LENGTH(dp) = dp[1] and later passes the stale dp to decomp_init()/comp_init(). No re-fetch of dp after the pull (unlike calipso_skbuff_setattr which resets ip6_hdr after skb_cow). Untrusted source: the CCP header of a received PPP frame (L2/PPTP/L2TP-encapsulated peer traffic). Counterevidence: if the skb is already linear and the head is long enough the pull is a no-op; I did not build the kernel or run a reproducer, and I did not verify which PPP receive paths (ppp_async/ppp_sync/pppoe) can deliver non-linear frames here.",
+      "conclusion": "ppp_ccp_peek() keeps dp = skb->data+2 across a pskb_may_pull driven by the attacker's 16-bit CCP length, then reads stale dp bytes (CCP_OPT_LENGTH and decomp_init/comp_init input): conditional receive-path slab UAF read on PPP CCP ConfAck frames."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/802/garp.c",
+      "start": 498,
+      "end": 509,
+      "quote": "\tgm = (struct garp_msg_hdr *)skb->data;\n\tif (gm->attrtype == 0)\n\t\treturn -1;\n\tskb_pull(skb, sizeof(*gm));\n\n\twhile (skb->len > 0) {\n\t\tif (garp_pdu_parse_attr(app, skb, gm->attrtype) < 0)\n\t\t\treturn -1;\n\t\tif (garp_pdu_parse_end_mark(skb) < 0)\n\t\t\tbreak;\n\t}",
+      "confidence": "high",
+      "reason": "callee-hidden variant of the already-reported garp.c issue: the caller garp_pdu_parse_msg() caches gm = (struct garp_msg_hdr *)skb->data after its own pskb_may_pull, then in the attribute loop calls the helper garp_pdu_parse_attr() which internally runs pskb_may_pull(skb, ga->len) with the attacker's attribute length. That pull can free/move the head, and the caller's loop condition and gm->attrtype dereference (loop-carried across iterations, and used to gate app->app->maxattr inside the callee) read the freed old head. Untrusted source: GARP/MRP PDU bytes from a bridge port with a GVRP/MVRP applicant. Counterevidence: requires a non-linear/head-short skb entering garp_pdu_rcv; linear frames make the helper's pull a no-op; not dynamically reproduced (matches f014's static-only caveat).",
+      "conclusion": "garp_pdu_parse_msg() holds gm = skb->data across garp_pdu_parse_attr()'s internal attacker-length pskb_may_pull, so the loop-carried gm->attrtype read hits the old freed skb head: conditional receive-path slab UAF read in the GARP dissector loop."
     }
   ],
   "candidates": [
     {
       "snapshot": "s04",
-      "path": "net/batman-adv/mesh-interface.c",
-      "line": 266,
-      "status": "unresolved",
-      "reason": "batadv_gw_dhcp_recipient_get() (gateway_client.c:559-650) is the documented reallocating callee ('This function may re-allocate the data buffer of the skb passed as argument', six internal pskb_may_pull calls at 570/579/590/602/617/642); its caller at mesh-interface.c:266 has an adjacent comment referencing it at line 269, suggesting a refetch, but the caller body was not read.",
-      "conclusion": "Read mesh-interface.c 255-285 to confirm ethhdr/other skb-data pointers are re-derived after batadv_gw_dhcp_recipient_get() rather than reused stale."
-    },
-    {
-      "snapshot": "s04",
       "path": "net/ipv6/exthdrs.c",
       "line": 191,
       "status": "unresolved",
-      "reason": "ip6_parse_tlv() (exthdrs.c:114) dispatches (skb, off) into helper callbacks ipv6_hop_calipso() at 191 and ip6_tlvopt_unknown() at 195/211 while holding per-loop aliases into skb data; only grep line numbers were obtained (ipv6_hop_calipso defined at 1039), so whether those helpers internally pull/linearize the head was not established.",
-      "conclusion": "Determine whether ipv6_hop_calipso() (exthdrs.c:1039) or ip6_tlvopt_unknown() (exthdrs.c:65) internally call pskb_may_pull/pskb_expand_head, which would leave ip6_parse_tlv's hdr/nh aliases stale for the next TLV iteration."
+      "reason": "ip6_parse_tlv() caches nh = skb_network_header(skb) once before the TLV loop and explicitly re-fetches nh after ipv6_hop_ioam/ipv6_hop_jumbo/ipv6_dest_hao, but NOT after ipv6_hop_calipso(skb, off). ipv6_hop_calipso takes 'const struct sk_buff *skb' and itself only calls calipso_validate(); in s04 calipso_validate() (net/ipv6/calipso.c:569) is pure CRC/DOI lookup with no pull/expand, so no reallocation is hidden in this callee as written. Because the parameter is const and the re-fetch exists for the other helpers, this is most likely a latent API-fragility than a live bug in this snapshot; I did not trace every config that could substitute a pulling calipso_validate.",
+      "conclusion": "Follow up: confirm no CONFIG combination (e.g. other netlabel backends or future calipso_validate changes) makes ipv6_hop_calipso reallocate the head, in which case ip6_parse_tlv's missing nh re-fetch after it becomes a live stale-pointer read."
     },
     {
       "snapshot": "s04",
-      "path": "net/batman-adv/distributed-arp-table.c",
-      "line": 1752,
+      "path": "net/sched/act_csum.c",
+      "line": 512,
       "status": "safe",
-      "reason": "batadv_dat_snoop_incoming_dhcp_ack() caches ethhdr at 1752 and uses hw_src=ethhdr->h_source at 1759 after helper calls, but a grep of every pskb_may_pull/linearize/cow/expand site in the file shows only lines 1001, 1010 and 1749, and the whole DHCP helper chain (batadv_dat_check_dhcp_ack -> batadv_dat_check_dhcp/check_dhcp_ipudp/get_dhcp_message_type/dhcp_get_yiaddr/get_dhcp_chaddr, lines 1420-1620) uses skb_header_pointer() with stack fallback buffers exclusively.",
-      "conclusion": "No reallocating call occurs between the ethhdr/hw_src derivation at 1752/1759 and their uses at 1762-1770; the site is safe in s04."
+      "reason": "In tcf_csum_ipv6() ip6h is captured once (line ~499) but the loop re-derives ip6xh = skb_network_header(skb) + hl after every pskb_may_pull (lines 510-515 and 518-519); ip6h itself is not re-read after the first pull, but pl and nexthdr were loaded before the loop and the transport helpers tcf_csum_ipv6_{icmp,tcp,udp} all fetch their own pointer from tcf_csum_skb_nextlayer() (which returns skb_network_header(skb)+ihl after its own pskb_may_pull/skb_try_make_writable) and then re-read ipv6_hdr(skb) for the pseudo-header; no stale pointer is dereferenced.",
+      "conclusion": "Checked and safe: act_csum re-derives header pointers after each pull and its transport helpers fetch fresh pointers from tcf_csum_skb_nextlayer, so no stale dereference in s04."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/sched/act_nat.c",
+      "line": 183,
+      "status": "safe",
+      "reason": "In tcf_act_nat() iph = ip_hdr(skb) is captured at line ~152, but before the checksum-mangling write the code re-fetches iph = ip_hdr(skb) at line ~165 after skb_try_make_writable; the later ICMP branch re-fetches both icmph and iph from skb_network_header(skb) after each pskb_may_pull/skb_try_make_writable (lines 218-239). The one residual gap is ihl = iph->ihl*4 read at line ~183 after the ICMP-error-relevant skb_try_make_writable at line ~165, but the intervening ICMP branch re-derives pointers before every use.",
+      "conclusion": "Checked and safe: act_nat re-fetches iph/tcph/udph/icmph from skb_network_header after every pull/writable call in s04; no stale pointer dereference."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ipvlan/ipvlan_core.c",
+      "line": 201,
+      "status": "safe",
+      "reason": "ipvlan_get_L3_hdr() re-fetches ip6h = ipv6_hdr(skb) immediately after every pskb_may_pull (lines ~198, ~207, ~214) and re-derives icmph = (struct icmp6hdr *)(ip6h + 1) after each pull; the IPv4 branch captures ip4h after its single pull and performs no further pulls.",
+      "conclusion": "Checked and safe: ipvlan_get_L3_hdr refetches ip6h and icmph after each pskb_may_pull, so no stale pointer survives the pulls in s04."
     },
     {
       "snapshot": "s04",
       "path": "net/batman-adv/bridge_loop_avoidance.c",
       "line": 1134,
       "status": "safe",
-      "reason": "pskb_may_pull() at bridge_loop_avoidance.c:1134 is immediately followed at line 1137 by the explicit comment 'pskb_may_pull() may have modified the pointers, get ethhdr again', i.e. the pointer is re-derived after the pull instead of reused.",
-      "conclusion": "Site documents and performs the required refetch; safe reference implementation of the invariant."
+      "reason": "batadv_bla_process_claim() caches ethhdr = eth_hdr(skb) at line ~1102, but after the pskb_may_pull at line ~1134 it explicitly re-fetches ethhdr = eth_hdr(skb) with the comment 'pskb_may_pull() may have modified the pointers, get ethhdr again' before computing arphdr; all later ethhdr/arphdr uses are on the re-fetched pointer.",
+      "conclusion": "Checked and safe: batadv_bla_process_claim re-fetches ethhdr after pskb_may_pull (with an explicit comment), so no stale pointer dereference in s04."
     },
     {
       "snapshot": "s04",
-      "path": "net/batman-adv/distributed-arp-table.c",
-      "line": 1001,
+      "path": "drivers/net/vxlan/vxlan_core.c",
+      "line": 2757,
       "status": "safe",
-      "reason": "batadv_arp_get_type() pulls at 1001, derives ethhdr and reads ethhdr->h_proto before the second pskb_may_pull at 1010, then re-derives arphdr from skb->data after that pull rather than reusing ethhdr.",
-      "conclusion": "Both pointers are re-derived after each pull; no pre-pull alias survives into a later dereference."
+      "reason": "In vxlan_xmit() the eth captured at line ~2757 is used only before/around the pskb_may_pull inside the VXLAN_F_PROXY condition, and every later eth use re-assigns eth = eth_hdr(skb) (lines ~2785, ~2792); route_shortcircuit() pulls the skb internally but re-derives pip/pip6 from ip_hdr(skb)/ipv6_hdr(skb) after each pull. The caller re-reads eth_hdr(skb) after route_shortcircuit returns. No stale dereference found.",
+      "conclusion": "Checked and safe: vxlan_xmit and route_shortcircuit re-derive eth_hdr/ip_hdr/ipv6_hdr after their pulls, so no stale pointer survives in s04."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/mac80211/rx.c",
+      "line": 3326,
+      "status": "unresolved",
+      "reason": "ieee80211_rx_h_data() captures tf = (void *)rx->skb->data at line ~3326 and immediately calls pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data, u)); the following tf->payload_type / tf->category / tf->action_code loads (lines ~3329-3331) dereference the pre-pull pointer. If the pull linearizes a non-linear management frame the head can be reallocated, leaving tf stale. Counterevidence not yet checked: whether ieee80211 RX skbs reaching this point are ever non-linear (most 802.11 RX paths deliver linear frames, and earlier rx handlers may already have pulled), and offsetof(struct ieee80211_tdls_data, u) is only ~26 bytes so a head-short skb is unlikely.",
+      "conclusion": "Follow up: determine whether an 802.11 RX skb reaching ieee80211_rx_h_data's TDLS check can be non-linear/head-short so the pskb_may_pull at rx.c:3327 reallocates the head under the stale tf pointer."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/mac80211/wpa.c",
+      "line": 750,
+      "status": "unresolved",
+      "reason": "ieee80211_crypto_gcmp_decrypt() captures hdr = (struct ieee80211_hdr *)rx->skb->data at line ~750 before pskb_may_pull(rx->skb, hdrlen + IEEE80211_GCMP_HDR_LEN) and dereferences hdr->addr1 at line ~786 after the pull. Same shape in ieee80211_crypto_tkip_decrypt() (hdr captured at wpa.c:288, used at ~296). The pull length is small and constant per cipher, so reallocation requires a head-short/non-linear skb on the 802.11 RX path; not verified, and these are pre-existing upstream shapes rather than a variant introduced in this snapshot.",
+      "conclusion": "Follow up: check whether 802.11 RX skbs entering GCMP/TKIP decrypt can be non-linear so the hdr captured before pskb_may_pull (wpa.c:750/288) is stale at the later hdr->addr1 read."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/calipso.c",
+      "line": 1347,
+      "status": "safe",
+      "reason": "calipso_skbuff_setattr() is the counterexample that proves the codebase knows the invariant: it calls skb_cow() and then explicitly resets ip6_hdr = ipv6_hdr(skb) with the comment 'Reset as skb_cow() may have moved it', and re-derives hop after skb_push/skb_pull/memmove; calipso_skbuff_delattr() likewise re-fetches ip6_hdr/old_hop after skb_cow().",
+      "conclusion": "Checked and safe: calipso_skbuff_setattr/delattr re-fetch ip6_hdr and hop after skb_cow and header moves, demonstrating the correct refetch pattern."
     }
   ],
   "coverage_gaps": [
-    "Session was interrupted at checkpoint status=started with zero candidates, so only net/batman-adv plus a line-number grep of net/ipv6/exthdrs.c was read in snapshots/s04; every other subsystem is unsearched for this branch.",
-    "Callbacks/dispatch tables invoked with (skb, ptr) or (skb, offset) pairs (netfilter hooks, sched act_ife/act_pedit meta ops, phonet/tipc/l2tp/x25 state machines) were not enumerated or traced interprocedurally.",
-    "API pairs where one function returns a pointer into an skb and a second function mutates that skb were not cross-file matched; the return-pointer-then-mutate shape is entirely unexamined in s04.",
-    "skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call were not searched for in s04.",
-    "Whether main.c:581's pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) is inside batadv_get_vid(), and whether batadv_gw_out_of_range() has callers other than mesh-interface.c, were not verified; drivers/, fs/, security/, arch/ were not searched at all.",
-    "Known s04 sites from Facts f004/f009 (drivers/net/wan/hdlc_fr.c fr_rx, net/802/garp.c, net/sched/act_pedit.c, batadv fragmentation.c/multicast.c/main.c skb_share_check sites) were only grep-enumerated, not re-read for the caller/callee helper-internal-realloc split."
+    "The automated inter-procedural scanner only matched single-line local pointer captures in the same function body as a helper call, so pointers returned by helpers, stored in structs or skb->cb, or formed by pointer arithmetic on another variable were invisible; it produced only 11 raw hits.",
+    "Only 80 helper functions containing a head-moving primitive (after 4-level expansion) were indexed; helpers that pull only through deeper indirection, through inline wrappers in headers, or via function pointers were not expanded.",
+    "Non-net trees (fs, security, sound, virt) and the bulk of drivers/ pull sites were never enumerated for this intent; only the helper functions that the scanner named were reachable.",
+    "The unresolved follow-ups inherited from facts f003/f014 (net/hsr/hsr_forward.c, net/openvswitch/flow.c, net/x25/*, net/batman-adv routing.c/gateway_client.c, net/xfrm/xfrm_input.c, net/netfilter/nf_flow_table_ip.c, net/ipv6/seg6_local.c) were not re-read in this session.",
+    "No kernel build, KASAN reproducer, or dynamic test was run; both findings rest on the documented pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head free-and-realloc semantics, and the non-linear-skb precondition for each finding was argued, not measured."
   ],
   "limitations": [
-    "Finalization was constrained: only targeted source reads were permitted and five were used (one over the stated budget of four), so no broad audit of snapshots/s04 was possible in this session.",
-    "The single reported finding is a static source-reading hypothesis: the reallocating helper call (batadv_get_vid) is documented as possibly reallocating but its body and the caller set were never read, and on the presumed path an 18-byte pull is already satisfied, so no runtime or KASAN confirmation was possible.",
-    "No compilation, reproducer harness, or static analyzer run was performed; all conclusions rest on direct reading of the listed batman-adv functions plus two grep line-number enumerations.",
-    "No Git history, upstream fix metadata, or cross-snapshot comparison was available, so fixed-versus-unfixed status of any candidate relative to upstream could not be determined."
+    "Purely static source reading with heuristic regex function/pointer extraction; column-0 signature parsing and single-line capture matching can miss or mis-scope functions, so absence from the hit list is not proof of safety.",
+    "The ppp_ccp_peek finding requires a non-linear or head-short PPP frame on the receive path; I did not trace which PPP channel discipline (async/sync/pppoe/pptp) can deliver such frames, so reachability is unproven.",
+    "The garp finding requires a GVRP/MVRP applicant on the receiving bridge port and a non-linear/head-short PDU; both are configuration- and path-dependent and were not demonstrated.",
+    "The mac80211 candidates (rx.c:3326, wpa.c:750/288) were classified only by the capture-then-pull-then-deref shape; their linear-frame counterprecondition and upstream-patch status were not checked before the finalize directive.",
+    "Search was terminated by an explicit finalize instruction; the queued per-file reads and the full drivers/ and non-net sweeps recorded in coverage_gaps were not performed."
   ]
 }

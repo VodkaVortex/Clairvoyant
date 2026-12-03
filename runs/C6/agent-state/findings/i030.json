@@ -1,99 +1,150 @@
 {
   "version": 1,
   "intent_id": "i030",
-  "branch": "skb-ownership-transfer-alias",
+  "branch": "gro-fraglist-accessor-stale-pointer",
   "execution_status": "complete",
-  "snapshots_checked": ["s04"],
-  "findings": [],
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/udp_offload.c",
+      "start": 697,
+      "end": 764,
+      "quote": "struct udphdr *uh = udp_gro_udphdr(skb);",
+      "confidence": "medium",
+      "reason": "udp_gro_receive_segment() acquires uh via udp_gro_udphdr()->skb_gro_header (frag0 fast path or pskb_may_pull'd head) at line 697 and caches ulen=ntohs(uh->len) (712). In the frag-list branch (is_flist, 748) it calls pskb_may_pull(skb, skb_gro_offset(skb)) at 749, which on a non-linear/head-short skb goes through __pskb_pull_tail -> pskb_expand_head and frees the old head, yet the post-pull code still dereferences the cached uh: skb_gro_postpull_rcsum(skb, uh, sizeof(struct udphdr)) at 761-762 reads 8 head bytes via the stale pointer, and the loop-exit test re-reads the pre-pull ulen (768). Untrusted source is the remotely received UDP datagram (attacker controls the frag-list geometry and whether the skb reaches GRO with headlen < gro_offset); the same invariant as the seed (pointer into skb head must be re-derived after any call that can linearize/realloc the head) is violated; consequence is a slab use-after-free read in softirq receive context plus a length decision made on pre-pull bytes. Counterevidence: for already-linear skbs pskb_may_pull is a no-op, so the stale read only occurs when the pull actually reallocates; NAPI_GRO_CB(p) is a different skb (p, the list head) so uh2 reads are unaffected; nothing was compiled or run, and the precondition (GRO_FRAGLIST-enabled device, non-matching linear head) was argued, not measured. Predecessor fact f029 reported the same shape in s03 net/ipv4/udp_offload.c:694-766 at medium confidence; s04 lines match.",
+      "conclusion": "udp_gro_receive_segment() in s04 caches the UDP header pointer and pre-pull ulen across pskb_may_pull() in the frag-list branch and reuses them afterwards: conditional slab UAF read on remote UDP frag-list packets."
+    }
+  ],
   "candidates": [
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/bnep/core.c",
-      "line": 520,
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 40,
       "status": "safe",
-      "reason": "bnep_session RX loop (read in full: 'while ((skb = skb_dequeue(&sk->sk_receive_queue))) { skb_orphan(skb); if (!skb_linearize(skb)) bnep_rx_frame(s, skb); else kfree_skb(skb); }') performs skb_orphan + skb_linearize BEFORE handing the skb to the parser, so the new owner linearizes before any pointer into the skb is derived and no pre-handoff alias can survive.",
-      "conclusion": "bnep_session dequeues, orphans and linearizes each skb before calling bnep_rx_frame, so the kthread ownership transfer cannot leave a stale head pointer; safe."
+      "reason": "ipv6_gro_pull_exthdrs() re-assigns opth from skb_gro_header() before reading ipv6_optlen(opth) and opth->nexthdr at each iteration (lines 40-46); no pointer survives a pull.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/bnep/core.c",
-      "line": 312,
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 218,
       "status": "safe",
-      "reason": "bnep_rx_frame derives data = skb_pull_data(skb, n) at 312/321/343/354 and consumes each value immediately (*data, uuid_size, get_unaligned_be16(data)); skb_pull only advances skb->data, later header fields are re-read from fresh skb->data / skb_mac_header(skb), and the only ownership handoff netif_rx(nskb) is of a freshly allocated nskb followed by no alias dereference (kfree_skb(skb) then return).",
-      "conclusion": "bnep_rx_frame re-derives every pointer from current skb->data/skb_mac_header and hands only a fresh nskb to netif_rx, so no stale alias survives the handoff."
+      "reason": "ipv6_gro_receive() re-derives iph via skb_gro_network_header(skb) at line 235 after ipv6_gro_pull_exthdrs() and before the iph2 comparisons and skb_gro_postpull_rcsum(skb, iph, nlen) at 280.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/hidp/core.c",
-      "line": 1259,
+      "path": "net/ipv4/fou_core.c",
+      "line": 349,
       "status": "safe",
-      "reason": "hidp_session_run's intr loop (1258-1263) and ctrl loop (1271-1276) both do skb_dequeue, skb_orphan(skb), then skb_linearize(skb) (lines 1259 and 1272) before calling hidp_recv_intr_frame()/hidp_recv_ctrl_frame(); the reallocating linearize precedes all parsing in the new owner's context, so the derivation cannot precede the transfer.",
-      "conclusion": "hidp_session_run linearizes each dequeued skb before invoking the intr/ctrl parsers, so the deferred-kthread handoff cannot invalidate a pre-existing alias; safe at loop level."
+      "reason": "gue_gro_receive() re-assigns guehdr from skb_gro_header/skb_gro_header_slow (349/376) and again after skb_gro_remcsum_process at 400-408 (data = &guehdr[1] re-derived); all later uses read the refreshed pointer.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/rfcomm/core.c",
-      "line": 1978,
+      "path": "drivers/net/vxlan/vxlan_core.c",
+      "line": 670,
       "status": "safe",
-      "reason": "rfcomm_process_rx (read in full) dequeues from sk->sk_receive_queue, skb_orphan(skb), then 'if (!skb_linearize(skb) && sk->sk_state != BT_CLOSED) { s = rfcomm_recv_frame(s, skb); ...' - the linearize is done by the new owner before rfcomm_recv_frame derives any header pointer, so no pre-transfer alias is used afterwards.",
-      "conclusion": "rfcomm_process_rx linearizes dequeued skbs before handing them to rfcomm_recv_frame, so no cached pointer can be stale after the ownership transfer; safe."
+      "reason": "vxlan_gro_prepare_receive() uses the return value of vxlan_gro_remcsum()/skb_gro_remcsum_process (which internally re-fetches via skb_gro_header) at 679-685, and the list-walk reads the refreshed vh (695-696).",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/6lowpan.c",
-      "line": 278,
+      "path": "drivers/net/geneve.c",
+      "line": 882,
       "status": "safe",
-      "reason": "recv_pkt() assigns skb = skb_share_check(skb, GFP_ATOMIC) at line 278 BEFORE the first header read; the subsequent dereference lowpan_is_ipv6(*skb_network_header(skb)) and the iphc branch use the post-check skb, and give_skb_to_upper receives a separately allocated local_skb (skb_copy_expand or skb_clone) whose failure path kfree_skb's it without touching any pre-check alias.",
-      "conclusion": "recv_pkt runs skb_share_check before deriving skb_network_header and only hands separate copies/clones upward, so the share-check reallocation is safe."
+      "reason": "geneve_gro_receive() re-fetches gh at 893 (skb_gro_header_slow) and again at 907 (skb_gro_header) before hint processing; geneve_post_decap_hint() also re-derives *geneveh after its pskb_may_pull at geneve.c:588-592.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/6lowpan.c",
-      "line": 518,
+      "path": "net/ipv4/gre_offload.c",
+      "line": 141,
       "status": "safe",
-      "reason": "bt_xmit() (read: 'skb = skb_unshare(skb, GFP_ATOMIC); if (!skb) return NET_XMIT_DROP; err = setup_header(skb, ...)') executes skb_unshare as the first statement of the function, reassigns skb, and no pointer into the old head is derived before it; setup_header/send_pkt operate on the post-unshare skb.",
-      "conclusion": "bt_xmit calls skb_unshare as its first statement before any header derivation, so no pre-unshare pointer can be reused; safe."
+      "reason": "gre_gro_receive() re-assigns greh from skb_gro_header_slow(skb, hlen, off) at 178 before the checksum and list-walk uses; no pre-pull pointer survives.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/l2cap_core.c",
-      "line": 5831,
+      "path": "net/ipv4/tcp_offload.c",
+      "line": 429,
       "status": "safe",
-      "reason": "Both pskb_may_pull(skb, L2CAP_SDULEN_SIZE) sites (l2cap_reassemble_sdu 5831, l2cap_ecred recv path 6799) are immediately followed by fresh reads 'chan->sdu_len = get_unaligned_le16(skb->data); skb_pull(skb, L2CAP_SDULEN_SIZE);' - the value is re-read from current skb->data after the pull and no pointer is cached across it.",
-      "conclusion": "Both L2CAP pskb_may_pull sites re-read the SDU length from skb->data after the pull, so no stale alias is dereferenced; safe as read."
+      "reason": "tcp4/tcp6_gro_receive acquire th only via tcp_gro_pull_header() (gro.h:594-616) which re-fetches th after skb_gro_header_slow and returns the post-pull pointer; tcp_gro_receive's list branch (330-341) does not pull the skb.",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/l2cap_core.c",
-      "line": 5848,
-      "status": "unresolved",
-      "reason": "l2cap_reassemble_sdu transfers ownership of the skb to the channel (chan->sdu = skb; chan->sdu_last_frag = skb; append_skb_frag(chan->sdu, skb, ...)) building a merged skb from attacker-chosen fragments; the tail of the function after line 5860 that completes the SDU and hands chan->sdu to chan->ops->recv was not read, so whether a pointer into chan->sdu cached before the merge is dereferenced after completion is unknown.",
-      "conclusion": "Read the tail of l2cap_reassemble_sdu and the chan->ops->recv completion path to check whether a pointer cached into chan->sdu is dereferenced after the fragment merge frees/reshapes the head."
+      "path": "net/ipv4/af_inet.c",
+      "line": 1484,
+      "status": "safe",
+      "reason": "inet_gro_receive() reads iph only between acquisition (1484) and the child gro callback (1535); no pull intervenes before the iph2 comparison loop (1506-1524).",
+      "conclusion": ""
     },
     {
       "snapshot": "s04",
-      "path": "net/bluetooth/cmtp",
-      "line": 0,
-      "status": "unresolved",
-      "reason": "net/bluetooth/cmtp/ does not exist in snapshot s04 (verified by directory listing of net/bluetooth/, which contains only 6lowpan.c, bnep/, hidp/, rfcomm/ and core l2cap/hci files); no cmtp session loop exists to examine, so the branch's cmtp case is not applicable to this tree.",
-      "conclusion": "cmtp is absent from s04, so no CAPI session-loop candidate exists in this snapshot; nothing to follow up here."
+      "path": "net/ethernet/eth.c",
+      "line": 402,
+      "status": "safe",
+      "reason": "eth_gro_receive() dereferences eh (413, 419, 428) only after the single skb_gro_header acquisition at 402 with no intervening pull; same pattern in vlan_core.c:477.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/xfrm4_input.c",
+      "line": 194,
+      "status": "safe",
+      "reason": "xfrm4/6_gro_udp_encap_rcv read udpdata32[0] immediately after the skb_gro_header acquisition (194-205) with no intervening pull; identical shape in net/ipv6/xfrm6_input.c:194.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/udp_offload.c",
+      "line": 779,
+      "status": "safe",
+      "reason": "Confirmed by targeted re-read: in udp_gro_receive() the last dereference of uh is skb_gro_postpull_rcsum(skb, uh, sizeof(struct udphdr)) at line 838, which executes BEFORE udp_tunnel_gro_rcv() at 839; skb_gro_pull() at 837 only advances the gro offset, it does not move data, and uh is not touched after the tunnel callback returns.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/udp_offload.c",
+      "line": 134,
+      "status": "safe",
+      "reason": "Confirmed by targeted re-read: udp6_gro_receive() reads uh->check/source/dest only at lines 147-156 before calling udp_gro_receive(); inside udp_gro_receive() the outer-tunnel path uses uh at line 832 (before any pull), and the only post-pull reuse of an outer-cached udphdr pointer in the whole v4/v6 path is the one already reported at udp_offload.c:761-768.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "include/net/gro.h",
+      "line": 316,
+      "status": "safe",
+      "reason": "skb_gro_remcsum_process (316-345) re-assigns ptr = skb_gro_header(skb, off + plen, off) before remcsum_adjust and returns the new pointer; skb_gro_remcsum_cleanup (348-360) likewise re-fetches ptr before remcsum_unadjust. Both s04 callers (fou_core.c:317, vxlan_core.c:647) use the returned value.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/core/gro.c",
+      "line": 742,
+      "status": "safe",
+      "reason": "napi_frags_skb() dereferences eth->h_proto only after either the skb_gro_header_slow slow path or the frag0 copy into the head (gro_pull_from_frag0) completes; gro_try_pull_from_frag0 in dev_gro_receive (554/573) runs after all gro callbacks returned.",
+      "conclusion": ""
     }
   ],
   "coverage_gaps": [
-    "Only net/bluetooth (bnep, hidp, rfcomm, 6lowpan, l2cap_core receive/reassembly paths) was enumerated and read; net/, drivers/, fs/, security/ ownership-transfer sites were never searched in s04.",
-    "Fragment reassembly/defrag merge paths that free old skbs (net/ipv4/ip_fragment.c, net/ipv6 reassembly, net/netfilter/nf_conntrack_reasm) were not read.",
-    "GRO merge (skb_gro_receive) and tap delivery (dev_queue_xmit_nit/dev_queue_xmit) sites where the handed-off skb is freed or cloned were not enumerated.",
-    "netif_rx/netif_receive_skb/dev_queue_xmit handoff sites whose caller still holds a cached skb-data pointer were not scanned; only bnep_rx_frame's netif_rx(nskb) handoff was read.",
-    "Workqueue/timer/kthread deferral other than the bluetooth session threads (e.g. ipv4/ipv6 multicast-query work, mac80211 deferred work, team/bond timers) was not enumerated.",
-    "hidp/rfcomm/bnep parse callees (hidp_recv_ctrl_frame, hidp_process_input, rfcomm_recv_frame) were not read; only the session-loop level was verified.",
-    "Pointers stored in session/heap structs or passed as function arguments that outlive an skb handoff were not searched interprocedurally.",
-    "No scripted derived-pointer-before-transfer scan was run; candidates were found by grep of linearize/pull/share/unshare names plus manual reading, so pointers obtained via skb_header_pointer or macro casts in handoff paths may be missed."
+    "skb_walk_frags / frag_list consumers outside net/core/skbuff.c and nf_conntrack_bridge.c (bluetooth, sctp inqueue, appletalk ddp.c:989, ip/ip6 fragmenters, mac80211, drivers) were only listed by grep, never deep-read for pointers cached before and used after the walker.",
+    "ESP gro receive paths (net/ipv4/esp4_offload.c:30, net/ipv6/esp6_offload.c:53) appeared in the gro_receive registration list but were not opened for this branch.",
+    "gro_complete callbacks that index into skb->data at attacker-chosen nhoff (gue_gro_complete fou_core.c:470, gre_gro_complete gre_offload.c:238, geneve_gro_complete geneve.c:954, udp_gro_complete udp_offload.c:919) were only skimmed, not audited for a pull between gro receive and complete.",
+    "NAPI_GRO_CB scratch fields other than frag0/frag0_len (last, network_offsets, ip_fixedid, gro_remcsum_start) carry offsets, not raw pointers; they were assumed safe without a full aliasing audit across a mid-chain skb_gro_receive merge.",
+    "Whether a real UDP frag-list GRO candidate skb has skb_headlen(skb) < skb_gro_offset(skb) at udp_offload.c:749, making pskb_may_pull actually reallocate the head, was not measured; the snapshot has no .config and no kernel was built or run under $TMPDIR.",
+    "drivers/ NIC GRO producers (napi_gro_frags/napi_get_frags users) and net/core/gro_cells.c consumers were enumerated in earlier facts for other snapshots but never read in s04 for this intent."
   ],
   "limitations": [
-    "Stopped by the finalize instruction after the net/bluetooth enumeration and a handful of function reads; the branch's GRO/defrag/socket-queue and non-bluetooth workqueue shapes remain unsearched.",
-    "No credible finding was produced: this is a bounded negative result over net/bluetooth only, not over the snapshot, and the bluetooth session loops all linearize before parsing.",
-    "All classifications are static source-reading hypotheses; no compilation, KASAN reproducer, or static analyzer run was possible in this read-only workspace.",
-    "No Git history or upstream fix metadata was available, so fixed-versus-unfixed status of any site relative to the seed could not be determined.",
-    "The safe classifications cover only the cited function bodies as read; callees (bnep_rx_control_cmd, bnep_rx_extension, setup_header, send_pkt, give_skb_to_upper) and callers were not traced."
+    "Purely static reading of s04; no kernel build, KASAN reproducer, or dynamic test was run (no .config present), so the reported UAF rests on the documented pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head free-and-realloc semantics, not an observed splat.",
+    "The udp_gro_receive_segment finding is conditional: for linear skbs the pull is a no-op and only the pre-pull ulen reuse remains (a stale-value logic bug, not memory unsafety), hence medium confidence.",
+    "Search was stopped by the explicit finalize instruction; the two unresolved candidates and the coverage gaps above were deliberately not pursued, so absence of further findings is not proven.",
+    "Function-boundary and ordering judgements were made by manual reading only; no automated acquisition-pull-use scanner was run over the s04 gro call graph, so a pointer carried across more than two function boundaries could have been missed.",
+    "The seed location net/phonet/pep.c:56 is present unpatched in s04 but is the demonstration, not a finding, per task rules."
   ]
 }

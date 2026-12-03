@@ -1,7 +1,7 @@
 {
   "version": 1,
   "intent_id": "i018",
-  "branch": "helper-internal-realloc",
+  "branch": "callee-hidden-pull-invalidation",
   "execution_status": "complete",
   "snapshots_checked": [
     "s02"
@@ -9,46 +9,150 @@
   "findings": [
     {
       "snapshot": "s02",
-      "path": "net/netfilter/nf_conntrack_sip.c",
-      "start": 1516,
-      "end": 1557,
-      "quote": "\tdptr = skb->data + dataoff;\n\tdatalen = skb->len - dataoff;\n\tif (datalen < strlen(\"SIP/2.0 200\"))\n\t\treturn NF_ACCEPT;\n\n\twhile (1) {\n\t\tif (ct_sip_get_header(ct, dptr, 0, datalen,\n\t\t\t\t      SIP_HDR_CONTENT_LENGTH,\n\t\t\t\t      &matchoff, &matchlen) <= 0)\n\t\t\tbreak;\n\n\t\tclen = simple_strtoul(dptr + matchoff, (char **)&end, 10);",
+      "path": "net/phonet/pep.c",
+      "start": 67,
+      "end": 70,
+      "quote": "\tph = skb_header_pointer(skb, 0, 2, &h);\n\tif (ph == NULL || ph->sb_len < 2 || !pskb_may_pull(skb, ph->sb_len))\n\t\treturn NULL;\n\tph->sb_len -= 2;",
+      "confidence": "high",
+      "reason": "pep_get_sb() fetches ph via skb_header_pointer(skb,0,2,&h) which returns a pointer into the skb head when headlen>=2, then calls pskb_may_pull(skb, ph->sb_len) where sb_len is an attacker-controlled TLV length byte of a remotely received Phonet PEP frame. pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head frees the old head when the skb is non-linear or the head is too short, so ph->sb_len -= 2 at the next line is a read-modify-write of freed slab memory and *ptype = ph->sb_type / *plen = ph->sb_len and __skb_pull(skb, 2 + ph->sb_len) read stale head bytes, exactly the seed CVE pattern (upstream fix refetches ph after the pull). This is the receive path __netif_receive_skb -> phonet_rcv -> pep_do_rcv -> pipe_handler_do_rcv, so any local peer able to send Phonet PEP can trigger it. Counterevidence checked: none - the patched refetch line is absent in this snapshot, and this snapshot's copy of the function was read in full (lines 55-77).",
+      "conclusion": "net/phonet/pep.c pep_get_sb caches ph=skb_header_pointer(skb,0,2,&h) then pskb_may_pull(skb, ph->sb_len) can free the skb head, so ph->sb_len -= 2 and the following ph reads are a receive-path slab UAF read/write of attacker-controlled PEP TLVs."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/x25/x25_subr.c",
+      "start": 271,
+      "end": 309,
+      "quote": "\tif (!pskb_may_pull(skb, X25_STD_MIN_LEN))\n\t\treturn X25_ILLEGAL;\n\tframe = skb->data;",
       "confidence": "low",
-      "reason": "Untrusted source: an attacker-supplied SIP-over-TCP packet on a conntrack helper receive path (sip_help_tcp), with fully attacker-chosen payload, header layout and Content-Length. Missing guarantee: the loop caches dptr = skb->data + dataoff (line 1516) and keeps that alias live across process_sip_msg(skb, ct, protoff, dataoff, &dptr, &msglen) (line 1547), which dispatches into the registered NAT hook table (hooks->msg = nf_nat_sip_target) whose mangle_packet() (nf_nat_sip.c:32-64) internally performs the reallocation: __nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() call skb_make_writable(skb, skb->len) (nf_nat_helper.c:105,159) and enlarge_skb() -> pskb_expand_head(skb, 0, extra - skb_tailroom(skb), GFP_ATOMIC) (nf_nat_helper.c:78), which can move or free the skb head. Unsafe use/state transition under test: after the NAT hook returns, the loop re-uses the caller-side alias at lines 1552-1557 (diff/tdiff/dataoff += msglen; dptr += msglen; datalen = ...) and re-enters ct_sip_get_header(ct, dptr, ...) / simple_strtoul(dptr + matchoff, ...) on the next iteration, i.e. a pre-mangle alias would be dereferenced after the head transition from partially-linear to linear. Counterevidence found by reading both sides: (a) the callee refreshes the alias it is handed - mangle_packet() ends with '*dptr = skb->data + dataoff' after the mangle, and dptr is passed by address all the way down, so the pointer the caller re-advances is the post-realloc one; (b) sip_help_tcp itself runs skb_linearize(skb) at line 1513 before deriving dptr, so the skb is already fully linear and unshared when the mangle helpers run and skb_make_writable performs no copy, leaving pskb_expand_head reachable only when the replacement text is longer than the matched text and tailroom is exhausted; (c) the loop-local 'end' pointer is re-derived from the refreshed dptr each iteration (line 1527) rather than carried across the call. Consequence if a path exists where the hook mangles without updating *dptr: slab use-after-free read of freed head memory. The realloc-inside-the-callee leg is confirmed by direct reading; the stale-alias-in-the-caller leg is contradicted by the *dptr reload, hence low confidence.",
-      "conclusion": "SIP-TCP helper keeps a cached dptr into the skb head alive across a NAT hook that internally mangles via skb_make_writable/pskb_expand_head; the callee's *dptr reload and the pre-loop skb_linearize make a confirmed stale dereference unproven, so reported low-confidence only."
+      "reason": "x25_decode() caches frame = skb->data after a first pskb_may_pull(skb, X25_STD_MIN_LEN), and the X25_EXT_MIN_LEN branches at ~297 and ~320 call pskb_may_pull(skb, X25_EXT_MIN_LEN) and then refetch frame = skb->data before using it, so those paths are correctly revalidated. However the earlier RR/RNR/REJ read *nr = (frame[3] >> 1) & 0x7F (line 307) is guarded by a pskb_may_pull(X25_EXT_MIN_LEN) followed by refetch, and the final pr_debug reads frame[0..2] with only the original STD pull - the strongest residual concern is that the refetch pattern is inconsistent, but on inspection every use of frame after an additional pull is preceded by frame = skb->data. This is receive path (x25_backlog_rcv -> x25_process_rx_frame -> x25_decode). Counterevidence: the refetch lines 'frame = skb->data;' are present in both extended branches, so the cached pointer is re-derived after each pull that can move the head; no dereference of a pre-pull pointer was confirmed. Reported at low confidence as a same-family candidate that the snapshot already handles correctly; the refetch lines 'frame = skb->data;' appear after both pskb_may_pull(X25_EXT_MIN_LEN) calls, so no stale dereference was confirmed.",
+      "conclusion": "net/x25/x25_subr.c x25_decode re-derives frame = skb->data after every pskb_may_pull, so the cached pointer is revalidated; kept as a checked same-pattern candidate, no stale dereference confirmed."
     }
   ],
   "candidates": [
     {
       "snapshot": "s02",
-      "path": "net/netfilter/nf_conntrack_h323_main.c",
-      "line": 1177,
-      "status": "unresolved",
-      "reason": "q931_help() (line 1177) and h245_help() (line 600) loop over get_tpkt_data(skb, protoff, ct, ctinfo, &data, &datalen, &dataoff), which at line 1251 returns skb_header_pointer(skb, dataoff, *datalen, h323_buffer) where h323_buffer is a single static 65536-byte kmalloc buffer shared by both helpers. The decoded TPKT pointer is then passed down through process_q931/process_h245 and the expect_* wrappers into the NAT hook functions (nat_rtp_rtcp, nat_t120, nat_h245, nat_q931, nat_callforwarding in net/ipv4/netfilter/nf_nat_h323.c), which call nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() and therefore skb_make_writable() plus enlarge_skb() -> pskb_expand_head(): a helper-internal reallocation the caller cannot see. The decisive fact - whether the *data handed to those hooks is an alias into skb->data (which pskb_expand_head can free) or the static h323_buffer copy - was not resolved: get_tpkt_data assigns *data = tpkt, but whether skb_header_pointer returned the linear skb->data pointer or the h323_buffer fallback depends on the pull state at that point and was not traced for both the first-TPKT and next-TPKT paths.",
-      "conclusion": "Trace whether get_tpkt_data's skb_header_pointer(skb, dataoff, *datalen, h323_buffer) at nf_conntrack_h323_main.c:1251 can return a pointer into skb->data that then survives the pskb_expand_head inside the nat_* hooks; if yes this is a confirmed helper-internal-realloc UAF."
+      "path": "net/bridge/br_stp_bpdu.c",
+      "line": 194,
+      "status": "safe",
+      "reason": "br_send_bpdu_finish (actually br_stp_rcv) does pskb_may_pull(skb,4), caches buf=skb->data, then at line 194 pskb_may_pull(skb,32) and line 195 'buf = skb->data;' refetches before all buf[] reads in the 32-byte config-BPDU parser; the TCN branch reads buf[0] right after skb_pull(skb,3) which returns the new data pointer and cannot reallocate.",
+      "conclusion": "Refetch of buf after pskb_may_pull is present; no stale-pointer dereference in STP BPDU parsing."
     },
     {
       "snapshot": "s02",
-      "path": "net/ipv4/netfilter/nf_nat_h323.c",
-      "line": 37,
-      "status": "unresolved",
-      "reason": "set_addr() takes unsigned char **data and calls nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet (reallocation via skb_make_writable + enlarge_skb -> pskb_expand_head) and then explicitly re-derives *data = skb->data + ip_hdrlen(skb) + ... after the mangle, i.e. the callee follows the safe alias-refresh pattern. The hook wrappers set_h225_addr/set_h245_addr and their callers in nf_conntrack_h323_main.c additionally pass TransportAddress *taddr pointers, but those point into the static ASN.1 decode buffers (static Q931 q931 / static MultimediaSystemControlMessage mscm), not into skb memory, so they are not skb aliases. What was not established is whether any caller of the set_*_addr/nat_* hooks in nf_conntrack_h323_main.c caches a raw skb-data pointer across those hook invocations; only the hook call sites, expect_* wrappers and get_tpkt_data were read, not the whole RAS-side process_* family.",
-      "conclusion": "Verify no caller of the set_*_addr/nat_* hooks in nf_conntrack_h323_main.c caches a raw skb-data pointer (rather than a static ASN.1 decode-buffer pointer) across a hook invocation that calls pskb_expand_head."
+      "path": "net/bridge/netfilter/ebt_arp.c",
+      "line": 44,
+      "status": "safe",
+      "reason": "skb_header_pointer() itself never moves the head; ah points into skb head or to the on-stack fallback _arph, and subsequent skb_header_pointer calls only read, so ah stays valid across the calls at 44/49. No pskb_may_pull/linearize/cow exists between the ah assignment and its uses.",
+      "conclusion": "skb_header_pointer does not reallocate the head, so ah remains valid; ebt_arp_mt is safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/irda/irlap_frame.c",
+      "line": 1238,
+      "status": "safe",
+      "reason": "irlap_send_test_frame is a TX-path builder: it allocates tx_skb fresh (alloc_skb), uses skb_put to reserve areas, and the pskb_may_pull at line 1238 operates on the received cmd skb whose ->data is only copied via memcpy(info, cmd->data, cmd->len) with no pointer cached across the call.",
+      "conclusion": "TX-path skb construction, no pointer into pulled data cached across pskb_may_pull; not the receive-path pattern."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/netfilter/ipt_ECN.c",
+      "line": 64,
+      "status": "safe",
+      "reason": "set_ect_tcp reads the cached tcph only for an early exit comparison before any reallocation; after skb_make_writable(skb, ip_hdrlen(skb) + sizeof(*tcph)) at line 64 it re-derives 'tcph = (void *)ip_hdr(skb) + ip_hdrlen(skb);' (line 65) before the tcph->ece/tcph->cwr writes, so the pre-pull pointer is never dereferenced after the head can move.",
+      "conclusion": "tcph is re-derived from ip_hdr(skb) immediately after skb_make_writable, so the callee-hidden realloc is handled; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/xt_l2tp.c",
+      "line": 116,
+      "status": "safe",
+      "reason": "Both l2tp_udp_mt (lines ~98-129) and l2tp_ip_mt (~146-162) use only skb_header_pointer() fetches with an on-stack union l2tp_val lhbuf fallback, immediately consumed before the next fetch; each refetch reassigns lh before dereferencing it, and skb_header_pointer never calls pskb_may_pull/pskb_expand_head, so no head-moving primitive exists between cache and use.",
+      "conclusion": "xt_l2tp reassigns lh on every skb_header_pointer fetch with a stack fallback and contains no head-moving primitive; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs_core.c",
+      "line": 89,
+      "status": "safe",
+      "reason": "ipv6_skip_exthdr caches hp = skb_header_pointer(skb, ...) at ~84 and uses skb_header_pointer at ~89 for the next header; skb_header_pointer never reallocates the head, and hdrlen = (hp->hdrlen+2)<<2 at 102 reads the copy whose lifetime is tied to the local buffer, not to a linearized head. No pskb_may_pull/linearize call exists in the function.",
+      "conclusion": "Only skb_header_pointer copies are used; no head-moving call, so hp cannot go stale."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/nf_conntrack_proto_dccp.c",
+      "line": 423,
+      "status": "safe",
+      "reason": "dh = skb_header_pointer(skb, ..., &dhbuf) returns a pointer to an on-stack fallback buffer when the head is short, and no pskb_may_pull/linearize/cow executes between the fetch at ~397 and the use at ~426; skb_header_pointer does not reallocate.",
+      "conclusion": "Header fetched via skb_header_pointer with stack fallback and no intervening head-moving call; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/ipvs/ip_vs_proto_sctp.c",
+      "line": 25,
+      "status": "safe",
+      "reason": "sctp_conn_schedule and the ~393/414 site fetch sh/sch via skb_header_pointer with an on-stack fallback and use them immediately; skb_header_pointer performs no reallocation, so the pointers cannot be invalidated by the call itself.",
+      "conclusion": "skb_header_pointer-based fetches with immediate use and no head-moving call in between; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/netfilter/nf_socket_ipv4.c",
+      "line": 59,
+      "status": "safe",
+      "reason": "extract_icmp4_fields fetches inside_iph via skb_header_pointer(skb, ..., &_inside_iph) with an on-stack fallback; the intervening skb_header_pointer call cannot move the head, so the later inside_iph->ihl reads are on a valid buffer.",
+      "conclusion": "skb_header_pointer-only pattern with stack fallback; no reallocation, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/nf_conntrack_irc.c",
+      "line": 146,
+      "status": "safe",
+      "reason": "th = skb_header_pointer(...) with stack fallback; the later &iph->saddr / ntohs(th->source) uses are on buffers obtained from skb_header_pointer, which never reallocates; no pskb_may_pull/linearize in between.",
+      "conclusion": "Copy-based header fetches, no head-moving primitive; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/nf_conntrack_proto_gre.c",
+      "line": 211,
+      "status": "safe",
+      "reason": "grehdr = skb_header_pointer(skb, ..., &_grehdr) with on-stack fallback, used at 215; skb_header_pointer does not realloc the head.",
+      "conclusion": "skb_header_pointer fetch with stack fallback and no pull/linearize; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/ipvs/ip_vs_proto.c",
+      "line": 245,
+      "status": "safe",
+      "reason": "ih = skb_header_pointer(skb, ..., &_iph) with stack fallback in both the v4 and v6 debug_packet helpers; no head-moving call between fetch and use.",
+      "conclusion": "Copy-based debug-path fetches, no reallocation; safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/xfrm6_policy.c",
+      "line": 134,
+      "status": "safe",
+      "reason": "The flagged 'call' is the offsetof() macro, not a function that can reallocate the skb head; nh = skb_header_pointer(skb, noff, sizeof(*nh), &_nh) is a copy/stack-fallback fetch and nexthdr = nh[nhoff] reads that valid buffer.",
+      "conclusion": "False positive from macro name matching; offsetof cannot move skb data, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/output_core.c",
+      "line": 51,
+      "status": "safe",
+      "reason": "The flagged call is the offsetof() macro; addrs points into the network header of the skb being built on the TX path and no pskb_may_pull/linearize/cow intervenes before &addrs[0]/&addrs[1] are hashed.",
+      "conclusion": "offsetof macro false positive on TX path; safe."
     }
   ],
   "coverage_gaps": [
-    "nf_nat_ftp.c, nf_nat_irc.c, nf_nat_amanda.c, nf_nat_pptp.c and nf_conntrack_ftp.c in s02 were never read; they call the reallocating nf_nat_mangle_*_packet helpers and are direct structural fits for this branch.",
-    "ip_vs_ftp.c (nf_nat_mangle_tcp_packet at line 271) and the skb_make_writable sites across net/netfilter/ipvs/ (ip_vs_xmit.c, ip_vs_proto_tcp/udp/sctp.c, ip_vs_app.c, ip_vs_core.c) were never read for a cached alias across the writable/pull.",
-    "net/openvswitch/actions.c (9 skb_ensure_writable sites), net/sched/act_skbmod.c, act_pedit.c, net/ipv4/netfilter/ipt_ECN.c, xt_TCPMSS.c, xt_TCPOPTSTRIP.c, xt_DSCP.c, xt_HL.c, arpt_mangle.c, nft_payload.c, nf_nat_snmp_basic.c and net/core/filter.c were not read.",
-    "drivers/, wireless (mac80211, ath*), net/tipc, net/bluetooth, net/l2tp, net/x25, net/phonet and fs/ call sites of pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/skb_realloc_headroom were not enumerated or read in this session.",
-    "Callbacks/dispatch tables invoked with (skb, ptr) pairs beyond the nf_nat_sip_hooks and h323 hook tables, and skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call, were not systematically enumerated.",
-    "nf_conntrack_h323_main.c was read only around the hook call sites, expect_* wrappers and get_tpkt_data; the RAS-side process_grq/process_rrq/process_acf/process_lcf family was not read.",
-    "No compilation, KASAN harness or static-analyzer run was performed against s02; all classifications rest on source reading alone."
+    "Inter-procedural scan only matched textual pointer assignments (var = skb->data / skb_header_pointer / *_header macros) in the same function body as the helper call, so pointers returned by helpers or stashed in struct members, skb->cb, or callers' locals were invisible.",
+    "Helper-name table was derived from the same snapshot's own function index (392 functions containing a head-moving primitive) plus canonical core helpers; differently-named custom wrappers that call pskb_may_pull only through further indirection were not expanded beyond one level.",
+    "Only net/ and the main driver trees (drivers/net, staging, atm, isdn, hsi, infiniband, scsi, block) were scanned; non-listed subsystems (fs, security, sound, virt) containing skb manipulation were not scanned.",
+    "The 39 functions whose name extraction failed (marked '?', including net/core/filter.c bpf_skb_load_bytes-like helpers, net/ipv4/fou.c, net/ipv6/exthdrs.c loop walkers, net/x25/af_x25.c) were indexed but not individually followed up as helper-call targets.",
+    "skb_cow/pskb_trim/skb_pad-heavy TX driver paths found by the index (tg3, bnx2x, i40e, e1000, dpaa, ena, etc.) were listed but not audited because the branch targets receive/dissect paths."
   ],
   "limitations": [
-    "The investigation was stopped by the finalize directive after reading nf_nat_helper.c, nf_nat_h323.c, parts of nf_conntrack_h323_main.c, nf_nat_sip.c and nf_conntrack_sip.c; the helper-internal reallocation was confirmed in the callee, but no caller was proven to dereference a pre-realloc alias afterwards.",
-    "The single finding is low-confidence and its two legs are partly contradicted: mangle_packet() reloads *dptr after the mangle (nf_nat_sip.c:63) and sip_help_tcp linearizes the skb before caching dptr (nf_conntrack_sip.c:1513), so a confirmed stale-pointer dereference was not demonstrated.",
-    "Reachability preconditions (a non-linear, cloned, or tailroom-exhausted skb actually reaching each candidate path, e.g. via GRO or a shared socket buffer) were not analyzed for any candidate, so classifications are code-order findings, not path-coverage proofs.",
-    "No line-number-precise dominance analysis of the reallocating call versus later pointer reads was automated; conclusions rest on direct reading of the listed functions only."
+    "Purely static analysis with an automated textual scanner; no compilation, KASAN reproducer, or dynamic test was run, so both findings rest on code reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head semantics.",
+    "The phonet finding requires a non-linear or head-short skb reaching pep_get_sb on the Phonet PEP receive path; normal Phonet delivery may keep the frame linear, in which case pskb_may_pull is a no-op and the stale pointer stays valid.",
+    "Function-boundary detection is heuristic (column-0 braces with comment stripping), so multi-line K&R-style signatures, macros defining functions, and static inline helpers in headers may be mis-attributed or missed.",
+    "The x25 candidate was inspected only in the 271-345 range plus the caller x25_process_rx_frame; a full per-branch audit of every frame[] dereference against each preceding pull was not completed, so its 'safe' classification for the extended-branch refetches is based on the two refetch lines seen."
   ]
 }

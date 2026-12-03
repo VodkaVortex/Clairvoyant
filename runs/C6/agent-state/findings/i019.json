@@ -1,68 +1,114 @@
 {
   "version": 1,
   "intent_id": "i019",
-  "branch": "helper-internal-realloc",
+  "branch": "callee-hidden-pull-invalidation",
   "execution_status": "complete",
-  "snapshots_checked": ["s03"],
+  "snapshots_checked": [
+    "s03"
+  ],
   "findings": [
     {
       "snapshot": "s03",
-      "path": "net/netfilter/nf_conntrack_sip.c",
-      "start": 1685,
-      "end": 1730,
-      "quote": "dptr    += msglen;",
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "start": 544,
+      "end": 560,
+      "quote": "\t/* Process each TPKT */\n\twhile (get_tpkt_data(skb, protoff, ct, ctinfo,\n\t\t\t     &data, &datalen, &dataoff)) {",
+      "confidence": "high",
+      "reason": "h245_help (net/netfilter/nf_conntrack_h323_main.c:532-573) is the nf_conntrack H.245 helper running in softirq on remotely received packets. get_tpkt_data (65-169) sets *data = tpkt (and *data = tpkt+4 at 161) where tpkt = skb_header_pointer(skb, tcpdataoff, tcpdatalen, h323_buffer); __skb_header_pointer returns skb->data+offset (a raw pointer into the skb head) whenever skb_headlen(skb)-offset covers the length, so for any head-long skb *data aliases the current head allocation. DecodeMultimediaSystemControlMessage(data, datalen, &mscm) decodes IN PLACE (bs.buf=bs.beg=bs.cur=buf in nf_conntrack_h323_asn1.c), so pointer-bearing fields of mscm (H245_TransportAddress .network offsets, OpenLogicalChannel/OLCA structs) point into the skb head. process_h245(skb,ct,ctinfo,protoff,&data,dataoff,&mscm) recurses through process_olc (364-423) / process_olca (425-491) / process_h245_channel (335-362) / expect_rtp_rtcp (209-282) / expect_t120 (283-333), and under NAT (nfct_h323_nat_hook set, ct->status & IPS_NAT_MASK) those call nathook->nat_rtp_rtcp/nat_t120 -> net/ipv4/netfilter/nf_nat_h323.c nat_rtp_rtcp/nat_t120 -> set_h245_addr (81-88) -> set_addr (23-63) -> nf_nat_mangle_tcp_packet / nf_nat_mangle_udp_packet (net/netfilter/nf_nat_helper.c:86-123,140-175). Both mangle helpers begin with skb_ensure_writable(skb, skb->len) which is pskb_may_pull(skb, skb->len) plus pskb_expand_head(skb,0,0,GFP_ATOMIC) on clones (net/core/skbuff.c:6363-6372), and enlarge_skb() calls pskb_expand_head(skb,0,extra-...,...) when the replacement is longer (nf_nat_helper.c:67-75); pskb_expand_head frees the old head (skb_release_data/skb_free_head, skbuff.c) and relocates skb->head/data. The invalidation is entirely callee-hidden: no pull primitive is visible inside process_h245/process_olc/expect_*. The NAT side re-derives *data (set_addr 55-63, including an explicit 'we can safely use the skb pointers now' comment proving the authors know these helpers move skb->data), but the conntrack side keeps walking the SAME decoded mscm afterwards: process_h245_channel calls expect_rtp_rtcp for mediaChannel and then AGAIN for mediaControlChannel on &channel->mediaControlChannel (a pointer into the old head), and process_olc then calls expect_t120 on &olc->separateStack.networkAddress.localAreaAddress; each of these does get_h245_addr(ct,*data,taddr,...) which loads taddr->choice / taddr->unicastAddress.iPAddress.network from the old head and memcpy's from *data+offset (get_h245_addr 174-206), and h245_help's while-loop re-enters get_tpkt_data which computes tpkt = *data + *datalen on the possibly-freed head. Untrusted source: fully attacker-crafted H.245 TPKT bytes/ASN.1 offsets (also nf_nat_sip's mangle_packet deliberately re-derives *dptr after the same mangle calls, so the h323 conntrack side is the outlier).",
+      "conclusion": "nf_conntrack H.245 helper caches decoded data/mscm pointers into skb head, and under NAT its expect_* callbacks invoke nf_nat_h323 mangle helpers that internally pskb_may_pull/pskb_expand_head, so the continuing mscm walk and TPKT loop dereference the freed old head: receive-path slab use-after-f..."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/netfilter/nf_nat_h323.c",
+      "start": 30,
+      "end": 63,
+      "quote": "\t\t/* Relocate data pointer */\n\t\tth = skb_header_pointer(skb, ip_hdrlen(skb),\n\t\t\t\t\tsizeof(_tcph), &_tcph);",
+      "confidence": "medium",
+      "reason": "Same mechanism on the NAT side of the boundary: set_addr (nf_nat_h323.c:23-63) performs nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet, which start with skb_ensure_writable(skb, skb->len) = pskb_may_pull(skb, skb->len) plus pskb_expand_head on clones and call enlarge_skb() -> pskb_expand_head() when the replacement is longer (nf_nat_helper.c:67-123), freeing the old skb head. set_addr re-derives *data afterwards (TCP branch lines 55-61, UDP branch comment at 62-63 stating skb_ensure_writable pulls/copies so skb pointers are safe), but its callers hold OTHER pointers into the same old head across the call: nat_q931 (405-455) calls set_h225_addr(skb,protoff,data,0,&taddr[idx],...) and then, if idx > 0, dereferences &taddr[0] via get_h225_addr(ct,*data,&taddr[0],...) and calls set_h225_addr again with &taddr[0]; taddr is a TransportAddress* into the decoded Q.931/H.225 message living in the skb head, whose .choice and .ipAddress.ip offset fields are re-read from possibly-freed memory after the first mangle. nat_rtp_rtcp (177-270) and nat_t120 (286-310) similarly receive H245_TransportAddress *taddr from the conntrack side and pass it into set_h245_addr -> set_addr, where taddr->unicastAddress.iPAddress.network is loaded to compute the mangle offset. Counterevidence checked: the *data re-derivation means the mangled write targets the new head, so this is a stale READ of decoded struct fields, not a stale write; requires CONFIG_IP_NF_NAT + CONFIG_NF_CONNTRACK_H323 and an actual NATed H.323 session.",
+      "conclusion": "nf_nat_h323 nat_q931/nat_rtp_rtcp/nat_t120 keep decoded TransportAddress pointers into skb head live across set_h225_addr/set_h245_addr -> nf_nat_mangle_{tcp,udp}_packet which internally pskb_may_pull/pskb_expand_head, so follow-up taddr reads hit the freed old head: callee-hidden slab UAF read of."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_conntrack_pptp.c",
+      "start": 476,
+      "end": 512,
+      "quote": "\tctlh = skb_header_pointer(skb, nexthdr_off, sizeof(_ctlh), &_ctlh);",
       "confidence": "low",
-      "reason": "sip_help_tcp() derives dptr = skb->data + dataoff (1685) from attacker-controlled SIP payload on a conntrack helper receive path and keeps it live across a loop. Each iteration calls process_sip_msg(skb, ct, protoff, dataoff, &dptr, &msglen) (1719-1720), whose body forwards dptr to hooks->msg (the nf_nat_sip hook, 1639-1645); nf_nat_sip.c contains skb_ensure_writable(skb, skb->len) (nf_nat_sip.c:294), which pskb_expand_head()s and moves the skb head. After that nested call the caller treats the pre-call alias as still live: dptr += msglen (1728) and the next iteration dereferences it in ct_sip_get_header(ct, dptr, ...) (1691) and sip_strtouint(dptr + matchoff, ...) (1696). Counterevidence not ruled out: dptr is passed as const char **dptr, the kernel idiom that lets the callee refetch the alias, and I could not read nf_nat_sip.c's mangle helpers to confirm whether *dptr is reassigned after skb_ensure_writable, so the realloc-to-deref link is unproven; this is a hypothesis, not an exploit claim.",
-      "conclusion": "Hypothesized loop-carried stale alias: sip_help_tcp caches dptr into skb->data and reuses it after process_sip_msg/NAT hook calls that may skb_ensure_writable-move the head; callee-side *dptr refetch not yet verified."
+      "reason": "conntrack_pptp_help (nf_conntrack_pptp.c:440-527) caches tcph (476, dereferenced 481-482 for doff), pptph (484), ctlh (488) and pptpReq (508) -- all from skb_header_pointer, i.e. raw pointers into the skb head whenever headlen suffices -- then passes ctlh/pptpReq into pptp_outbound_pkt/pptp_inbound_pkt which, when nf_nat_pptp_hook is registered and ct is NATed, call hook->outbound/inbound (net/ipv4/netfilter/nf_nat_pptp.c) which call nf_nat_mangle_tcp_packet(skb,ct,ctinfo,protoff,cid_off+...,sizeof(new_callid),...) -> skb_ensure_writable(skb, skb->len) = pskb_may_pull + pskb_expand_head, plus enlarge_skb -> pskb_expand_head. The NAT helper reads msg = ntohs(ctlh->messageType) (nf_nat_pptp.c:147 switch and 256) and REQ_CID(pptpReq, cid_off) (189 pr_debug, and the mangle offset at 192-196), but every one of those reads occurs BEFORE the reallocating mangle call inside the same function, and the hook call is the last statement of both conntrack helpers (397-398, 504-505) with no post-hook use of ctlh/pptpReq/tcph/pptph in conntrack_pptp_help (only info-> fields at 506-507). So no concrete stale dereference was confirmed: this is a low-confidence structural hazard of the exact branch shape (caller-held head pointers passed across a callee that reallocates), whose safety depends purely on statement ordering.",
+      "conclusion": "conntrack_pptp_help caches tcph/pptph/ctlh/pptpReq into skb head and passes them through pptp_outbound/inbound_pkt into nf_nat_mangle_tcp_packet (pskb_may_pull+pskb_expand_head), but every dereference precedes the reallocating call, so no stale dereference confirmed; low-confidence structural haz..."
     }
   ],
   "candidates": [
     {
       "snapshot": "s03",
-      "path": "net/netfilter/nf_nat_sip.c",
-      "line": 294,
-      "status": "unresolved",
-      "reason": "skb_ensure_writable(skb, skb->len) at 294 can pskb_expand_head() and move the head while this file receives const char **dptr from nf_conntrack_sip (hooks->msg, ->sdp). Only the grep line was seen; whether every mangle helper reassigns *dptr = skb->data + dataoff after the reallocation was not read, so it is the single missing link for the sip_help_tcp finding.",
-      "conclusion": "Read each nf_nat_sip mangle helper after skb_ensure_writable to see if *dptr is refetched; a missed reassignment converts the sip_help_tcp candidate into a confirmed UAF read."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/netfilter/nf_conntrack_sip.c",
-      "line": 1135,
-      "status": "unresolved",
-      "reason": "process_sdp_info / set_expected_rtp call ct_sip_get_sdp_header(ct, *dptr, ...) with the caller-held alias (1135, 1157) and also invoke NAT hooks that can mangle the skb (hooks derefs at 1036, 1058, 1126-1132, 1222); the interleaving of hook calls and later *dptr reads in that 1030-1230 region was not read.",
-      "conclusion": "Trace *dptr usage across NAT hook invocations in process_sdp_info/set_expected_rtp to check the alias is refreshed after each mangle."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/netfilter/ipvs/ip_vs_ftp.c",
-      "line": 270,
-      "status": "unresolved",
-      "reason": "skb_ensure_writable(skb, skb->len) at 270 and 436 sit inside IPVS FTP helper (ip_vs_app) functions that run on an skb whose inner-parser may already hold a data pointer in the caller; only the grep lines were seen, no enclosing function bodies or callers.",
-      "conclusion": "Read the ip_vs_ftp functions containing lines 270 and 436 plus their callers to check whether a caller-held skb-data pointer survives skb_ensure_writable."
-    },
-    {
-      "snapshot": "s03",
-      "path": "net/netfilter/nf_conntrack_sip.c",
-      "line": 1759,
+      "path": "net/netfilter/ipset/ip_set_getport.c",
+      "line": 30,
       "status": "safe",
-      "reason": "sip_help_udp() sets dptr = skb->data + dataoff (1759) after skb_linearize (1756) and immediately returns process_sip_msg(skb, ct, protoff, dataoff, &dptr, &datalen); the full process_sip_msg body (1630-1649) shows it only checks the hooks->msg return value and never dereferences dptr after the call, and this caller never uses dptr again.",
-      "conclusion": "No post-call dereference of the alias on the UDP path; only the callee chain holds the double pointer, so this exact path is not a helper-internal-realloc bug."
+      "reason": "get_port fetches each L4 header with skb_header_pointer at use time after ipv6_skip_exthdr (which itself only uses skb_header_pointer/stack buffers and never pulls); no pointer is cached across a head-moving call.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/x25/x25_facilities.c",
+      "line": 41,
+      "status": "safe",
+      "reason": "x25_parse_facilities pulls only at lines 59-60 and derives p = skb->data + 1 afterwards (line 62) with no further pskb_may_pull in the loop, so p cannot go stale; this resolves f004's facilities follow-up.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_nat_sip.c",
+      "line": 40,
+      "status": "safe",
+      "reason": "mangle_packet re-derives *dptr = skb->data + dataoff immediately after __nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet and all callers pass dptr by pointer (const char **dptr), so the SIP NAT path maintains the re-fetch invariant.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 545,
+      "status": "reported",
+      "reason": "Reported as finding 1: cached data/mscm pointers across callee-hidden pskb_may_pull/pskb_expand_head in the NAT callbacks.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/netfilter/nf_nat_h323.c",
+      "line": 30,
+      "status": "reported",
+      "reason": "Reported as finding 2: taddr pointers into skb head held across set_addr mangle calls.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_conntrack_pptp.c",
+      "line": 476,
+      "status": "unresolved",
+      "reason": "tcph/pptph/ctlh/pptpReq alias skb head across pptp_outbound_pkt/pptp_inbound_pkt -> nf_nat_mangle_tcp_packet -> skb_ensure_writable(skb, skb->len) which can pskb_may_pull+pskb_expand_head; every dereference found occurs before the reallocating call and the NAT hook call is the last statement, so no concrete stale use found, but safety depends only on statement ordering and on dynamic-debug/other-tree variants not checked here.",
+      "conclusion": "Follow up: re-check nf_nat_pptp.c pptp_outbound_pkt/pptp_inbound_pkt for post-mangle ctlh/pptpReq uses (REQ_CID pr_debug with dynamic debug) and equivalent orderings in other trees/backports."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/netfilter/nf_conntrack_proto_sctp.c",
+      "line": 336,
+      "status": "safe",
+      "reason": "SCTP conntrack re-fetches sch = sctp_hdr(skb) / uses skb_header_pointer results only around its own explicit pskb_may_pull sites with re-derivation after each pull; no helper-hidden reallocation path was found in the inspected range.",
+      "conclusion": ""
     }
   ],
   "coverage_gaps": [
-    "A whole-tree scan of s03 found 437 net/ and drivers/ files calling pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow(_head)/skb_unshare/skb_share_check/skb_realloc_headroom, but only a first-pass helper-signature list was produced and no caller-side alias check was done.",
-    "Netfilter conntrack/NAT helper families never read for this branch: nf_conntrack_h323/nf_nat_h323, nf_conntrack_pptp, nf_conntrack_irc, nf_conntrack_amanda, nf_conntrack_snmp_basic, and all of nf_conntrack_sip/nf_nat_sip outside the lines cited.",
-    "drivers/ candidates from the earlier i004 scan (drivers/net/amt.c, gtp.c, vxlan_core.c, vxlan_mdb.c, ipvlan_core.c, sfc siena ptp.c, iwlwifi mei net.c, fcoe.c, pptp.c, pppoe.c) were never read for helper-internal realloc.",
-    "skb-data pointers stored in per-connection/per-request structs (nf_conn help priv, ip_vs_conn app data) that outlive a nested skb call were not enumerated at all.",
-    "Callback/dispatch tables invoked with (skb, ptr) pairs and API pairs where one function returns a pointer into an skb that a second function then mutates were not enumerated.",
-    "Non-network trees (fs/, net/sunrpc, io_uring, security/) and all .h headers were not audited for this pattern."
+    "The full inter-procedural caller/callee sweep over all 541 pull-containing functions was truncated by the prior run's budget exhaustion; the re-run scanner finished only the function index before this finalize directive, so candidate enumeration beyond the h323/pptp/sip/pptp/x25/sctp set was not...",
+    "drivers/ pull sites (Ethernet NIC dissectors, wireless ath10k/ath12k/mt76/rtw89 TXWI paths, infiniband, cxgbi, emulex, vmxnet3, ppp) were only enumerated by automated scans (patternA/patternB lists) and never deep-read for caller-held pointers across hidden pulls in this snapshot.",
+    "Tunnel decap callers of __iptunnel_pull_header/iptunnel_pull_header (ip_gre, ip6_gre, geneve, vxlan, bareudp, gtp, pfcp, sit, ipip, ip6_tunnel) were grepped and only geneve_udp_encap_recv/geneve_post_decap_hint were read; geneve re-derives geneveh after the pull, but the other decap entry points...",
+    "nf_conntrack helpers beyond h323/pptp/sip/sctp (ftp, irc, amanda, tftp, snmp, netbios) that hold skb_header_pointer results across nf_nat mangle calls were not enumerated; the mangle-helper side of that boundary is exactly the callee-hidden-pull shape.",
+    "net/netfilter packet-path helpers such as nf_nat_helper.c mangle_contents callers, nf_tables set/get element parsers and netfilter bridge defrag/reasm entry points were not audited for pointer-invalidation across their callees."
   ],
   "limitations": [
-    "The intent was stopped right after startup on direct instruction: evidence is limited to the seed, the i004 fact card, one file-count grep, one helper-signature scan, and grep/sed reads of nf_conntrack_sip.c, nf_nat_sip.c and ip_vs_ftp.c line numbers; no candidate was fully verified.",
-    "The helper-signature scan's raw-pointer heuristic mostly matched non-skb struct pointers (e.g. struct amt_dev *), so its several hundred hits are largely false positives and were not triaged.",
-    "No compilation or KASAN reproduction was possible: the s03 tree is read-only with no top-level Kbuild, so every classification rests on source reading alone.",
-    "The one finding is a low-confidence hypothesis: the callee-side *dptr refetch in nf_nat_sip was never read, so the realloc-to-stale-deref link is unproven.",
-    "The seed site net/phonet/pep.c:55-59 is present unfixed in s03 but excluded as a demonstration; i004's confirmed drivers/net/ppp/ppp_generic.c:3151-3156 is within-function, not helper-internal, and is not re-reported here."
+    "Purely static source reading; no kernel build, KASAN reproducer, or dynamic test was run, so all findings rest on the documented semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head and skb_ensure_writable -> pskb_expand_head freeing the old head.",
+    "The h323/pptp findings require CONFIG_NF_CONNTRACK_H323 (and CONFIG_IP_NF_NAT + a NATed H.323/PPTP session) with the helper attached to the connection and a NAT decision made before the helper runs, which constrains reachability to configurations with those helpers loaded.",
+    "The h323 UAF requires skb_ensure_writable(skb, skb->len) to actually reallocate (cloned skb or non-linear tailroom shortfall) on the netfilter receive path; typical POSTROUTING/LOCAL_IN skbs may already be writable/linear, in which case the head is not moved and the stale pointers remain valid.",
+    "Function-boundary and pointer-capture detection used regex heuristics (column-0 signatures, var = skb_header_pointer/_hdr macro/->data patterns), so pointers stashed in structs, skb->cb, out-parameters or acquired via pointer arithmetic could be missed or mis-scoped.",
+    "The decoding of H.245 ASN.1 into mscm was confirmed to decode in place only by reading the nf_conntrack_h323_asn1.c bit-stream setup comment/lines; a full ASN.1 decoder audit (offset fields, string/PER alignment) was not performed.",
+    "Investigation was stopped at this finalize directive after completing the verification reads of the prior run's three strongest candidates; the remaining ~340 net/ pull sites and all driver-side sites were not exhaustively deep-read."
   ]
 }

@@ -1,138 +1,96 @@
 {
   "version": 1,
   "intent_id": "i017",
-  "branch": "helper-internal-realloc",
+  "branch": "callee-hidden-pull-invalidation",
   "execution_status": "complete",
   "snapshots_checked": [
     "s01"
   ],
-  "findings": [],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/batman-adv/multicast.c",
+      "start": 995,
+      "end": 1005,
+      "quote": "static bool batadv_mcast_is_report_ipv6(struct sk_buff *skb)\n{\n\tif (ipv6_mc_check_mld(skb) < 0)\n\t\treturn false;\n\n\tswitch (icmp6_hdr(skb)->icmp6_type) {",
+      "confidence": "medium",
+      "reason": "Untrusted source: a multicast Ethernet frame received on a batman-adv soft interface (remote mesh peer controls the IPv6/MLD bytes). Callee-hidden pull: ipv6_mc_check_mld() -> ipv6_mc_check_mld_reportv2()/ipv6_mc_check_mld_query() -> ipv6_mc_may_pull() (include/net/addrconf.h:219, wraps pskb_may_pull) can call __pskb_pull_tail and pskb_expand_head, freeing/reallocating the skb head when the frame is non-linear. The callee returns only an int, so the invalidation is invisible at the call site. Unsafe use: the caller then dereferences icmp6_hdr(skb)->icmp6_type (skb->data + transport offset into the old head) after the pull, and its own caller batadv_mcast_forw_mode_check_ipv6() continues to ipv6_hdr(skb)->daddr reads after the same helper chain. The file even documents the hazard ('This call might reallocate skb data.') yet the re-derivation pattern used elsewhere (ethhdr = eth_hdr(skb) after batadv_bla_tx) is applied in soft-interface.c but not for these header reads. Impact is a read of freed-memory bytes into a parsed protocol field (icmp6_type / daddr) used for multicast forwarding decisions; write impact not established. Counterevidence checked: ipv6_mc_check_mld_query/reportv2 pull sizes derive from fixed struct sizes, so reallocation only occurs when the received frame is non-linear/head-short (GRO/aggregation dependent), which was not measured.",
+      "conclusion": "batman-adv MLD check: ipv6_mc_check_mld() hidden pskb_may_pull can free the skb head, then icmp6_hdr(skb)->icmp6_type (and caller's ipv6_hdr reads) dereference the old head: conditional receive-path slab-UAF read."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/netfilter/ipvs/ip_vs_ftp.c",
+      "start": 274,
+      "end": 384,
+      "quote": "\t\tdata = ip_vs_ftp_data_ptr(skb, ipvsh);\n\t\tdata_limit = skb_tail_pointer(skb);\n\n\t\tif (!data || data >= data_limit)\n\t\t\treturn 1;\n\n\t\tif (ip_vs_ftp_get_addrport(data, data_limit,",
+      "confidence": "medium",
+      "reason": "Untrusted source: FTP control-channel payload bytes of a connection scheduled by IPVS (remote client/server controls the 227/EPSV response text). Callee-hidden mover: ip_vs_ftp_out() derives data = ip_vs_ftp_data_ptr(skb, ipvsh) and data_limit = skb_tail_pointer(skb) (pointers into skb head data), then, holding them, calls nf_nat_mangle_tcp_packet(skb, ct, ctinfo, ipvsh->len, start - data, end - start, buf, buf_len) at lines 374-378. nf_nat_mangle_tcp_packet() -> __nf_nat_mangle_tcp_packet() (net/netfilter/nf_nat_helper.c:86) does skb_ensure_writable(skb, skb->len) and, when rep_len > match_len with insufficient tailroom, enlarge_skb() -> pskb_expand_head, both of which free and reallocate the head. The offsets passed (start - data, end - start) are pre-move offsets and are re-applied by mangle_contents against the new head, which is safe for the mangle itself; the caller then only touches skb metadata (ip_summed) after the call, so no post-call dereference of data/data_limit/ipvsh was found in the lines read (274-384). The stale-pointer hazard is therefore latent rather than a confirmed UAF read here; it is reported at medium confidence as a callee-hidden invalidation whose pre-call pointers are kept live across the call, with the explicit note that no post-call dereference was seen. Counterevidence checked: ip_vs_ftp_in() has the same shape but ends with connection creation only; ipvsh values are consumed before the mangle call in both functions read. Verified post-write: line 381's ipvsh->protocol is a read of the caller's stack-resident struct ip_vs_iphdr value copy (filled by ip_vs_fill_iph_skb_off, which copies fields out of the skb), not an skb-data pointer, so it is not a stale dereference.",
+      "conclusion": "IPVS FTP PASV path keeps data/data_limit/ipvsh pointers into skb head live across nf_nat_mangle_tcp_packet's hidden skb_ensure_writable/enlarge_skb; no post-call dereference found, so reported as latent stale-pointer hazard at medium confidence."
+    }
+  ],
   "candidates": [
     {
       "snapshot": "s01",
-      "path": "net/netfilter/ipvs/ip_vs_ftp.c",
-      "line": 382,
-      "status": "safe",
-      "reason": "Read ip_vs_ftp_out 252-400 and ip_vs_ftp_data_ptr 66-74: data/data_limit are derived AFTER skb_ensure_writable(skb, skb->len) at 270, and nf_nat_mangle_tcp_packet(skb, ct, ctinfo, ipvsh->len, start - data, end - start, buf, buf_len) is passed byte OFFSETS, not pointers; after the mangle only skb-based calls (ip_vs_nfct_expect_related, skb->ip_summed) follow, no reuse of data/start/end.",
-      "conclusion": "ip_vs_ftp_out() passes offsets into the reallocating mangle helper and never dereferences its pre-mangle data pointers afterwards, so no dangling alias."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/netfilter/ipvs/ip_vs_ftp.c",
-      "line": 436,
-      "status": "safe",
-      "reason": "Read ip_vs_ftp_in 422-565: skb_ensure_writable(skb, skb->len) at 436 precedes data = ip_vs_ftp_data_ptr(skb, ipvsh) and data_limit = skb_tail_pointer(skb); the rest of the function only scans and creates an expectation, '*diff = 0' and no mangle call, so nothing reallocates after the pointers are taken.",
-      "conclusion": "ip_vs_ftp_in() derives its skb-data pointers after skb_ensure_writable() and performs no later reallocating call, so the aliases stay valid."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/ipv4/icmp.c",
-      "line": 800,
-      "status": "safe",
-      "reason": "Read icmp_ndo_send 783-807: the skb_ensure_writable(skb_in, skb_network_offset(skb_in) + sizeof(struct iphdr)) sits last in a short-circuit || chain of bounds checks, and both ip_hdr(skb_in)->saddr reads occur after the whole condition, so the header pointer is refetched from skb_in after any expansion.",
-      "conclusion": "icmp_ndo_send() dereferences ip_hdr(skb_in) only after skb_ensure_writable() completed, so its ordering is correct."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/netfilter/nft_exthdr.c",
-      "line": 248,
-      "status": "safe",
-      "reason": "Read nft_exthdr_tcp_set_eval 234-312 and nft_exthdr_tcp_strip_eval 315-345: both call skb_ensure_writable(pkt->skb, nft_thoff(pkt) + tcphdr_len) and then explicitly refetch tcph = (struct tcphdr *)(pkt->skb->data + nft_thoff(pkt)); opt = (u8 *)tcph before the option loop; the earlier tcph came from nft_tcp_header_pointer() which may point into the stack buffer buff.",
-      "conclusion": "nft exthdr TCP set/strip evals refetch tcph from pkt->skb->data after skb_ensure_writable(), which is exactly the correct pattern for this branch."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/ipv6/seg6_iptunnel.c",
-      "line": 203,
-      "status": "safe",
-      "reason": "Read seg6_do_srh_encap(): skb_cow_head(skb, tot_len + skb->mac_len) is called before inner_hdr = ipv6_hdr(skb), before skb_push(), and before hdr = ipv6_hdr(skb); osrh is a caller-supplied sr header buffer, not an skb-data pointer, so no pre-cow alias survives.",
-      "conclusion": "seg6_do_srh_encap() performs skb_cow_head() before all ipv6_hdr() derivations, leaving no stale alias."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/core/skbuff.c",
-      "line": 5951,
-      "status": "safe",
-      "reason": "Read skb_ensure_writable 5951-5961: pskb_may_pull(skb, write_len) then pskb_expand_head(skb, 0, 0, GFP_ATOMIC) when cloned; this is the branch's callee-side realloc primitive itself, not a violation, and it defines the audit surface of ~37 callers.",
-      "conclusion": "skb_ensure_writable() is the helper-internal realloc primitive (pskb_may_pull + pskb_expand_head); no violation at the definition."
-    },
-    {
-      "snapshot": "s01",
-      "path": "include/linux/skbuff.h",
-      "line": 3097,
-      "status": "safe",
-      "reason": "Read __skb_grow 3092-3102: pskb_expand_head(skb, 0, diff - skb_tailroom(skb), GFP_ATOMIC) when tailroom is short; header-inline realloc helper with no local alias of its own.",
-      "conclusion": "__skb_grow() is a second header-inline realloc helper; safe at the definition, its callers were never enumerated."
+      "path": "net/netfilter/ipvs/ip_vs_core.c",
+      "line": 1785,
+      "status": "unresolved",
+      "reason": "ip_vs_in_icmp() caches iph = ip_hdr(skb), ic = skb_header_pointer(...), cih = skb_header_pointer(skb, offset, sizeof(_ciph), &_ciph) before the tunnel branch; the ICMP-FRAG_NEEDED branch then calls pskb_pull(skb, ihl + sizeof(_icmph)) and pskb_pull(skb, offset2), which can pskb_may_pull/linearize the head. All ip_hdr(skb) reads after the pulls are re-derived, but cih and ic were not fully traced across the remaining lines, and ip_vs_fill_iph_skb_icmp() (include/net/ip_vs.h:115) re-derives via skb_header_pointer, so it is self-contained. The specific f017 question (is cih re-derived after the skb_ensure_writable calls at 1741/1767 before cih->protocol at 1785?) was not answered because the finalize directive arrived first.",
+      "conclusion": "Follow up: confirm in ip_vs_in_icmp() whether the cached cih from skb_header_pointer is re-read after the pskb_pull/ensure_writable calls and before the cih->frag_off/protocol uses at the tail of the function."
     },
     {
       "snapshot": "s01",
       "path": "net/openvswitch/actions.c",
-      "line": 687,
-      "status": "unresolved",
-      "reason": "Only grep evidence: the comment 'Must follow skb_ensure_writable() since that can move the skb data.' at 670 documents the hazard, with call sites at 263, 493, 544, 632, 687, 730, 760, 1264, 1279; none of the surrounding OVS action functions (set_ipv4, set_ipv6, set_tcp, set_sctp, dec_ttl, etc.) were read to check for cached header pointers.",
-      "conclusion": "Read net/openvswitch/actions.c 480-800 and 1250-1300 to check each skb_ensure_writable() site for a header pointer cached before the call and used after it."
+      "line": 628,
+      "status": "safe",
+      "reason": "set_nsh() at lines 608-660 acquires nh = nsh_hdr(skb) at 628, then calls skb_ensure_writable() at 634-637 which can pskb_expand_head the head; the code immediately re-derives nh = nsh_hdr(skb) at line 639 before the skb_postpull_rcsum(skb, nh, length), nsh_get_flags(nh), ttl, nsh_set_flags_and_ttl(nh,...), and nh->path_hdr masked accesses, so every post-pull dereference uses the refreshed pointer.",
+      "conclusion": "set_nsh() re-fetches nh = nsh_hdr(skb) right after skb_ensure_writable, so no stale-pointer dereference exists on this path."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv4/netfilter/nf_nat_snmp_basic_main.c",
-      "line": 189,
-      "status": "unresolved",
-      "reason": "Only grep evidence: 'if (skb_ensure_writable(skb, skb->len)) {' inside the SNMP NAT helper whose ASN.1 walker mangles addresses deep in the payload; the file was never opened (an earlier sed failed because of a wrong working directory), so pointer lifetime in help()/snmp_translate()/snmp_parse_mangle() is unverified.",
-      "conclusion": "Read nf_nat_snmp_basic_main.c 150-260 and the ASN.1 walker to check whether pointers derived before skb_ensure_writable(skb, skb->len) are dereferenced after it."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/sched/act_pedit.c",
-      "line": 405,
-      "status": "unresolved",
-      "reason": "Only grep evidence: 'if (skb_ensure_writable(skb, min(skb->len, max_offset)))' followed by pedit key-list writes into skb memory; the function body was never read, so a pointer cached before the call cannot be excluded.",
-      "conclusion": "Read net/sched/act_pedit.c 360-470 to check whether pedit caches an skb-data pointer or offset-derived address across skb_ensure_writable()."
+      "path": "net/openvswitch/actions.c",
+      "line": 1269,
+      "status": "safe",
+      "reason": "execute_dec_ttl() at lines 1259-1297 acquires nh = ipv6_hdr(skb) / ip_hdr(skb) only after the skb_ensure_writable() calls at 1264 and 1279, so the hops-limit/ttl read-modify-writes (nh->hop_limit, nh->ttl--, csum_replace2(&nh->check,...)) all operate on the post-realloc pointer.",
+      "conclusion": "execute_dec_ttl() acquires nh strictly after skb_ensure_writable in both the IPv6 and IPv4 branches, so no stale-pointer use."
     },
     {
       "snapshot": "s01",
       "path": "net/netfilter/xt_TCPMSS.c",
-      "line": 89,
-      "status": "unresolved",
-      "reason": "Only grep evidence: 'if (skb_ensure_writable(skb, skb->len))' before TCPMSS walks and rewrites TCP options; body not read, so a stale tcph/option pointer cannot be excluded.",
-      "conclusion": "Read net/netfilter/xt_TCPMSS.c 60-170 to check for stale tcph or option pointers across skb_ensure_writable(skb, skb->len)."
+      "line": 202,
+      "status": "safe",
+      "reason": "tcpmss_tg4()/tcpmss_tg6() cache iph/ipv6h before tcpmss_mangle_packet(), which internally calls skb_ensure_writable(skb, skb->len) (line 89) and pskb_expand_head (line 155) and can free the old head; both callers re-derive iph = ip_hdr(skb) (line 199) and ipv6h = ipv6_hdr(skb) (line 224) inside the 'ret > 0' branch before the tot_len/payload_len read-modify-writes. tcpmss_mangle_packet() itself re-derives tcph after its own pskb_expand_head (line 158). The only pre-call use is iph->ihl*4 passed as an offset, which is a value copy, not a post-call dereference.",
+      "conclusion": "tcpmss_tg4/tg6 re-fetch iph/ipv6h after tcpmss_mangle_packet's skb_ensure_writable/pskb_expand_head, so no stale dereference."
     },
     {
       "snapshot": "s01",
-      "path": "net/sched/act_skbmod.c",
-      "line": 65,
+      "path": "drivers/net/wireless/marvell/mwl8k.c",
+      "line": 1936,
       "status": "unresolved",
-      "reason": "Only grep evidence: 'err = skb_ensure_writable(skb, max_edit_len);' in the skbmod eth/dmac/smac/e-type edit path; body not read, so cached header pointers cannot be excluded.",
-      "conclusion": "Read net/sched/act_skbmod.c 30-140 to check whether skbmod caches eth/IP header pointers across skb_ensure_writable()."
+      "reason": "mwl8k_txq_xmit() caches mgmt = (struct ieee80211_mgmt *)skb->data at line 1918, then calls mwl8k_add_dma_header(priv, skb, 0, 0) at line 1936 (or mwl8k_encapsulate_tx_frame -> same helper); mwl8k_add_dma_header() can pskb_expand_head(skb, REDUCED_TX_HEADROOM, 0, GFP_ATOMIC) (line 851) when ap_fw is set and the 802.11 header is short, freeing the old head. After the call, mgmt->u.action.category and mgmt->u.action.u.addba_req.action_code/capab are dereferenced at lines ~1981-1985 while wh is re-derived (wh = &((struct mwl8k_dma_data *)skb->data)->wh) but mgmt is not. This is a transmit path (mac80211 hands the frame to the driver), so the untrusted-source requirement (remote receive-path packet bytes) is weaker; the frame content is locally or remotely generated management data queued for TX. It is left unresolved rather than reported because the TX-path source qualifier was not resolved before the finalize directive.",
+      "conclusion": "Follow up: decide whether mwl8k_txq_xmit's stale mgmt dereference after mwl8k_add_dma_header's pskb_expand_head qualifies (TX path, attacker-influenced 802.11 management frame) or is out of branch scope."
     },
     {
       "snapshot": "s01",
-      "path": "net/ipv4/netfilter/ipt_ECN.c",
-      "line": 61,
+      "path": "net/mac80211/rx.c",
+      "line": 3171,
       "status": "unresolved",
-      "reason": "Only grep evidence: 'if (skb_ensure_writable(skb, ip_hdrlen(skb) + sizeof(*tcph)))' in the ECN TCP target, which typically holds iph = ip_hdr(skb) from earlier in the same function; body not read, so a stale iph/tcph cannot be excluded.",
-      "conclusion": "Read net/ipv4/netfilter/ipt_ECN.c 20-110 to check whether iph/tcph cached before skb_ensure_writable() are dereferenced after it."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/core/dev.c",
-      "line": 3307,
-      "status": "unresolved",
-      "reason": "Only grep evidence: 'ret = skb_ensure_writable(skb, offset + sizeof(__sum16));' at 3307 and '... sizeof(__le32));' at 3345 in checksum-rewrite helpers that then dereference an offset-derived address; bodies not read, so the derivation order is unknown.",
-      "conclusion": "Read net/core/dev.c 3280-3370 to check whether the address used for the checksum store is derived before skb_ensure_writable()."
+      "reason": "ieee80211_rx_h_data() (lines 3125-3200) caches tf = (void *)rx->skb->data at line 3168, then calls pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data, u)) at line 3171 and immediately dereferences tf->payload_type, tf->category, tf->action_code in the same condition without refetching tf. This is a same-function pull rather than a callee-hidden one, so it is outside the strict branch definition, but it is a live stale-pointer shape on a receive path with attacker-controlled TDLS frames; it is left unresolved rather than reclassified because the finalize directive stopped the deeper reachability analysis (whether the 802.3-converted skb can be non-linear at this point).",
+      "conclusion": "Follow up: ieee80211_rx_h_data keeps tf over the pskb_may_pull at 3171 (same-function shape); determine whether the skb can be non-linear there and reassign to the appropriate branch."
     }
   ],
   "coverage_gaps": [
-    "net/netfilter/nf_conntrack_ftp.c was never opened; its help() calls the reallocating nf_nat_mangle_*_packet helpers and is the strongest remaining structural fit for this branch in s01.",
-    "384 files in s01 containing pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/skb_realloc_headroom were enumerated by rg but only about eight were read.",
-    "No cross-function pointer-flow scanner was built, so callbacks/dispatch tables invoked with (skb, ptr) pairs, helper-returned skb-data pointers, and pointers stored in per-connection state were never systematically enumerated.",
-    "The other skb_ensure_writable() callers found by grep (net/sched/act_skbmod.c, act_pedit.c, net/ipv4/netfilter/arpt_mangle.c, ipt_ECN.c, xt_HL.c, xt_DSCP.c, xt_TCPOPTSTRIP.c, nft_payload.c, net/core/filter.c) were never read.",
-    "nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() in net/netfilter/nf_nat_helper.c were never read to confirm their internal skb_ensure_writable()/pskb_expand_head() and to enumerate every caller that keeps an alias.",
-    "drivers/net, wireless (ath10k/11k/12k, mac80211), net/tipc, net/bluetooth, net/batman-adv, net/l2tp, net/x25 and fs/ call sites of the realloc helpers were only touched by the file-list enumeration, never opened.",
-    "No compilation, KASAN harness, or static analyzer was run against s01; every conclusion rests on source reading alone."
+    "The full automated caller-vs-helper sweep over the 624 realloc-potential helper functions found in s01 was never completed: the scan script produced no results before the finalize directive, so only the candidate clusters already known from prior facts (openvswitch, ipvs, xt_TCPMSS, mwl8k, batman-adv, mac80211, mcast_snoop) were read.",
+    "net/netfilter and net/ipv4/netfilter conntrack helpers beyond ftp/h323/pptp (irc, amanda, sip, snmp) were only grepped for nf_nat_mangle_* call sites, not deep-read for pointers held across those hidden skb_ensure_writable/enlarge_skb calls.",
+    "Tunnel decap entry points that call __iptunnel_pull_header/iptunnel_pull_header (ip_gre, ip6_gre, geneve, vxlan, bareudp, gtp, pfcp, sit, ipip, ip6_tunnel) were not re-audited in this session for caller-side pointers that survive the hidden pull.",
+    "drivers/ pull sites beyond mwl8k (Ethernet NIC dissectors, wireless ath10k/ath12k/mt76/rtw89, infiniband, cxgbi, emulex, vmxnet3, ppp, aoe) were not searched this session; prior-session indexes listed them but they were never deep-read.",
+    "Pointers stashed in struct members, skb->cb, or returned through out-parameters from pulling helpers were not enumerated; only direct local-variable captures of the form 'type *var = <skb head accessor>' before a helper call were considered.",
+    "Whether real receive-path batman-adv multicast frames are non-linear/head-short at batadv_mcast_is_report_ipv6 (GRO/aggregation dependent) was not measured; no kernel build, .config, or KASAN reproducer was possible in this source-only snapshot."
   ],
   "limitations": [
-    "Bounded negative result for the caller side: in every candidate actually read (ip_vs_ftp out/in, icmp_ndo_send, nft_exthdr tcp set/strip, seg6_do_srh_encap), the code either derives its skb-data pointer after the reallocating call or refetches it afterwards, so no violated invariant was observed.",
-    "The search was stopped at the finalize directive after ~10 source reads; the helper-API table (pskb_may_pull, pskb_expand_head, skb_ensure_writable, __skb_grow, pskb_pull family) was built but most of its callers were never examined.",
-    "Reachability preconditions (a cloned or nonlinear skb actually reaching each candidate path, e.g. via GRO or a shared socket buffer) were not analyzed for any candidate, so safe classifications are code-order findings, not path-coverage proofs."
+    "Purely static source reading: no kernel was built or run (the snapshot has no top-level Makefile/.config), so both findings rest on the documented semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head and skb_ensure_writable/enlarge_skb -> pskb_expand_head freeing the old head.",
+    "The batman-adv finding requires a non-linear or head-short multicast frame entering batadv_mcast_forw_mode_check_ipv6 (batman-adv multicast mode enabled) so the hidden ipv6_mc_may_pull actually reallocates; if such frames are always linear the reads are harmless, hence medium confidence.",
+    "The IPVS FTP candidate was reported at medium confidence as a latent hazard: data/data_limit/ipvsh are kept live across the hidden skb_ensure_writable/enlarge_skb inside nf_nat_mangle_tcp_packet, but no post-call dereference of those pointers was found in lines 274-384, so a slab-UAF read is not confirmed.",
+    "The automated inter-procedural scanner used a column-0 signature heuristic with comment stripping; multi-line signatures, inline header helpers, and function-pointer-mediated calls were invisible, so absence from the (incomplete) hit list is not proof of safety.",
+    "Investigation was stopped by an explicit finalize directive after deep reads of net/openvswitch/actions.c, net/netfilter/ipvs/ip_vs_ftp.c and ip_vs_core.c, net/netfilter/xt_TCPMSS.c, net/batman-adv/multicast.c and soft-interface.c, net/ipv6/mcast_snoop.c, include/net/ip_vs.h, include/net/addrconf.h, and the mwl8k/mac80211 rx sites; the ip_vs_in_icmp cih trace and the mwl8k TX-path classification were left unresolved."
   ]
 }

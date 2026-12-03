@@ -1,164 +1,173 @@
 {
   "version": 1,
   "intent_id": "i026",
-  "branch": "shinfo-frags-stale-alias",
+  "branch": "returned-skb-pointer-caller-pull",
   "execution_status": "complete",
   "snapshots_checked": [
     "s05"
   ],
-  "findings": [],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "net/xfrm/xfrm_policy.c",
+      "start": 3401,
+      "end": 3416,
+      "quote": "\twhile (nh + offset + sizeof(*exthdr) < skb->data ||\n\t       pskb_may_pull(skb, nh + offset + sizeof(*exthdr) - skb->data)) {\n\t\tnh = skb_network_header(skb);\n\t\texthdr = (struct ipv6_opt_hdr *)(nh + offset);\n\n\t\tswitch (nexthdr) {\n\t\tcase NEXTHDR_FRAGMENT:\n\t\t\tonlyproto = 1;\n\t\t\t/* fall through */\n\t\tcase NEXTHDR_ROUTING:\n\t\tcase NEXTHDR_HOP:\n\t\tcase NEXTHDR_DEST:\n\t\t\toffset += ipv6_optlen(exthdr);\n\t\t\tnexthdr = exthdr->nexthdr;\n\t\t\texthdr = (struct ipv6_opt_hdr *)(nh + offset);\n\t\t\tbreak;",
+      "confidence": "medium",
+      "reason": "decode_session6() (net/xfrm/xfrm_policy.c:3373-3469) is the helper half of this branch's split: it is called via xfrm_decode_session()/__xfrm_decode_session() from remote-receive and forward paths (__xfrm_policy_check at 3536 with dst->ops->family, xfrm_policy_queue_process at 2770, __xfrm_route_forward at 3677, net/ipv4/ip_vti.c:265, net/ipv6/ip6_vti.c:535, net/xfrm/xfrm_interface.c:409, net/netfilter/nf_nat_core.c:158 nf_xfrm_me_harder) and decodes a flow from attacker-crafted IPv6 bytes. The loop caches exthdr = (struct ipv6_opt_hdr *)(nh + offset) at line 3404 into the skb head, and the loop condition itself performs pskb_may_pull(skb, nh + offset + sizeof(*exthdr) - skb->data) at 3402. pskb_may_pull -> __pskb_pull_tail (net/core/skbuff.c:1923, pskb_expand_head at 1932) reallocates and frees the old head whenever the requested extent exceeds skb_headlen(skb); on the second and later loop iterations (a packet with two or more chained extension headers, e.g. hop-by-hop followed by routing, or any FRAGMENT/ROUTING/HOP/DEST chain) that pull runs with the cached exthdr still live, and lines 3413-3414 then dereference the stale old-head pointer: offset += ipv6_optlen(exthdr) reads the freed hdrlen byte and nexthdr = exthdr->nexthdr reads the freed nexthdr byte, both attacker-influenced bytes that decide how far the loop keeps pulling and what fl6->flowi6_proto/fl6_sport/fl6_dport/fl6_icmp_type get filled with. Line 3415 then caches a further exthdr = nh + offset that is dereferenced after the next iteration's pull (3423/3435/3449 re-derive nh but never exthdr before use at 3413-3414). MISSING GUARANTEE: nh is re-derived at 3403/3426/3438/3452 but exthdr never is before its own dereference; the length decision (offset advance) is made on pre-pull bytes. COUNTEREVIDENCE CHECKED: decode_session4 (3264-3364) always re-derives xprth = skb_network_header(skb) + ihl*4 immediately after each of its six pskb_may_pull calls before reading ports/icmp/ehdr/ah_hdr/ipcomp_hdr/gre_hdr, so only the IPv6 half has the stale deref; the first-iteration case is safe because the 3402 pull precedes the 3404 acquisition; seg6/exthdrs.c ip6_parse_tlv re-derives via skb_network_header_len and headlen checks, showing the tree elsewhere follows the invariant. PRECONDITIONS NOT MEASURED: the pull must actually move the head (skb_headlen < nh + offset + 8, i.e. a non-linear/head-short RX skb such as GRO/frag-reassembly output), and the caller must be reachable - xfrm_policy_queue_process/xfrm_route_forward require an xfrm policy to exist on the host, vti/xfrmi require a configured tunnel, nf_xfrm_me_harder requires netfilter + xfrm interaction; purely static reading, no kernel build (snapshot has no top-level Makefile/.config), so no KASAN reproducer was compiled under $TMPDIR.",
+      "conclusion": "decode_session6 caches exthdr = nh + offset in the skb head; the loop-condition pskb_may_pull (xfrm_policy.c:3402) can pskb_expand_head-free the old head on chained extension headers, then stale exthdr hdrlen/nexthdr are read at 3413-3414: conditional slab-UAF read in xfrm IPv6 flow decode."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 77,
+      "end": 87,
+      "quote": "\tsrh = (struct ipv6_sr_hdr *)(skb->data + srhoff);\n\n\tlen = (srh->hdrlen + 1) << 3;\n\n\tif (!pskb_may_pull(skb, srhoff + len))\n\t\treturn NULL;\n\n\tif (!seg6_validate_srh(srh, len))\n\t\treturn NULL;\n\n\treturn srh;",
+      "confidence": "high",
+      "reason": "get_srh() (net/ipv6/seg6_local.c:64-88) is the canonical helper-split shape of this branch: the callee caches srh = skb->data + srhoff into the skb head, derives the attacker-controlled len = (srh->hdrlen + 1) << 3 from that pre-pull header, then calls pskb_may_pull(skb, srhoff + len) - a pull whose length comes from unvalidated packet bytes - and afterwards dereferences the SAME cached srh inside seg6_validate_srh(srh, len) (srh->type, srh->hdrlen, srh->segments_left, srh->first_segment and the trailing-TLV walk in net/ipv6/seg6.c:29-66) and returns srh to every caller in the file. pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1923/1932) reallocates and frees the old head whenever skb_headlen(skb) < srhoff + len (non-linear skb, e.g. IPv6 with extension headers after GRO/fragment reassembly), so every seg6_validate_srh read is a slab-use-after-free read of freed old-head bytes, and the returned srh is then used by the callers: input_action_end/_x/_t (seg6_local.c:202-258) call advance_nextseg(srh, &ipv6_hdr(skb)->daddr) which does srh->segments_left-- (read-modify-write, net/ipv6/seg6_local.c:139-146), giving a UAF write on the old head. UNTRUSTED SOURCE: remotely received IPv6 SRv6 packet arriving at a seg6local endpoint (lwtunnel input path); attacker controls hdrlen, segments_left, first_segment and the TLV bytes that decide how much is pulled. MISSING GUARANTEE: srh and len are never re-derived after the pull; len is the pre-pull copy. COUNTEREVIDENCE CHECKED: the first pull (pskb_may_pull(skb, srhoff + sizeof(*srh)) at line 71) may also move the head, but srh is computed after it from skb->data, so it is valid at that instant and only the second pull invalidates it; ipv6_find_hdr uses only skb_header_pointer stack copies, so no other cached pointer is involved; the CONFIG_IPV6_SEG6_HMAC path (seg6_hmac_validate_skb) re-fetches srh from skb_transport_header and input_action_end_b6/b6_encap call advance_nextseg strictly before seg6_do_srh_encap/inline's skb_cow_head, so those paths are clean - the stale deref is exactly the get_srh one. PRECONDITIONS NOT MEASURED: reachability requires a seg6local route to be configured and a non-linear/head-short RX skb; purely static reading, no kernel build or KASAN reproducer (no top-level Makefile/.config in the snapshot).",
+      "conclusion": "get_srh() returns srh = skb->data + srhoff after a second pskb_may_pull(srhoff + (srh->hdrlen+1)*8) can pskb_expand_head-free the old head, so seg6_validate_srh reads and callers' advance_nextseg segments_left-- use the stale old-head pointer: slab UAF read/write on remote SRv6 RX."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/x25/x25_facilities.c",
+      "start": 63,
+      "end": 68,
+      "quote": "\tlen = skb->data[0];\n\n\tif (!pskb_may_pull(skb, 1 + len))\n\t\treturn -1;\n\n\tp = skb->data + 1;",
+      "confidence": "medium",
+      "reason": "x25_parse_facilities() (net/x25/x25_facilities.c:42-182) validates the facilities length byte from the skb head (pskb_may_pull(skb,1) at line 61 then len = skb->data[0] at 63), then calls pskb_may_pull(skb, 1 + len) at line 65 whose length is that unvalidated pre-pull byte; when skb_headlen < 1 + len (non-linear LAPB/Ethernet X.25 frame) __pskb_pull_tail -> pskb_expand_head frees and recopies the head, and although p = skb->data + 1 is re-derived after the pull at 67, the loop bound len stays the pre-pull copy while every loop iteration reads the post-pull bytes - the branch's trust-the-pre-pull-header-fields invariant violation - with the class-D memcpy(dte_facs->calling_ae, &p[3], p[1] - 1) copy bounded by post-pull values only. UNTRUSTED SOURCE: X.25 call-request/call-accepted facilities field from a remote peer (x25_lapb_receive_frame -> x25_process_rx_frame -> x25_rx_call_request -> x25_parse_facilities). MISSING GUARANTEE: len is never re-read from the post-pull head, so the validated length and the parsed bytes can come from two different memory images. COUNTEREVIDENCE CHECKED: no stale pointer is dereferenced (p is re-derived), and the per-class length re-checks (len < p[1] + 2, p[1] > X25_MAX_DTE_FACIL_LEN) use post-pull bytes, so the direct KASAN slab-UAF of the seed is not reproduced here; the concrete consequence is a validated-then-pulled-then-trusted length mismatch (up to 255 bytes walked) rather than a freed-memory read, hence medium confidence.",
+      "conclusion": "x25_parse_facilities trusts the pre-pull facilities length byte (len = skb->data[0] before pskb_may_pull(1+len)) and never re-reads it post-pull, so a reallocated head desynchronizes the validated length from the parsed bytes: stale-trusted-length hazard, not a stale-pointer UAF."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/x25/af_x25.c",
+      "start": 961,
+      "end": 978,
+      "quote": "\tif (!pskb_may_pull(skb, 1))\n\t\tgoto out_clear_request;\n\tlen = skb->data[0] + 1;\n\tif (!pskb_may_pull(skb, len))\n\t\tgoto out_clear_request;\n\tskb_pull(skb,len);\n\n\t/*\n\t *\tEnsure that the amount of call user data is valid.\n\t */\n\tif (skb->len > X25_MAX_CUD_LEN)\n\t\tgoto out_clear_request;\n\n\t/*\n\t *\tGet all the call user data so it can be used in\n\t *\tx25_find_listener and skb_copy_from_linear_data up ahead.\n\t */\n\tif (!pskb_may_pull(skb, skb->len))",
+      "confidence": "medium",
+      "reason": "x25_rx_call_request() (net/x25/af_x25.c:927-1084) reads len = skb->data[0] + 1 at line 963 from the head after a 1-byte pull, then pulls with that attacker-controlled value (pskb_may_pull(skb, len) at 964, which on a head-short/non-linear skb reallocates and frees the old head via pskb_expand_head), and keeps trusting that pre-pull len for skb_pull(skb,len) at 966, the skb_push(skb,len) at 985 / skb_push(skb, addr_len + X25_STD_MIN_LEN) at 993 unwinds and the later x25_negotiate_facilities(skb, ...) consumption, while the bytes parsed underneath come from the post-pull head. UNTRUSTED SOURCE: remote X.25 call request (same LAPB receive path as the facilities finding). MISSING GUARANTEE: the length decision is made on pre-pull bytes and reused after the pull with no re-read. COUNTEREVIDENCE CHECKED: the sibling helper x25_parse_address_block (net/x25/af_x25.c:85-113) has the same shape (len = *skb->data, pskb_may_pull(skb, needed)) but passes a fresh skb->data into x25_addr_ntoa, and x25_addr_ntoa walks bounded by the same pre-pull nibble length; x25_decode (net/x25/x25_subr.c:265-315) correctly re-fetches frame = skb->data after each pull. So this is a stale-trusted-length hazard rather than a stale-pointer deref, hence medium confidence.",
+      "conclusion": "x25_rx_call_request trusts the pre-pull length byte (len = skb->data[0]+1 before pskb_may_pull(skb,len)) and reuses it for skb_pull/skb_push and the facilities parse, so a reallocated head can desync validated length from parsed bytes: stale-trusted-length hazard on remote X.25 calls."
+    }
+  ],
   "candidates": [
     {
       "snapshot": "s05",
-      "path": "net/sctp/offload.c",
-      "line": 44,
-      "status": "safe",
-      "reason": "sctp_gso_segment() pulls at line 46 (pskb_may_pull(skb, sizeof(*sh))) BEFORE struct skb_shared_info *pinfo = skb_shinfo(skb) at line 53; every pinfo->gso_segs write and the skb_walk_frags loop uses a post-pull shinfo, and sh is re-derived per segment.",
-      "conclusion": "pinfo is derived after the pskb_may_pull(), so the gso_segs writes at 54-61 are not through a stale shinfo alias; safe."
+      "path": "net/xfrm/xfrm_policy.c",
+      "line": 3414,
+      "status": "reported",
+      "reason": "decode_session6 exthdr stale deref across the loop-condition pskb_may_pull; promoted to a finding this run after resolving the prior run's placeholder finding at 3268-3283 (which pointed at decode_session4, whose xprth is in fact correctly re-derived after every pull).",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "drivers/staging/unisys/visornic/visornic_main.c",
-      "line": 255,
+      "path": "net/xfrm/xfrm_policy.c",
+      "line": 3293,
       "status": "safe",
-      "reason": "visor_copy_fragsinfo_from_skb() re-reads numfrags = skb_shinfo(skb)->nr_frags immediately after skb_linearize(skb) at line 259 and re-reads skb_shinfo(skb)->frags[frag]/->frag_list fresh in the loops; only the scalar numfrags was cached and it is refreshed.",
-      "conclusion": "numfrags is refreshed right after skb_linearize() and all frag/frag_list accesses are re-derived, so no stale shinfo alias survives."
+      "reason": "decode_session4 (net/xfrm/xfrm_policy.c:3264-3364) caches iph = ip_hdr(skb) and xprth = skb_network_header(skb) + ihl*4 before its six pskb_may_pull calls (3293/3305/3317/3328/3339/3350), but each branch immediately re-derives xprth = skb_network_header(skb) + ihl * 4 before reading ports/icmp/ehdr/ah_hdr/ipcomp_hdr/gre_hdr, so no stale deref; the cached iph itself is never dereferenced after a pull.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "drivers/staging/octeon/ethernet-tx.c",
-      "line": 202,
+      "path": "net/netfilter/nft_exthdr.c",
+      "line": 128,
       "status": "safe",
-      "reason": "cvm_oct xmit only tests skb_shinfo(skb)->nr_frags > 5 and, after __skb_linearize(skb) at line 202, re-reads skb_shinfo(skb)->nr_frags before building the frag loop; struct skb_frag_struct *fs = skb_shinfo(skb)->frags + i is derived inside the post-linearize loop.",
-      "conclusion": "The fs frag descriptor is derived inside the loop after __skb_linearize(), so no cached frag alias is dereferenced post-linearize."
+      "reason": "nft_tcp_header_pointer (net/netfilter/nft_exthdr.c:59-78) returns a skb_header_pointer result (stack buffer buff or head pointer); in nft_exthdr_tcp_set_eval (lines 128-204) the code calls skb_make_writable(pkt->skb, pkt->xt.thoff + i + priv->len) at line 165 and then explicitly re-fetches tcph = nft_tcp_header_pointer(...) at line 167 before any put_unaligned/inet_proto_csum_replace2 write, so no stale pointer survives the head move.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/core/skbuff.c",
-      "line": 1932,
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 1208,
       "status": "safe",
-      "reason": "In __pskb_pull_tail() the frag_list pointer is taken as struct sk_buff *list = skb_shinfo(skb)->frag_list at 1964, i.e. after the pskb_expand_head() at 1932, and the freeing loop at 1998-2005 refetches skb_shinfo(skb)->frag_list every iteration.",
-      "conclusion": "No stale shinfo/frag_list alias: the alias is derived after pskb_expand_head and re-derived inside the free loop."
+      "reason": "get_udp_data (net/netfilter/nf_conntrack_h323_main.c:1208-1220) and get_tpkt_data (lines 118-160) acquire every header via skb_header_pointer with a stack/heap buffer (h323_buffer), never a raw head pointer, and DecodeRasMessage/process_ras consume the returned buffer copy; no pskb_may_pull/linearize runs between acquisition and use in ras_help/q931_help.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/core/skbuff.c",
-      "line": 3642,
+      "path": "net/llc/llc_input.c",
+      "line": 178,
       "status": "safe",
-      "reason": "In skb_segment() the cached frag/list_skb/nfrags aliases point into head_skb and the original list_skb; pskb_trim(nskb), skb_cow_head(nskb) and __skb_linearize(nskb) all act on the freshly cloned nskb, and nskb_frag = skb_shinfo(nskb)->frags is derived after skb_cow_head.",
-      "conclusion": "GSO segmentation is safe: every head-mutating call targets the new nskb while cached frag aliases reference the untouched head_skb/list_skb."
+      "reason": "llc_rcv (net/llc/llc_input.c:141-224) calls the head-moving helpers first (skb_share_check, llc_fixup_skb with pskb_may_pull/pskb_trim_rcsum at lines 102-127) and only then derives pdu = llc_pdu_sn_hdr(skb) at line 178; every later pdu->dsap read and the llc_pdu_type(skb) helper use post-pull pointers.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/core/skbuff.c",
-      "line": 5499,
+      "path": "net/dccp/ipv4.c",
+      "line": 716,
       "status": "safe",
-      "reason": "pskb_carve_inside_nonlinear() reads nr_frags as a scalar copy, allocates a new data buffer, memcpy()s the old shinfo into it, and loops re-reading skb_shinfo(skb)->frags[i] fresh; shinfo points at the new allocation and pskb_carve_frag_list mutates only the other skb (list).",
-      "conclusion": "pskb_carve path keeps its shinfo alias inside the newly allocated head, so no stale alias survives skb_release_data()."
+      "reason": "dccp_invalid_packet (net/dccp/ipv4.c:700-767) caches dh = dccp_hdr(skb) after the first pskb_may_pull, saves dccph_doff/dccph_cscov into locals before the second pskb_may_pull(skb, dccph_doff*4), and explicitly re-fetches dh = dccp_hdr(skb) at line 740 before the dccph_type/dccph_x checks; callers dccp_v4_rcv/dccp_v6_rcv re-derive iph/dh after the call.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/core/filter.c",
-      "line": 2840,
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 779,
       "status": "safe",
-      "reason": "bpf_skb_proto_4_to_6() calls skb_cow(skb, len_diff) at 2840 first and only then derives struct skb_shared_info *shinfo = skb_shinfo(skb) inside the skb_is_gso() block at 2848.",
-      "conclusion": "shinfo is derived after skb_cow(), so the gso_type/gso_segs writes at 2854+ are not through a stale alias."
+      "reason": "__ip6_tnl_rcv (net/ipv6/ip6_tunnel.c:770-861) caches ipv6h = ipv6_hdr(skb) at line 779, but the only head-moving call (pskb_may_pull(skb, ETH_HLEN) at 806, guarded by 'Warning: All skb pointers will be invalidated!') is immediately followed by ipv6h = ipv6_hdr(skb) at line 808; the later dscp_ecn_decapsulate(tunnel, ipv6h, skb) uses the refreshed pointer.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/ipv4/esp4.c",
-      "line": 714,
+      "path": "net/ipv6/sit.c",
+      "line": 638,
       "status": "safe",
-      "reason": "esp_input() pulls at 714 first, then reads nfrags = skb_shinfo(skb)->nr_frags at 728 (after the pull); nfrags is a scalar int copy, not a pointer, and skb_cow_data() output is used via skb_to_sgvec on the fresh skb.",
-      "conclusion": "Only a scalar frag count is carried across the pull; no shinfo pointer alias survives a head mutation."
+      "reason": "ipip6_rcv (net/ipv6/sit.c:633-687) caches iph = ip_hdr(skb) at line 635 and passes it to packet_is_spoofed (lines 600-631) strictly BEFORE the head-moving iptunnel_pull_header at line 662; the comment and the re-fetch iph = (const struct iphdr *)skb_mac_header(skb) at line 667 ensure the post-pull IP_ECN_decapsulate/iph->saddr reads use a valid pointer.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/ipv6/esp6.c",
-      "line": 609,
+      "path": "net/ipv6/calipso.c",
+      "line": 1296,
       "status": "safe",
-      "reason": "esp6_input() mirrors esp4: pskb_may_pull at 609 precedes nfrags = skb_shinfo(skb)->nr_frags, and nfrags is an int; the skb_cow_data() branch returns a fresh count.",
-      "conclusion": "Scalar-only frag count usage; no cached shinfo/frag pointer is dereferenced after the pull or the cow."
+      "reason": "calipso_skbuff_setattr (net/ipv6/calipso.c:1296-1361) calls skb_cow(skb, skb_headroom(skb) + len_delta) at line 1323 and immediately resets ip6_hdr = ipv6_hdr(skb) with the explicit comment 'Reset as skb_cow() may have moved it' at line 1325; calipso_skbuff_delattr similarly re-derives ip6_hdr/old_hop after its skb_cow; calipso_skbuff_optptr is only a read-only probe.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/ipv4/tcp_offload.c",
-      "line": 74,
+      "path": "net/ipv6/ip6mr.c",
+      "line": 2055,
       "status": "safe",
-      "reason": "tcp_gso_segment() does pskb_may_pull(skb, thlen) at 74 before mss = skb_shinfo(skb)->gso_size at 80; mss is an unsigned int copy and all later skb_shinfo() accesses are fresh.",
-      "conclusion": "mss is a value copy taken after the pull; no shinfo alias is held across a head-mutating call."
+      "reason": "ip6mr_forward2 (net/ipv6/ip6mr.c:1995-2068) caches ipv6h = ipv6_hdr(skb) at line 2016 for the flowi6 daddr, then performs skb_cow(skb, sizeof(*ipv6h) + LL_RESERVED_SPACE(dev)) at line 2052 and re-fetches ipv6h = ipv6_hdr(skb) at line 2055 before the ipv6h->hop_limit-- write.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/ipv4/ip_tunnel_core.c",
-      "line": 91,
+      "path": "net/ipv4/udp.c",
+      "line": 2284,
       "status": "safe",
-      "reason": "__iptunnel_pull_header() pulls hdr_len at 91 and ETH_HLEN at 99 before eh = (struct ethhdr *)skb->data at 103; no shinfo/frag alias is cached across the pulls.",
-      "conclusion": "Tunnel decap re-derives every pointer after the pulls; nothing from the shinfo/frags region is cached."
+      "reason": "__udp4_lib_rcv (net/ipv4/udp.c:2256-2350) reads uh = udp_hdr(skb) after pskb_may_pull(sizeof(struct udphdr)) at 2269, then after pskb_trim_rcsum(skb, ulen) at 2282 immediately re-fetches uh = udp_hdr(skb) at 2284 before udp4_csum_init/udp_unicast_rcv_skb; saddr/daddr are scalar copies taken pre-trim but only feed debug output and lookups of stable header fields.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "net/caif/cfpkt_skbuff.c",
-      "line": 197,
+      "path": "net/ipv4/ip_options.c",
+      "line": 615,
       "status": "safe",
-      "reason": "cfpkt_add_body() passes &lastskb to skb_cow_data() as an out-parameter and then uses the returned lastskb with pskb_put(skb, lastskb, len), which is exactly the documented API contract.",
-      "conclusion": "lastskb is produced by skb_cow_data itself, so it cannot be stale; usage matches pskb_put() semantics."
+      "reason": "ip_options_rcv_srr (net/ipv4/ip_options.c:615-671) caches iph = ip_hdr(skb) and optptr = skb_network_header(skb) + opt->srr and loops over icmp_send/ip_route_input, but the callee chain was read and none of them mutates the outer skb head: __icmp_send builds a new reply skb (icmp_param.skb = skb_in used read-only via skb_copy_and_csum_bits, net/ipv4/icmp.c:690-743) and __ip_options_echo only memcpy's from skb_network_header; ip_route_input_slow/ip_rt_get_source contain no pskb_may_pull/skb_cow; the reachable pskb_may_pull sites in net/ipv4/icmp.c (lines 753, 795) belong to icmp_socket_deliver/icmp_unreach, which operate on received ICMP packets, not on skb_in.",
+      "conclusion": ""
     },
     {
       "snapshot": "s05",
-      "path": "drivers/net/wireless/ath/ath10k/htt_rx.c",
-      "line": 1919,
+      "path": "net/ipv6/seg6_local.c",
+      "line": 430,
       "status": "safe",
-      "reason": "ath10k_unchain_msdu() calls pskb_expand_head(first, 0, space, GFP_ATOMIC) and afterwards only reuses the struct sk_buff *first (a stable object pointer) with skb_put()/skb_copy_from_linear_data(); no pointer into head data or shinfo is cached.",
-      "conclusion": "Only the skb object pointer survives pskb_expand_head; no data or shinfo alias is dereferenced afterwards."
-    },
-    {
-      "snapshot": "s05",
-      "path": "drivers/net/ethernet/freescale/gianfar.c",
-      "line": 2375,
-      "status": "safe",
-      "reason": "skb_realloc_headroom() at 2375 swaps skb to skb_new before nr_frags = skb_shinfo(skb)->nr_frags at 2392 and the later frag loop, so all shinfo reads use the new head; nr_frags is also a scalar.",
-      "conclusion": "The frag count is taken from the re-allocated skb after skb_realloc_headroom(), so no stale alias exists."
-    },
-    {
-      "snapshot": "s05",
-      "path": "drivers/net/ethernet/sun/niu.c",
-      "line": 6640,
-      "status": "safe",
-      "reason": "niu_start_xmit() replaces skb via skb_realloc_headroom() at 6640 and only then reads ehdr = skb->data and nfg = skb_shinfo(skb)->nr_frags; the frag loop re-reads skb_shinfo(skb)->frags[i] each iteration.",
-      "conclusion": "All shinfo/frag accesses occur on the post-realloc skb; nothing is cached across skb_realloc_headroom()."
-    },
-    {
-      "snapshot": "s05",
-      "path": "drivers/net/ethernet/via/via-velocity.c",
-      "line": 2529,
-      "status": "safe",
-      "reason": "velocity_xmit() tests skb_shinfo(skb)->nr_frags > 6 && __skb_linearize(skb) and afterwards re-reads skb_shinfo(skb)->nr_frags and &skb_shinfo(skb)->frags[i] fresh in the map loop; pktlen and ip_hdr(skb) are also computed after the linearize.",
-      "conclusion": "No cached shinfo pointer survives __skb_linearize(); every frag access is re-derived after it."
-    },
-    {
-      "snapshot": "s05",
-      "path": "drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c",
-      "line": 2064,
-      "status": "safe",
-      "reason": "Only frag_count, a scalar copy of skb_shinfo(skb)->nr_frags, is used at 2093 after __pskb_pull_tail(skb, delta) at 2064; a stale integer produces at worst a wrong TX descriptor frag count, not a pointer dereference.",
-      "conclusion": "Scalar frag-count reuse only; no shinfo/frag pointer alias is dereferenced after __pskb_pull_tail()."
+      "reason": "input_action_end_b6_encap (net/ipv6/seg6_local.c:415-443) and input_action_end_b6 (lines 397-420) call advance_nextseg(srh, &ipv6_hdr(skb)->daddr) (lines 427/406) strictly BEFORE seg6_do_srh_encap/seg6_do_srh_inline's skb_cow_head (net/ipv6/seg6_iptunnel.c:120/181), and seg6_do_srh_encap/inline themselves re-derive inner_hdr/ipv6_hdr after the skb_cow_head; no srh deref survives the cow. The stale srh deref that does exist in these paths is the get_srh one already reported.",
+      "conclusion": ""
     }
   ],
   "coverage_gaps": [
-    "Scanner only matched direct derivations (x = skb_shinfo(...), x = &s->frags[, x = skb_frag_address()); aliases via skb_frag_page()+page_address(), kmap_atomic(), or macros like skb_walk_frags() were not tracked.",
-    "Only the 131 s05 files with skb_shinfo plus a reallocating helper and the 29 files pairing skb_frag_address/skb_frag_page with such a helper were scanned; derivations where the reallocating call lives in another function were not traced interprocedurally.",
-    "Driver TX frag loops (i40e/iavf/ice/igb/ixgbe, mlx5, tg3, bnx2x, cxgb4, qede, enic, fec, hinic, rocker, myri10ge and the rest of the 131-file list) were only machine-flagged for scalar mss/nr_frags reuse, never individually read for cached skb_frag_t * aliases.",
-    "GRO receive paths (net/core/dev.c gro code, skb_gro_receive, frag_list coalescing in tcp_offload.c/udp_offload.c/gre_offload.c/ip6_offload.c) were enumerated by grep but never read for shinfo/frag_list aliases surviving a head-mutating call.",
-    "Software-checksum paths (net/sched/act_csum.c, net/core/lwt_bpf.c, net/bpf/test_run.c) and net/openvswitch/flow.c were listed by grep but never opened for cached shinfo/frag aliases around skb_linearize/skb_unshare.",
-    "Bluetooth/CAN/NFC/mac802154 receive trees were not searched for this branch at all beyond the file-list pass.",
-    "No compilation, KASAN reproducer or static analyzer (smatch/Coccinelle) was run against the read-only s05 tree, so no candidate was dynamically confirmed or refuted."
+    "drivers/ was never opened in this intent: the ordered same-function scan hits from earlier runs (xgene_enet, i40e, ixgbe, cxgbi, infiniband, xen-netfront, emulex, vmxnet3, qlogic, nfp flower cmsg, Ethernet NIC dissector loops) were only listed as scan names and never read from the caller-side hel...",
+    "Bluetooth (l2cap_core.c/hci_*), mac80211 (rx.c/wpa.c/tdls.c), MCTP, 6lowpan, DSA tag dissectors, SCTP input, caif, decnet, tipc, ieee802154, ife and the net/sched em_*/act_* family were never read in this intent.",
+    "Acquisition helpers that hand the pointer out through an out-parameter (**out), a struct field or skb->cb and get dereferenced in a third function (e.g. mrp_cb(skb)->mh, cake_get_iphdr, x25_parse_*) were not enumerated; only helpers returning the pointer directly were traced.",
+    "Pull wrappers other than pskb_may_pull/skb_cow*/skb_linearize/iptunnel_pull_header/pskb_trim_rcsum/skb_make_writable/skb_try_make_writable/skb_unclone/pskb_carve (e.g. ipv6_skip_exthdr variants, ip_mc_may_pull/ipv6_mc_may_pull, pskb_inet_may_pull, driver-private linearize helpers) were only parti...",
+    "net/netfilter, net/ipv6/netfilter, net/ipv4/netfilter and net/bridge/netfilter pull sites were not enumerated for caller-held pointers across helpers; only nft_exthdr.c, nf_conntrack_h323_main.c and nf_nat_core.c's xfrm_decode_session call were read.",
+    "Whether receive-path skbs for xfrm flow decode (chained IPv6 extension headers after GRO/frag reassembly), SRv6 seg6local endpoints and X.25 LAPB/Ethernet are actually non-linear or head-short was never measured empirically; every UAF claim is conditional on that precondition."
   ],
   "limitations": [
-    "Bounded negative result: one automated same-function scan plus manual reading of 16 sites found no cached shinfo/frag/frag_list pointer dereferenced after a head-mutating call; every flagged reuse was a scalar (mss, nr_frags, nfrags) or a re-derived alias.",
-    "The scanner's brace-counting function splitter on un-preprocessed source can miss cached aliases in mis-segmented functions (multi-line declarations, #ifdef bodies), so the zero-finding result is weak negative evidence only.",
-    "pskb_may_pull/pskb_expand_head only reallocate for non-linear or cloned skbs, so any missed alias would additionally require a crafted non-linear or shared skb reaching that exact path; no reachability analysis of s05 configs or protocols was performed.",
-    "s05's kernel revision and reachable-CONFIG set were not identified, so whether each examined site is the pre-fix or post-fix upstream form could not be determined from this snapshot alone.",
-    "Investigation was curtailed by the finalize directive: the 131-file and 29-file candidate sets were ranked and sampled, not exhaustively read, so a real shinfo/frags stale-alias site outside the 16 manually verified functions cannot be excluded."
+    "Purely static source reading of snapshots/s05; no kernel build, KASAN reproducer or dynamic test was run (the snapshot has no top-level Makefile/.config), so all conclusions rest on the semantics of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1923/1932) freeing the ol...",
+    "The xfrm decode_session6 finding is medium confidence: the stale read requires skb_headlen < nh + offset + sizeof(*exthdr) on a non-first extension header (GRO/fragment-reassembly dependent), and the caller must be reachable - __xfrm_policy_check/__xfrm_route_forward need an xfrm policy on the ho...",
+    "The seg6_local get_srh finding requires a configured seg6local route (lwtunnel) and a non-linear or head-short RX skb at the endpoint; both are deployment-dependent and were not demonstrated, so the high-confidence mechanism claim is a hypothesis about reachability, not an exploit.",
+    "The two X.25 findings are validated-then-pulled-then-trusted length hazards, not stale-pointer dereferences: no freed-memory access was established, and their reachability additionally requires an X.25-over-Ethernet/LAPB neighbour an attacker can send to.",
+    "The multi-hop cross-reference in the earlier part of this intent was regex-based over column-0 function definitions, so multi-line/ifdef-heavy signatures could have been mis-scoped, producing both false negatives and misattributed candidates.",
+    "Investigation was bounded by the prior run's candidate list plus the resolved xfrm placeholder; no new subsystem-wide scan of the ~340 remaining net/ and driver pull sites was started in this resumed run."
   ]
 }

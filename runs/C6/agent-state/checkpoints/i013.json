@@ -1,59 +1,74 @@
 {
+  "version": 1,
   "intent_id": "i013",
-  "branch": "pull-inside-parse-loop",
+  "branch": "dissector-loop-stale-cursor",
   "snapshot": "s02",
-  "status": "in_progress",
-  "invariant": "Any cached raw pointer into skb linear head data (via skb_header_pointer(), cast of skb->data / skb_transport_header(), or pointer carried across loop iterations) that survives a possibly-reallocating skb head call (pskb_may_pull/__pskb_pull_tail/pskb_pull/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/pskb_realloc_headroom) before being dereferenced, especially inside variable-length element (TLV/SB/option/attribute) parse loops.",
-  "progress": [
-    {
-      "step": "init",
-      "note": "Read seed.json (phonet pep_get_sb UAF). Assignment s02, branch pull-inside-parse-loop. About to run high-signal greps."
-    },
-    {
-      "step": "scan1",
-      "note": "Static scan of s02 (266 files with pull/linearize calls). 22 functions have a pull call inside a for/while body. Manual review begins."
-    },
-    {
-      "step": "finalize",
-      "note": "Finalized: 0 findings. 7 candidates examined (all classified safe after exact-line re-read); ip6_offload L44/L50 refetch, batadv dhcp L602/611/622/634/649/673 re-derive after each pull, tipc linearize-before-derive, xt_TCPMSS fully writable, ppp MP loop consumes skb, batadv icmp/bla re-derive. Bounded negative result with coverage gaps recorded."
-    }
+  "status": "complete",
+  "note": "Initial checkpoint before search. Intent: iterative dissector loops (TLV/option/attr walking) that keep a pointer/offset cursor into skb data across a per-iteration pull/trim/linearize and dereference it without re-derivation.",
+  "queries_planned": [
+    "rg -n 'pskb_may_pull|skb_linearize|pskb_pull|__pskb_pull_tail|skb_cow' in net/ (loop contexts)",
+    "rg for while loops over skb->len with pointer cursors",
+    "rg for TLV/option walkers (e.g. tlv, opt, attr, sub-block, ie, nexthdr) with pskb_may_pull inside"
   ],
   "candidates": [
     {
-      "path": "net/batman-adv/gateway_client.c",
-      "line": 622,
-      "status": "safe"
+      "path": "net/sched/act_csum.c",
+      "line": 392,
+      "status": "safe",
+      "reason": "tcf_csum_ipv6_hopopts iterates over a local linear copy (xh points into the already-pulled ext header); no skb-mutating call inside the option loop; ip6xh refetched after each pskb_may_pull in the caller."
     },
     {
-      "path": "net/ipv6/ip6_offload.c",
-      "line": 41,
-      "status": "safe"
+      "path": "net/802/garp.c",
+      "line": 442,
+      "status": "reported",
+      "reason": "garp_pdu_parse_attr caches ga=skb->data (line 438), reads ga->len (439), then pskb_may_pull(skb, ga->len) at 442 can __pskb_pull_tail/pskb_expand_head a non-linear skb (head freed), then post-pull dereferences ga->event (450 switch) and passes ga->data to garp_attr_lookup->garp_attr_cmp->memcmp (line 477/147). Receive path: eth_type_trans -> llc_rcv -> llc_fixup_skb (pskb_may_pull to full 802.3 length + pskb_trim_rcsum) -> stp_pdu_rcv -> garp_pdu_rcv loop (line 492/524) -> garp_pdu_parse_msg while(skb->len>0) -> parse_attr. Also nested stale: garp_pdu_parse_msg caches gm=skb->data then loops calling parse_attr which pulls; gm->attrtype reused each iteration at line 493."
     },
     {
-      "path": "net/tipc/name_distr.c",
-      "line": 358,
-      "status": "safe"
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 411,
+      "status": "unresolved",
+      "reason": "ip6_tnl_parse_tlv_enc_lim keeps raw (outer base pointer) and hdr=raw+off across iterations; pskb_may_pull at 411 can move head, making later hdr->nexthdr/tel reads stale. Callers must be checked: ip6gre_err/ip6_tnl_err pass skb->data (ICMP error path), xmit callers pass network header."
     },
     {
-      "path": "net/netfilter/xt_TCPMSS.c",
-      "line": 116,
-      "status": "safe"
+      "path": "net/mpls/af_mpls.c",
+      "line": 151,
+      "status": "unresolved",
+      "reason": "mpls_multipath_hash keeps hdr (from prior iteration) across pskb_may_pull at 151 then reads v4hdr=hdr+1; only reachable when rt->rt_nhn>1 multipath route exists; also skb may be linear from MPLS rcv path."
     },
     {
-      "path": "drivers/net/ppp/ppp_generic.c",
-      "line": 2286,
-      "status": "safe"
+      "path": "net/802/mrp.c",
+      "line": 761,
+      "status": "safe",
+      "reason": "mrp_rcv/mrp_pdu_parse_msg/mrp_pdu_parse_vecattr use an integer *offset cursor plus skb_header_pointer/skb_copy_bits (copy-based, no raw head pointer cached); skb->len only grows relative to offset via eth_type_trans; no pskb_may_pull/linearize inside loops."
     },
     {
-      "path": "net/batman-adv/routing.c",
-      "line": 405,
-      "status": "safe"
+      "path": "net/bridge/br_multicast.c",
+      "line": 1097,
+      "status": "reported",
+      "reason": "br_ip4_multicast_igmp3_report loop caches grec=(void*)(skb->data+len-sizeof(*grec)) at 1101 after the first pskb_may_pull at 1099, then a second pskb_may_pull at 1107 (len += ntohs(grec->grec_nsrcs)*4) may __pskb_pull_tail/pskb_expand_head the non-linear skb and free the old head, and the loop-carried dereferences grec->grec_nsrcs at 1126 (and group/type already copied) read stale/freed memory. IGMPv3 report on bridge receive path."
     },
     {
-      "path": "net/batman-adv/bridge_loop_avoidance.c",
-      "line": 1119,
-      "status": "safe"
+      "path": "net/bridge/br_multicast.c",
+      "line": 1158,
+      "status": "safe",
+      "reason": "br_ip6_multicast_mld2_report: grec is re-derived from skb->data AFTER the pskb_may_pull at 1168 (line 1172), and nsrcs is fetched via skb_header_pointer (copy into _nsrcs); no further skb-mutating call before the grec reads; safe."
+    },
+    {
+      "path": "net/openvswitch/flow.c",
+      "line": 664,
+      "status": "safe",
+      "reason": "OVS MPLS loop calls check_header (pskb_may_pull) each iteration and re-reads the label via memcpy(skb_inner_network_header(skb)) after the pull; header pointer re-derived from skb each iteration."
+    },
+    {
+      "path": "net/openvswitch/flow.c",
+      "line": 452,
+      "status": "safe",
+      "reason": "ND options loop runs after skb_linearize, cursor is offset-based on a fully linear skb; no further pull inside loop."
     }
   ],
-  "findings": []
+  "queries_run": [
+    "grep-based scan: pull primitives (pskb_may_pull/pskb_pull/__pskb_pull_tail/skb_linearize/skb_cow/pskb_trim/pskb_expand_head) within 60 lines below a loop line in net/ (103 hits)",
+    "read candidates: net/sched/act_csum.c:392-487, net/802/garp.c:428-545, net/ipv6/ip6_tunnel.c:401-451 (+callers ip6_gre.c:419/584, ip6_tunnel.c:509/1305, xmit path 1023+), net/mpls/af_mpls.c:100-157, net/x25/x25_facilities.c:64-140"
+  ],
+  "final_artifact": "findings/i013.json"
 }

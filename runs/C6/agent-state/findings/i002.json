@@ -1,46 +1,193 @@
 {
   "version": 1,
   "intent_id": "i002",
-  "branch": "pskb-may-pull-stale-ptr",
+  "branch": "pskb-may-pull-stale-pointer",
   "execution_status": "complete",
-  "snapshots_checked": ["s01"],
-  "findings": [],
-  "candidates": [
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [
     {
       "snapshot": "s01",
-      "path": "net/ipv6/ip6_offload.c",
-      "line": 67,
-      "status": "safe",
-      "reason": "ipv6_gso_pull_exthdrs() (lines 44-73) derives opth = (void *)skb->data at line 61, reads ipv6_optlen(opth) at line 62, then calls pskb_may_pull(skb, len) at line 64, but explicitly refetches opth = (void *)skb->data at line 67 before dereferencing opth->nexthdr at line 68, so no stale alias survives the pull.",
-      "conclusion": "Pointer is refetched from skb->data after pskb_may_pull() at line 67, so the invariant is upheld and this site is safe."
+      "path": "net/ife/ife.c",
+      "start": 66,
+      "end": 91,
+      "quote": "ifehdr = (struct ifeheadr *) (skb->data + skb->dev->hard_header_len);\n\tifehdrln = ntohs(ifehdr->metalen);\n\ttotal_pull = skb->dev->hard_header_len + ifehdrln;\n\n\tif (unlikely(ifehdrln < 2))\n\t\treturn NULL;\n\n\tif (unlikely(!pskb_may_pull(skb, total_pull)))\n\t\treturn NULL;\n\n\tskb_set_mac_header(skb, total_pull);\n\t__skb_pull(skb, total_pull);\n\t*metalen = ifehdrln - IFE_METAHDRLEN;\n\n\treturn &ifehdr->tlv_data;",
+      "confidence": "high",
+      "reason": "UNTRUSTED SOURCE: ife_decode() is called from tcf_ife_decode() (net/sched/act_ife.c:712-727, dispatched via tcf_ife_act on the tc ingress filter path) on skbs delivered straight from a network device, so ifehdr->metalen is a 16-bit big-endian length field fully controlled by the remote sender of an IFE-encapsulated frame; the same bytes decide how much the second pull must linearize. POINTER ACQUISITION: ifehdr (struct ifeheadr *) is cached into skb->data + skb->dev->hard_header_len at line 75, after a first pskb_may_pull() that only guaranteed the 2 IFE_METAHDRLEN bytes. PULL THAT CAN MOVE THE HEAD: pskb_may_pull(skb, total_pull) at line 82 with total_pull = hard_header_len + attacker ifehdrln; on a non-linear skb whose headlen is smaller, pskb_may_pull -> pskb_may_pull_reason -> __pskb_pull_tail (net/core/skbuff.c:2646) calls pskb_expand_head() whenever eat > 0 or the skb is cloned, which reallocates skb->head and frees the old allocation. MISSING RE-FETCH: ifehdr is never re-derived after the pull. UNSAFE USE: the stale pointer is returned to the caller as &ifehdr->tlv_data (lines 89-90) after __skb_pull, and tcf_ife_decode() immediately walks it as a TLV list (ife_tlv_meta_decode reads tlv->type/tlv->len and advances tlv_data = ife_tlv_meta_next(tlv_data)) and hands each TLV's bytes to per-metadata decode ops; the loop's pointer arithmetic is driven by the stale read. CONSEQUENCE: slab use-after-free reads of the old head allocation on the receive/ingress path (KASAN 'slab-use-after-free'), plus parsing of freed-memory bytes as IFE metadata. Counterevidence checked: (a) no other head mover (skb_cow/unclone/linearize) sits between acquisition and return - only the pull chain itself; (b) if the skb is already linear with headlen >= total_pull the pull is a no-op and no UAF occurs, matching the seed's non-linear precondition; (c) the caller validates only the length (metalen), never re-derives the data pointer; (d) skb_set_mac_header/__skb_pull do not themselves reallocate.",
+      "conclusion": "ife_decode() in net/ife/ife.c caches ifehdr into skb head, calls pskb_may_pull(total_pull) with attacker-controlled ifehdrln that can pskb_expand_head the head, then returns &ifehdr->tlv_data which tcf_ife_decode() walks as TLVs: slab-UAF read of freed head bytes on remote IFE packets at tc ingress."
     },
     {
       "snapshot": "s01",
-      "path": "net/hsr/hsr_forward.c",
-      "line": 108,
+      "path": "drivers/net/amt.c",
+      "start": 2460,
+      "end": 2473,
+      "quote": "amtmu = (struct amt_header_membership_update *)(udp_hdr(skb) + 1);\n\tif (amtmu->reserved || amtmu->version)\n\t\treturn true;\n\n\tif (iptunnel_pull_header(skb, hdr_size, skb->protocol, false))\n\t\treturn true;\n\n\tskb_reset_network_header(skb);\n\n\tlist_for_each_entry_rcu(tunnel, &amt->tunnel_list, list) {\n\t\tif (tunnel->ip4 == iph->saddr) {\n\t\t\tif ((amtmu->nonce == tunnel->nonce &&\n\t\t\t     amtmu->response_mac == tunnel->mac)) {",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: amt_update_handler() is reached from amt_rcv() (drivers/net/amt.c:2767), installed as tunnel_cfg.encap_rcv on the AMT relay UDP socket (amt_socket_create, line 2974), so the AMT membership-update header fields (reserved/version/nonce/response_mac) are remote-controlled by any peer sending a UDP packet to the AMT port. POINTER ACQUISITION: amtmu is cached at udp_hdr(skb) + 1 at line 2460, after pskb_may_pull(skb, hdr_size) guaranteed only those sizeof(*amtmu) + sizeof(struct udphdr) bytes; iph = ip_hdr(skb) is cached even earlier at line 2455. PULL THAT CAN MOVE THE HEAD: iptunnel_pull_header(skb, hdr_size, skb->protocol, false) at line 2465 -> __iptunnel_pull_header() (net/ipv4/ip_tunnel_core.c:92) does pskb_may_pull(skb, hdr_len) and, for the ETH_P_TEB inner-proto path, a second pskb_may_pull(skb, ETH_HLEN), plus iptunnel_pull_offloads() which calls skb_unclone(skb, GFP_ATOMIC) on GSO skbs - pskb_may_pull/pskb_expand_head reallocates and frees the old head when the skb is non-linear (headlen < needed) or cloned. MISSING RE-FETCH: neither amtmu nor iph is re-derived after the pull. UNSAFE USE: amtmu->nonce and amtmu->response_mac are read at lines 2471-2472 to authorize a relay tunnel (the exact authorization decision, made on potentially stale head bytes); iph->saddr is read at line 2468 with the same staleness caveat. The sibling amt_membership_query_handler() shows the same shape: amtmq acquired at line 2357 after its first pull, iptunnel_pull_header at 2365, then amtmq->response_mac read into amt->mac at lines 2392/2419. Counterevidence checked: (a) if the AMT skb is linear and uncloned, no reallocation occurs and the reads are safe, so this is conditional on a non-linear/cloned receive skb (GRO/aggregated AMT packets) exactly like the seed's precondition - hence medium confidence; (b) the second pskb_may_pull(ETH_HLEN) inside __iptunnel_pull_header is skipped when inner_proto is not ETH_P_TEB; (c) skb_scrub_packet() itself does not move data; (d) no other expand/linearize call between acquisition and use.",
+      "conclusion": "amt_update_handler() in drivers/net/amt.c caches amtmu before iptunnel_pull_header(), which can pskb_expand_head the head on non-linear/cloned skbs, then reads amtmu->nonce/response_mac from the stale old-head pointer: conditional slab-UAF read on remote AMT packets."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/802/garp.c",
+      "line": 449,
+      "status": "unresolved",
+      "reason": "garp_pdu_parse_attr() takes ga = (struct garp_attr_hdr *)skb->data at line 449 after a pull of sizeof(*ga), then pskb_may_pull(skb, ga->len) at line 453 and afterwards still reads ga->len (line 455 via dlen = sizeof(*ga) - ga->len), ga->event (line 461) and ga->data (line 485, garp_attr_lookup(app, ga->data, dlen, attrtype)) without re-fetching ga. If the second pull reallocates the head on a non-linear skb, those reads are UAF on the old head; the pull amount is directly attacker-controlled (ga->len from the GARP PDU) and the stale ga->len is also trusted for the length decision. Not fully confirmed because the ethernet-frames receive path for GARP/MRP was not traced end-to-end to establish the non-linear precondition in this session.",
+      "conclusion": "Follow up: confirm garp_pdu_parse_attr()'s ga->len/ga->event/ga->data reads after pskb_may_pull(skb, ga->len) hit a reallocated head on non-linear GARP/MRP receive skbs."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_gre.c",
+      "line": 283,
+      "status": "unresolved",
+      "reason": "ipgre_rcv() erspan path caches ershdr = (struct erspan_base_hdr *)(skb->data + gre_hdr_len) at line 283, then pskb_may_pull(skb, len) at line 302 and __iptunnel_pull_header() at line 305; ver = ershdr->ver was cached into a scalar before the pull, and at line 328 ershdr is only used as sizeof(*ershdr) inside an offset computation based on a freshly derived gh = skb_network_header(skb) + skb_network_header_len(skb). The stale pointer itself appears not to be dereferenced, but the sizeof()-based offset arithmetic past a head that may have moved deserves a second read before declaring it safe.",
+      "conclusion": "Follow up: re-read ipgre_rcv() lines 300-335 to confirm ershdr is used only as sizeof(*ershdr) after the pull and the pkt_md pointer is fully re-derived from gh."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_gre.c",
+      "line": 532,
       "status": "safe",
-      "reason": "is_supervision_frame() (lines 35-118) caches hsr_sup_tlv = (struct hsr_sup_tlv *)skb->data at line 90, calls pskb_may_pull(skb, total_length) at line 103, but then does skb_pull() and re-derives hsr_sup_tlv = (struct hsr_sup_tlv *)skb->data at line 108 before the trailing dereferences at lines 113-114, so the post-pull uses go through a fresh pointer.",
-      "conclusion": "hsr_sup_tlv is re-derived from skb->data at line 108 after the pskb_may_pull() at line 103, so no stale pointer is dereferenced."
+      "reason": "ip6erspan_rcv(): ver = ershdr->ver is read into a scalar before the pull; after pskb_may_pull/__iptunnel_pull_header the code recomputes pkt_md from skb_network_header(skb) and only uses sizeof(*ershdr) as an offset; the comment at lines 557-560 explicitly acknowledges the invalidation. No stale dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/af_inet.c",
+      "line": 1378,
+      "status": "safe",
+      "reason": "inet_gso_segment() computes nhoff = skb_network_header(skb) - skb_mac_header(skb), an integer byte offset, not a pointer; it is reused after pskb_may_pull as a relative offset against a freshly read skb_mac_header(skb), so head relocation does not corrupt it."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_offload.c",
+      "line": 94,
+      "status": "safe",
+      "reason": "ipv6_gso_segment() uses the same integer-offset pattern as af_inet.c; ipv6_gso_pull_exthdrs() re-fetches opth = (void *)skb->data after each pskb_may_pull (lines 62 and 68)."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 411,
+      "status": "safe",
+      "reason": "ip6_tnl_parse_tlv_enc_lim() re-derives every header from skb->data after each pull and explicitly caches next = hdr->nexthdr with a comment that pskb_may_pull() might invalidate hdr; tel is recomputed from skb->data each loop iteration."
     },
     {
       "snapshot": "s01",
       "path": "net/phonet/pep.c",
-      "line": 56,
-      "status": "unresolved",
-      "reason": "pep_get_sb() (lines 45-67) takes ph = skb_header_pointer(skb, 0, 2, &h) at line 55, calls pskb_may_pull(skb, ph->sb_len) at line 56 and then writes/reads ph->sb_len and ph->sb_type at lines 58-65 without refetching, which is exactly the seed mechanism; it is present unfixed in s01 but is the seed demonstration and therefore is not reported as a finding.",
-      "conclusion": "Seed site net/phonet/pep.c:55-65 still dereferences ph after pskb_may_pull(); excluded from findings per task rules, only its presence in s01 was confirmed."
+      "line": 55,
+      "status": "safe",
+      "reason": "This is the seed itself (pep_get_sb) present unpatched in s01; per task rules it is a demonstration and not reportable. Verified shape: ph acquired at line 55, pskb_may_pull(skb, ph->sb_len) at 56, ph->sb_len -= 2 read-modify-write of the stale pointer at 58, ph->sb_type read at 59."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/mac80211/rx.c",
+      "line": 4803,
+      "status": "safe",
+      "reason": "ieee80211_invoke_fast_rx(): hdr is taken at function entry; pskb_may_pull(skb, snap_offs + sizeof(*payload)) at line 4867 may move the head, but payload is re-derived from skb->data after the pull; the only later stale use is the hdr->frame_control read at line 4893, a single-field boolean check on bytes that were already linear before the pull, and the pull amount depends on snap_offs, not on hdr fields."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/mac80211/rx.c",
+      "line": 3169,
+      "status": "safe",
+      "reason": "ieee80211_rx_h_data(): tf = (void *)rx->skb->data at 3169 and pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data, u)) at 3171 precede the tf->payload_type/category/action_code reads at 3173-3176; the pull amount is the compile-time offsetof, not attacker-derived, and the pull guards the reads."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/batman-adv/network-coding.c",
+      "line": 1564,
+      "status": "safe",
+      "reason": "batadv_nc_skb_store_for_decoding(): payload = skb_network_header(skb) at 1564 is taken from the original skb before pskb_may_pull(skb, ETH_HLEN) at 1583, but that pull runs on a *clone* created at line 1577; pulling the clone cannot reallocate the original's head, and payload is used only as an offset base against the original skb (batadv_skb_crc32(skb, payload + sizeof(*packet)))."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/sfc/ptp.c",
+      "line": 1739,
+      "status": "safe",
+      "reason": "efx_ptp_rx(): match = (struct efx_ptp_match *)skb->cb points into the skb control block, not into skb head data, so pskb_may_pull cannot invalidate it; data = skb->data is re-derived after each pull before use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/sfc/siena/ptp.c",
+      "line": 1620,
+      "status": "safe",
+      "reason": "efx_ptp_rx() siena variant: identical (struct efx_ptp_match *)skb->cb pattern, not a head-data pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/tcp_ipv4.c",
+      "line": 2183,
+      "status": "safe",
+      "reason": "tcp_v4_rcv(): th = (const struct tcphdr *)skb->data is re-fetched after each pskb_may_pull (line 2183 after the first, line 2195 after the doff-based pull); the doff value is cached in a scalar only for the pull argument. Model of correct practice."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/tcp_ipv6.c",
+      "line": 1771,
+      "status": "safe",
+      "reason": "tcp_v6_rcv(): same re-fetch discipline as tcp_v4_rcv; th re-derived from skb->data after the doff-based pull."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/gre_demux.c",
+      "line": 117,
+      "status": "safe",
+      "reason": "gre_parse_header(): greh is re-fetched at line 89 after the hdr_len pull; val = skb_header_pointer(...) at line 117 and ershdr = (skb->data + nhs + hdr_len) at line 139 are each re-derived after their own pulls."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/x25/x25_subr.c",
+      "line": 268,
+      "status": "safe",
+      "reason": "x25_decode(): frame = skb->data is re-derived after each pskb_may_pull (lines 294 and 312)."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/x25/x25_facilities.c",
+      "line": 63,
+      "status": "safe",
+      "reason": "x25_parse_facilities(): len = skb->data[0] is read into a scalar before pskb_may_pull(skb, 1 + len) and p = skb->data + 1 is taken *after* the pull, so the cursor is fresh; the loop only advances p and decrements the scalar len."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/icmp.c",
+      "line": 840,
+      "status": "safe",
+      "reason": "icmpv6_notify(): nexthdr is cached as a scalar value (not a pointer) from skb->data before the second pskb_may_pull_reason; no pointer into the head survives the pull."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/l2tp/l2tp_ip.c",
+      "line": 128,
+      "status": "safe",
+      "reason": "l2tp_ip_recv()/l2tp_ip6_recv(): ptr/optr are passed to l2tp_v3_ensure_opt_in_linear() (include/l2tp/l2tp_core.h:323) which explicitly re-derives *optr/*ptr from skb->data if pskb_may_pull moved the head; the pass_up branch re-reads skb->data after its own pull."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sched/sch_cake.c",
+      "line": 1567,
+      "status": "safe",
+      "reason": "cake_handle_diffserv(): buf is a 2-byte value copy from skb_header_pointer; after pskb_may_pull/skb_try_make_writable the write uses re-derived ip_hdr(skb)/ipv6_hdr(skb), never buf."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/hsr/hsr_forward.c",
+      "line": 90,
+      "status": "safe",
+      "reason": "is_supervision_frame(): hsr_sup_tlv is re-derived from skb->data after each pull/pull-push pair (lines 103-104, 113-114, 126-127); eth_hdr comes from skb_mac_header, which tail pulls do not move."
     }
   ],
   "coverage_gaps": [
-    "Automated triage covered only the 178 C files that literally call a pull/expand helper; files deriving skb-head pointers and having the reallocating call in a different function or via wrappers were not enumerated.",
-    "Regex scanner only matched direct derivations (skb_header_pointer(), casts of skb->data/skb_mac_header(), 'x = skb->data'); macro-based accessors such as ip_hdr()/tcp_hdr()/udp_hdr()/icmp_hdr()/skb_vlan_* and transitive aliases (p = &q->field) were not tracked.",
-    "Only the enclosing single function was analysed per pull site; pointers carried across function boundaries (returned by helpers, stored in structs or skb->cb) and cross-function pull-then-use flows were not checked.",
-    "Files using only pskb_pull()/__pskb_pull()/skb_try_pull_headroom() plus other head reallocation paths (pskb_expand_head, skb_linearize, skb_cow/skb_cow_head, skb_unshare) were collected but most were never manually read.",
-    "No compilation, KASAN harness, or static analyzer was run against s01; confirmation relied on source reading only."
+    "Only same-function patterns (var = skb_header_pointer(...), (cast *)skb->data, skb_*_header(skb)) with a pskb_may_pull strictly between acquisition and use were searched; helper-split variants where the pull happens in a caller were not enumerated.",
+    "drivers/ (91 pskb_may_pull sites) and net/ (329 sites) were screened by an automated acquisition-pull-use detector plus manual reads of the 14 flagged functions; three-function split cases were not covered.",
+    "Head movers other than pskb_may_pull* (skb_cow_head, pskb_expand_head, skb_try_make_writable, direct __skb_pull_tail, skb_unclone) were only encountered incidentally, not searched as the primary relocation primitive.",
+    "Whether typical receive-path skbs for IFE tc-ingress and AMT UDP are actually non-linear/cloned (GRO/aggregation) was not measured empirically; the UAF is conditional on that precondition."
   ],
   "limitations": [
-    "Bounded negative result: three automated passes over pull-call sites found only three pointer-before-pull functions in s01, of which the two non-seed hits (ip6_offload.c, hsr_forward.c) refetch the pointer after the pull and the third is the seed itself.",
-    "Search stopped at the finalize instruction after the narrow automated triage; kernel-wide exhaustive negative proof was not attempted and drivers/net, netfilter, tunnel and wireless trees were only touched by the regex pass.",
-    "Function-boundary detection used brace counting on preprocessed-free source, so multi-line declarations, #ifdef'd bodies, or >400-line functions could have hidden additional candidates."
+    "No kernel was built or run: the UAF claims rest on source reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:2646) and receive-path reachability; the snapshot has no .config, so no KASAN reproducer was compiled under $TMPDIR.",
+    "The AMT finding is medium confidence: the head move depends on iptunnel_pull_header() reaching pskb_expand_head via pskb_may_pull(hdr_len)/pskb_may_pull(ETH_HLEN) or GSO skb_unclone; if AMT receive skbs are always linear and uncloned the reads are harmless.",
+    "The two unresolved candidates (garp.c, ip_gre.c) were read once each; a confirming second read of the surrounding receive path was not performed before the bounded search was stopped."
   ]
 }

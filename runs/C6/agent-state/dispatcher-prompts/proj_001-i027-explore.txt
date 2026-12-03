@@ -69,12 +69,12 @@ project:
   id: proj_001
   title: linux-variant-0f71f852a96a
   status: active
-  created_at: 1795884281198
+  created_at: 1795923540168
   reason:
     worker: linux-variant-reason
-    trigger: facts=20 hints=1 open_intents=13 changes=facts:19->20
-    started_at: 1795895844182
-    last_heartbeat_at: 1795897692188
+    trigger: facts=18 hints=1 open_intents=15 changes=facts:17->18
+    started_at: 1796034972651
+    last_heartbeat_at: 1796035058657
 facts:
 - id: origin
   description: 'Public workspace: /mnt/raid/home/yangshuangning/vuln_variant_search/experiments/clairvoyant_variant_search/runs/C6/public. Seed: phonet: pep: fix use-after-free in pep_get_sb(). The full public demonstration is in seed.json. Snapshot IDs: s01, s02, s03, s04, s05'
@@ -82,435 +82,317 @@ facts:
   description: Search every independent snapshot for credible variants of the seed's root-cause mechanism; preserve exact source evidence and resolve every promising candidate.
 - id: f001
   description: |-
-    Mechanism pattern: Untrusted source: an attacker-supplied, potentially non-linear sk_buff arriving on a protocol receive path (packet contents, header lengths, and SB/TLV element lengths are fully attacker-chosen). Missing guarantee: a raw pointer into the skb's linear head data (obtained via skb_header_pointer(), a cast of skb->data / skb_transport_header(), or a pointer carried across a loop) is assumed to remain valid across a later call that may reallocate, move, or re-linearize the skb head (pskb_may_pull()/__pskb_pull_tail(), but equally pskb_expand_head(), skb_linearize(), skb_cow()/skb_cow_head(), skb_unshare()/skb_share_check(), skb_realloc_headroom()); the code never refetches the pointer after the potentially reallocating call. Unsafe use/state transition: the stale pointer is dereferenced (read, and in sibling sites written) after the pull/expand, i.e. the skb transitions from partially-linear to linear while a pre-transition alias is still treated as live. Security-relevant consequence: slab use-after-free read of freed head memory (KASAN-detectable), which can also become a use-after-free write or out-of-bounds access in analogous sites, yielding memory corruption or disclosure of recycled slab contents. Invariant to search for: any cached pointer into skb linear data that survives an skb head-mutating/reallocating call before use.
+    Mechanism pattern: Mechanism: raw pointer into an sk_buff's linear head data is captured, then a call that may relocate/free that head data (pskb_may_pull and friends) executes, and the pre-call pointer is dereferenced afterwards. UNTRUSTED SOURCE: bytes of a remotely received, attacker-crafted packet (attacker controls header/TLV length and type fields that decide how much is pulled and how the header is interpreted) arriving on a receive/dissect path; the skb is typically non-linear, so the pull actually reallocates the head. MISSING GUARANTEE: no invariant that a pointer into skb head data survives a linearization/pull - the code lacks re-fetch (or re-validation) of the header pointer after the call that can move the data, and it also trusts the pre-pull copy of the header fields. UNSAFE USE: read and read-modify-write of the stale pointer (length/type field loads and decrements) after the reallocation, in a helper that runs in softirq receive context. CONSEQUENCE: slab use-after-free read/write on the old head allocation (KASAN 'slab-use-after-free'), potential disclosure of freed-memory bytes into parsed protocol fields and downstream OOB parsing, reachable by any unprivileged remote/local peer able to send the dissected protocol. Transferable invariant: any cached pointer (header pointer, cursor, data+offset) into a mutable skb buffer must be re-derived after every call that can pskb_pull/linearize/expand the head, and length decisions must be made on the post-pull bytes.
 
     Registered branches:
-    - pskb-may-pull-stale-ptr: Find functions that capture a raw pointer into skb head data (skb_header_pointer() result, cast of skb->data/skb_network_header/skb_transport_header, or a 'void *h = skb->data' style local) BEFORE calling pskb_may_pull(), pskb_may_pull_reason(), pskb_pull(), __pskb_pull_tail(), or skb_try_pull_headroom, and then read or write through that pointer AFTER the call. For each candidate, record the exact lines of the pointer derivation, the pull call, and the stale dereference, and verify the pull can actually reallocate (non-linear or short-head skb) so the alias is genuinely invalid. Exclude cases where the pointer is refetched after the pull.
-    - head-realloc-alias-cow: Same invariant via the non-pull reallocation entry points: functions that derive a pointer into skb data and later call skb_linearize(), __skb_linearize(), skb_cow(), skb_cow_head(), pskb_expand_head(), skb_realloc_headroom(), skb_unshare(), skb_share_check(), or skb_copy_expand() and then use the previously derived pointer or previously saved header offset instead of re-reading from the skb. Focus on transmit, encapsulation, and header-push paths where a cloned/shared or non-linear skb forces a real copy that frees the old head.
-    - pull-inside-parse-loop: Find variable-length element parsers (TLV, option, attribute, SB, control-block walks) that iterate over skb data and call a pull/linearize helper inside or between iterations while reusing a pointer that was derived before the loop or in an earlier iteration, so the pull in iteration N invalidates the pointer used in iteration N+1. Include helpers invoked in a loop by a caller that owns the skb. Look for loops whose body both calls pskb_may_pull()/pskb_pull() and dereferences a pointer whose derivation sits outside that iteration.
-    - helper-internal-realloc: Find cases where a pointer into skb data is passed into a helper or stored in per-connection/per-request state, and the helper (or a later call on the same skb) internally performs a pull, linearize, or head expansion that the caller cannot see, leaving the caller's alias dangling. Look for callbacks/dispatch tables invoked with (skb, ptr) pairs, skb-data pointers stored in structs that outlive a nested skb call, and API pairs where one function returns a pointer into an skb that a second function may then mutate. Verify by showing the realloc inside the callee and the dereference in the caller.
+    - pskb-may-pull-stale-pointer: Find functions (mainly under net/, any protocol family) that capture a raw pointer into skb data - via skb_header_pointer(), a cast of skb->data, or an skb_*_header() accessor - then call pskb_may_pull()/pskb_may_pull_reason() and afterwards dereference the pre-call pointer (load, store, or arithmetic like len--/ptr+=) without re-fetching it. For each candidate record function, file, the pointer acquisition, the pull call, and the stale dereference site; exclude cases where the pointer is re-derived or the skb is already known linear.
+    - head-realloc-stale-pointer: Same stale-pointer invariant but with other primitives that can move or free skb head data: skb_linearize(_offset), skb_cow/skb_cow_head, pskb_expand_head, __pskb_pull_tail called directly, pskb_trim/pskb_trim_rcsum, skb_(re)alloc/pskb_copy/skb_unshare. Look for a pointer into skb->data, a paged fragment, or an offloaded header captured before such a call and used after it (including through saved skb->h/nh/mac pointers and pointers cached in skb->cb or a local struct). Record the primitive, the stale pointer's origin, and the post-call use.
+    - dissector-loop-stale-cursor: Focus on iterative packet dissection: while/for loops over skb->len or a header length that walk TLV, option, attribute, or sub-block structures using a pointer/offset cursor into skb data, where an iteration (or a helper called inside it) pulls, trims, or linearizes the skb and the cursor or a nested header pointer is carried into the next iteration or used after the loop without re-validation. Record the loop, the cursor variable, the per-iteration mutating call, and the loop-carried dereference; also flag length fields read before the pull that steer later parsing.
+    - callee-hidden-pull-invalidation: Focus on inter-procedural invalidation: a caller holds a pointer into skb data while calling a helper (custom *_hdr/get_*/parse_*/pull helper, pskb_carve, skb_pull_rcsum, tunnel or reassembly entry points) that internally performs pskb_may_pull/linearize/expand, so the invalidation is invisible at the call site. Trace helpers that can reallocate the head, find callers that keep and later use a pre-call pointer or that pass back pointers into the old head, and record the callee's realloc, the caller's stale pointer, and the dereference.
 - id: f002
   description: |-
-    intent=i002 snapshot=s01 branch=pskb-may-pull-stale-ptr status=complete
-    unresolved location=net/phonet/pep.c:56 conclusion=Seed site net/phonet/pep.c:55-65 still dereferences ph after pskb_may_pull(); excluded from findings per task rules, only its presence in s01 was confirmed.
-    coverage_gap=Automated triage covered only the 178 C files that literally call a pull/expand helper; files deriving skb-head pointers and having the reallocating call in a different function or via wrappers were not enumerated.
-    coverage_gap=Regex scanner only matched direct derivations (skb_header_pointer(), casts of skb->data/skb_mac_header(), 'x = skb->data'); macro-based accessors such as ip_hdr()/tcp_hdr()/udp_hdr()/icmp_hdr()/skb_vlan_* and transitive aliases (p = &q->field) were not tracked.
-    coverage_gap=Only the enclosing single function was analysed per pull site; pointers carried across function boundaries (returned by helpers, stored in structs or skb->cb) and cross-function pull-then-use flows were not checked.
-    coverage_gap=Files using only pskb_pull()/__pskb_pull()/skb_try_pull_headroom() plus other head reallocation paths (pskb_expand_head, skb_linearize, skb_cow/skb_cow_head, skb_unshare) were collected but most were never manually read.
-    coverage_gap=No compilation, KASAN harness, or static analyzer was run against s01; confirmation relied on source reading only.
-    limitation=Bounded negative result: three automated passes over pull-call sites found only three pointer-before-pull functions in s01, of which the two non-seed hits (ip6_offload.c, hsr_forward.c) refetch the pointer after the pull and the third is the seed itself.
-    limitation=Search stopped at the finalize instruction after the narrow automated triage; kernel-wide exhaustive negative proof was not attempted and drivers/net, netfilter, tunnel and wireless trees were only touched by the regex pass.
-    limitation=Function-boundary detection used brace counting on preprocessed-free source, so multi-line declarations, #ifdef'd bodies, or >400-line functions could have hidden additional candidates.
+    intent=i002 snapshot=s01 branch=pskb-may-pull-stale-pointer status=complete
+    finding location=net/ife/ife.c:66-91 confidence=high conclusion=ife_decode() in net/ife/ife.c caches ifehdr into skb head, calls pskb_may_pull(total_pull) with attacker-controlled ifehdrln that can pskb_expand_head the head, then returns &ifehdr->tlv_data which tcf_ife_decode() walks as TLVs: slab-UAF read of freed head bytes on remote IFE packets at tc ingress.
+    finding location=drivers/net/amt.c:2460-2473 confidence=medium conclusion=amt_update_handler() in drivers/net/amt.c caches amtmu before iptunnel_pull_header(), which can pskb_expand_head the head on non-linear/cloned skbs, then reads amtmu->nonce/response_mac from the stale old-head pointer: conditional slab-UAF read on remote AMT packets.
+    unresolved location=net/802/garp.c:449 conclusion=Follow up: confirm garp_pdu_parse_attr()'s ga->len/ga->event/ga->data reads after pskb_may_pull(skb, ga->len) hit a reallocated head on non-linear GARP/MRP receive skbs.
+    unresolved location=net/ipv4/ip_gre.c:283 conclusion=Follow up: re-read ipgre_rcv() lines 300-335 to confirm ershdr is used only as sizeof(*ershdr) after the pull and the pkt_md pointer is fully re-derived from gh.
+    coverage_gap=Only same-function patterns (var = skb_header_pointer(...), (cast *)skb->data, skb_*_header(skb)) with a pskb_may_pull strictly between acquisition and use were searched; helper-split variants where the pull happens in a caller were not enumerated.
+    coverage_gap=drivers/ (91 pskb_may_pull sites) and net/ (329 sites) were screened by an automated acquisition-pull-use detector plus manual reads of the 14 flagged functions; three-function split cases were not covered.
+    coverage_gap=Head movers other than pskb_may_pull* (skb_cow_head, pskb_expand_head, skb_try_make_writable, direct __skb_pull_tail, skb_unclone) were only encountered incidentally, not searched as the primary relocation primitive.
+    coverage_gap=Whether typical receive-path skbs for IFE tc-ingress and AMT UDP are actually non-linear/cloned (GRO/aggregation) was not measured empirically; the UAF is conditional on that precondition.
+    limitation=No kernel was built or run: the UAF claims rest on source reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:2646) and receive-path reachability; the snapshot has no .config, so no KASAN reproducer was compiled under $TMPDIR.
+    limitation=The AMT finding is medium confidence: the head move depends on iptunnel_pull_header() reaching pskb_expand_head via pskb_may_pull(hdr_len)/pskb_may_pull(ETH_HLEN) or GSO skb_unclone; if AMT receive skbs are always linear and uncloned the reads are harmless.
+    limitation=The two unresolved candidates (garp.c, ip_gre.c) were read once each; a confirming second read of the surrounding receive path was not performed before the bounded search was stopped.
     artifact=findings/i002.json
 - id: f003
   description: |-
-    intent=i013 snapshot=s02 branch=pull-inside-parse-loop status=complete
-    coverage_gap=Only functions whose own body contains a for/while/do loop with a pull call were machine-triaged (22 hits in s02); parsers where the pull lives in a helper (skb_make_writable, pskb_may_pull wrappers) called from a looping caller were not systematically cross-file matched.
-    coverage_gap=Caller-side second pass (helpers like pep_get_sb-style get_next_*() invoked in a while loop by an skb-owning caller) was only sampled for batman-adv, phonet and ppp; most other net/ subsystems were never caller-checked.
-    coverage_gap=No compilation/KASAN reproducer or static analyzer (e.g. smatch) run was performed, so no candidate was dynamically confirmed in this session.
-    coverage_gap=drivers/, fs/ and security/ trees containing pull/linearize calls (111 files) were listed but their loop bodies were not individually reviewed beyond the machine pass.
-    coverage_gap=Nested and indirect reallocation vectors (pskb_expand_head/pskb_realloc_headroom reached via unrelated helpers between pointer derivation and use) were not traced interprocedurally.
-    limitation=Stopped by intent-finalization instruction: after the machine triage pass and manual review of the seven strongest candidates, no site with a confirmed dereference of a pre-pull pointer after a later pull had yet been found in s02, and the remaining unreviewed loop sites were left as the coverage gaps above.
-    limitation=The seed's own subsystem (net/phonet/pep.c pep_get_sb) in s02 is the unfixed form but is the demonstration seed, not a reportable location for this intent.
-    limitation=No line-number-precise dominance analysis of pskb_may_pull vs later pointer reads was automated; conclusions rest on direct reading of the listed functions only.
-    artifact=findings/i013.json
+    intent=i010 snapshot=s04 branch=head-realloc-stale-pointer status=complete
+    finding location=drivers/net/amt.c:2453-2495 confidence=medium conclusion=amt_update_handler() caches iph = ip_hdr(skb), then pskb_may_pull() (and iptunnel_pull_header()) can realloc the head, and the stale iph is dereferenced in the tunnel lookup and report path; slab UAF read candidate reachable by a remote AMT peer.
+    unresolved location=net/phonet/pep.c:56 conclusion=Follow up: whether s04's pep_get_sb() is the seed itself (do not report) or an independent unpatched copy; compare against the seed patch hunk before deciding.
+    unresolved location=net/sched/act_nat.c:183 conclusion=Follow up: read net/sched/act_nat.c tcf_csum/tcf_nat around lines 148-226 to see whether iph is refetched after the pskb_may_pull() calls or reused stale.
+    unresolved location=net/sched/act_csum.c:512 conclusion=Follow up: read net/sched/act_csum.c tcf_csum_ipv6() lines 495-535 to check whether ip6h is re-derived after each pskb_may_pull().
+    unresolved location=drivers/net/ipvlan/ipvlan_core.c:201 conclusion=Follow up: read drivers/net/ipvlan/ipvlan_core.c lines 180-220 for whether ip6h is refetched after the pskb_may_pull() calls.
+    unresolved location=net/batman-adv/bridge_loop_avoidance.c:1134 conclusion=Follow up: read bridge_loop_avoidance.c around lines 1100-1140 for a stale ethhdr dereference after pskb_may_pull().
+    unresolved location=drivers/net/vxlan/vxlan_core.c:2757 conclusion=Follow up: read drivers/net/vxlan/vxlan_core.c lines 2745-2790 to check whether eth is refetched after pskb_may_pull().
+    unresolved location=drivers/scsi/qedf/qedf_main.c:2514 conclusion=Follow up: read drivers/scsi/qedf/qedf_main.c lines 2490-2560 for stale fh use after pskb_trim().
+    coverage_gap=Two automated whole-tree scans (190 and 92 raw hits) for pointer-capture-before-realloc-primitive were triaged only by name/line heuristics; the unresolved entries in candidates were never deep-read.
+    coverage_gap=Primitive families not individually triaged: direct __pskb_pull_tail/pskb_expand_head callers (24 and 87 sites), skb_unshare/pskb_copy (45 sites), and pointers cached in skb->cb or a local struct rather than a local variable.
+    coverage_gap=Offload/GRO paths (net/ipv4/tcp_offload.c, udp_offload.c, net/sctp/offload.c, ip6_offload.c) and tunnel TX paths (ip6_output.c, mpls, esp) appeared in scans but were not deep-read because the branch emphasizes receive/dissect paths.
+    coverage_gap=No compile/KASAN reproducer was built: the amt.c candidate was established by source reading only, so the non-linear-UDP-RX precondition (frag-backed head) is argued, not demonstrated.
+    limitation=The amt_update_handler() finding is a source-level hypothesis: I did not build the kernel or run a reproducer, so whether a remotely sent AMT Membership Update reliably arrives with a non-linear skb head in this snapshot's configuration is unproven.
+    limitation=Static scans cannot see pointers saved in structs/skb->cb or returned into callers, so absence from the hit list is not proof of safety for those patterns.
+    limitation=Search was stopped by the finalize instruction after the four unresolved candidates were queued; they are recorded above with exact follow-up reads instead of being resolved.
+    limitation=The seed location net/phonet/pep.c:56 is present unpatched in s04 but is treated as the demonstration, not a finding, per the task rules.
+    artifact=findings/i010.json
 - id: f004
   description: |-
-    intent=i010 snapshot=s04 branch=head-realloc-alias-cow status=complete
-    finding location=drivers/net/wan/hdlc_fr.c:940-946 confidence=medium conclusion=fr_rx() caches u8 *data = skb->data at hdlc_fr.c:894 and dereferences data[3]/data[4] at lines 946-969 after skb_share_check() at line 940, which releases the old head when the RX skb is shared, yielding a conditional slab use-after-free read of attacker-chosen header bytes.
-    coverage_gap=Only files containing both skb_header_pointer() and one of the nine reallocation helpers were filtered exhaustively (138 files, 90 call sites); files caching skb->data/transport-header casts without skb_header_pointer() were covered only by the same-file heuristic scan.
-    coverage_gap=The scripted pattern scan over 331 files and 568 reallocation call sites flagged only 2 sites with a derived-then-reused pointer; it cannot catch pointers passed as function arguments, stored in heap structs, or re-derived via macros, so those forms are unexamined.
-    coverage_gap=netfilter ipvs/nf_flow_table skb_cow_head() transmit sites, drivers/net (gtp, vrf, bonding, ethernet drivers), Bluetooth, CAN, NFC, mac802154, rxrpc, 8021q and sched act_pedit call sites were enumerated but not individually read.
-    coverage_gap=The hdlc_fr.c fr_rx() finding was not validated by compilation or a reproducer harness, and its upstream fix status in this snapshot is unknown.
-    limitation=Bounded to about six high-signal rg queries plus one scripted derived-pointer-reuse heuristic; no exhaustive manual review of all 568 reallocation call sites was performed.
-    limitation=The fr_rx() finding is a static hypothesis: skb_share_check() only reallocates when the skb is shared, so triggering requires a shared/cloned RX skb (e.g. tap delivery via dev_queue_xmit_nit) and no runtime or KASAN confirmation was obtained in this read-only workspace.
-    limitation=Impact of the reported site is limited to stale reads of data[3]/data[4] NLPID bytes (no write), so exploitation is bounded to a use-after-free read / disclosure of recycled slab bytes rather than confirmed memory corruption.
-    limitation=No Git history, upstream fix metadata, or cross-snapshot comparison was available, so whether this hdlc_fr.c site is a fixed or unfixed variant relative to the seed could not be determined.
-    artifact=findings/i010.json
+    intent=i004 snapshot=s03 branch=pskb-may-pull-stale-pointer status=complete
+    finding location=drivers/net/amt.c:2459-2511 confidence=medium conclusion=AMT membership-update receive path caches ip_hdr()/ipv6_hdr() pointers and dereferences them after pskb_may_pull/iptunnel_pull_header can reallocate skb head, giving a slab use-after-free read; medium confidence.
+    finding location=drivers/net/amt.c:1174-1304 confidence=medium conclusion=AMT relay xmit path caches ip_hdr()/ipv6_hdr() before ip_mc_check_igmp/ipv6_mc_check_mld internally pskb_may_pull and later dereferences stale pointers in the group lookup, a use-after-free read; medium confidence.
+    finding location=drivers/net/amt.c:2012-2045 confidence=high conclusion=AMT IGMPv3/MLDv2 report handlers keep ip_hdr/ipv6_hdr and grec pointers live across ip_mc_may_pull (pskb_may_pull) loops and dereference them after later pulls, use-after-free read/write of parsed group/source data; high confidence.
+    finding location=net/ipv4/icmp.c:1056-1075 confidence=low conclusion=icmp_socket_deliver computes its pskb_may_pull length from the pre-pull iph->ihl but does not dereference iph after the pull; low confidence, invariant-hygiene only.
+    unresolved location=net/mac80211/rx.c:3328 conclusion=Follow-up: confirm whether rx->skb is linear after __ieee80211_data_to_8023 so pskb_may_pull at 3326 cannot move skb->data under tf.
+    unresolved location=net/x25/x25_subr.c:312 conclusion=Follow-up: deep-read x25_parse_facilities for a cached facility pointer across its three pskb_may_pull calls.
+    unresolved location=net/x25/af_x25.c:987 conclusion=Follow-up: check x25_rx_call_request for cached pointers across its three sequential pulls.
+    unresolved location=net/l2tp/l2tp_ip.c:176 conclusion=Follow-up: check l2tp_ip_recv/l2tp_ip6_recv for cached header pointers across the two pulls.
+    unresolved location=net/llc/llc_input.c:134 conclusion=Follow-up: verify llc_rcv re-derives the pdu pointer after each of its three pulls.
+    coverage_gap=X.25 (net/x25/*.c) multi-pull receive paths were listed but not deep-read for cached pointers across pskb_may_pull calls.
+    coverage_gap=L2TP (net/l2tp/l2tp_ip.c, l2tp_ip6.c) and LLC (net/llc/llc_input.c) receive paths were listed but not deep-read.
+    coverage_gap=ieee80211 rx path (net/mac80211/rx.c:3328) not confirmed linear-or-not at the pskb_may_pull call site.
+    coverage_gap=Automated scans keyed on simple assignment patterns; pointer dereferences via macros or pointer arithmetic beyond 'var->field' may have been missed.
+    coverage_gap=Header files under include/ and code under net/ that uses pskb_may_pull indirectly through wrappers other than ip_mc_may_pull/ipv6_mc_may_pull were not systematically traced.
+    limitation=No dynamic KASAN reproducer was built; all findings are static hypotheses from reading the snapshot source and depend on a non-linear attacker skb reaching the AMT receive/xmit paths.
+    limitation=AMT findings require an AMT interface to be configured and (for update_handler) the sender to match a known relay/tunnel IP, which constrains exploitability.
+    limitation=Function boundary detection in the scans is heuristic (regex on column-0 definitions), so a few candidates could have been mis-scoped or missed.
+    limitation=Stopped after triaging ~60 candidate functions from automated ordering analysis plus deep reads of the 15 strongest; the remaining kernel-wide pskb_may_pull call sites (453 in net/ and drivers/) were not exhaustively deep-read.
+    artifact=findings/i004.json
 - id: f005
   description: |-
-    intent=i007 snapshot=s01 branch=head-realloc-alias-cow status=complete
-    finding location=net/ipv4/ip_tunnel_core.c:197-241 confidence=medium conclusion=iptunnel_pmtud_build_icmp caches iph=ip_hdr(skb) at 197 and reads iph->ttl/daddr/saddr at 238-241 after pskb_may_pull(203) and skb_cow(215) may free the old skb head, a likely UAF read pending reachability confirmation.
-    unresolved location=net/ipv4/ipmr.c:1897 conclusion=Read ipmr.c:1860-1950, ip_tunnel_core.c:180-340 and calipso.c:1300-1400 to check for stale cached header pointers after skb_cow.
-    unresolved location=net/ipv4/ip_tunnel_core.c:309 conclusion=Read net/ipv4/ip_tunnel_core.c around 280-340 to check whether the IPv6 PMTU ICMP builder reuses a cached ipv6hdr across skb_cow.
-    unresolved location=net/ipv6/calipso.c:1325 conclusion=Read net/ipv6/calipso.c 1300-1420 to verify all cached header pointers are refetched after each skb_cow.
-    unresolved location=net/ipv4/ipmr.c:1897 conclusion=Read net/ipv4/ipmr.c 1850-1950 to check for a stale header pointer across skb_cow(skb, encap).
-    unresolved location=net/ipv6/seg6_iptunnel.c:140 conclusion=Read the seg6/ioam6/rpl iptunnel push helpers to check whether SRH or IPv6 header pointers cached before skb_cow_head are reused after it.
-    coverage_gap=The ~136 skb_linearize / 24 __skb_linearize / 120 skb_cow_head / 41 skb_cow / 80 pskb_expand_head / 30 skb_realloc_headroom / 23 skb_unshare / 49 skb_share_check / 50 skb_copy_expand call sites in net/ and drivers/ were counted but never individually read.
-    coverage_gap=drivers/ (outside drivers/net focus), fs/, net/mac80211, net/bluetooth, net/batman-adv, net/openvswitch and net/sched TX/encap paths were not manually reviewed for cached skb-data pointers surviving cow/linearize.
-    coverage_gap=Patterns where a saved header *offset* (not pointer) or an skb->data-derived alias is carried across a loop were only covered by an unvalidated heuristic scanner, not by reading source.
-    coverage_gap=No compilation, KASAN build, or reproducer harness was run against s01 to empirically confirm or reject any candidate.
-    limitation=The line-based heuristic scanner (function splitting + derived-pointer tracking) returned zero hits over the whole s01 tree and was never validated on a known-positive control, so its negative result is weak evidence only.
-    limitation=The scanner's function-splitting heuristic can miss static inline functions, functions with the opening brace on the signature line, and macros, so a real violation in those shapes would be missed.
-    limitation=Search was stopped by the finalize directive before any targeted Read of the highest-risk TX/encap call sites; no candidate was confirmed or refuted by deep reading.
-    artifact=findings/i007.json
+    intent=i008 snapshot=s02 branch=head-realloc-stale-pointer status=complete
+    finding location=net/mac80211/tdls.c:1920-1945 confidence=medium conclusion=ieee80211_process_tdls_channel_switch caches tf = skb->data then dereferences tf->action_code after skb_linearize may pskb_expand_head the cloned/non-linear skb, a stale-head-pointer UAF read of an attacker-crafted TDLS frame.
+    unresolved location=net/mac80211/wpa.c:793 conclusion=Confirm whether ieee80211_crypto_cs_encrypt callers (TX path, hw_key without PUT_IV_SPACE) can supply a cloned skb with headroom < iv_len so pskb_expand_head actually reallocates while hdr stays stale; tx-side so less attacker-controlled than the receive seed.
+    unresolved location=net/batman-adv/routing.c:230 conclusion=Verify the receive-path precondition: whether skb_linearize on the already-skb_cow'd (batadv_check_unicast/icmp packet skb_cow(skb,0)) but still cloned skb actually reallocates, making the post-linearize memcpy in batadv_socket_add_packet read freed head memory.
+    unresolved location=net/batman-adv/routing.c:379 conclusion=Read the full 370-440 range of net/batman-adv/routing.c to check whether icmph is re-derived between the skb_cow(skb, ETH_HLEN) at 417 and the icmph->ttl-- write at 423.
+    unresolved location=net/mac80211/rx.c:3785 conclusion=Determine whether pskb_trim on a non-linear fast-rx skb can invoke ___pskb_trim fast-path free of the tail (it never reallocates the head) and whether ieee80211_sta_rx_notify dereferences hdr or only logs it; head cannot move so this likely reduces to a non-issue.
+    unresolved location=drivers/net/xen-netfront.c:882 conclusion=Confirm whether pskb_expand_head inside __pskb_pull_tail at xen-netfront line 895 moves skb_shinfo (it does) making shinfo->nr_frags at 897 a stale read on the Xen RX path; needs the pull_to path to be exercised with a full MAX_SKB_FRAGS skb.
+    unresolved location=drivers/scsi/cxgbi/cxgb4i/cxgb4i.c:1134 conclusion=Check whether the offload CPL header lives in the skb head or in a separate prefetched area, and whether __pskb_trim can shrink below the CPL header making cpl->len reads OOB rather than stale.
+    unresolved location=drivers/net/ethernet/emulex/benet/be_main.c:1120 conclusion=Verify skb->len can shrink below the VLAN header offset via pskb_trim so that the veh->h_vlan_proto read at 1141 becomes OOB; TX path, so not the remote receive pattern.
+    coverage_gap=No exhaustive per-candidate read of the ~190 functions flagged by the automated origin-before-primitive scan (scan2_out.txt); only about a dozen were read line-by-line, the rest are unclassified.
+    coverage_gap=Pointer-caching patterns in struct members, skb->cb, or macros (e.g. saved l4.hdr, NETFRONT_SKB_CB, hwsim/tx offload headers) were only spot-checked, not systematically traced.
+    coverage_gap=Drivers and staging trees outside net/ and the top driver paths (e.g. drivers/staging, drivers/infiniband, most Ethernet drivers with skb_cow_head in TX) were not individually audited.
+    coverage_gap=pskb_may_pull-based variants (the seed primitive itself) were deliberately not re-searched beyond the phonet seed; only the branch-listed primitives were scanned.
+    limitation=Static heuristic scan only: a pointer is flagged only when its textual origin and post-primitive dereference appear in the same function body; cross-function propagation (pointer returned to caller or stashed in a struct) is invisible to the scan.
+    limitation=No KASAN reproducer, compilation, or dynamic test was run, so the reported finding rests on code reading of skb_linearize/pskb_expand_head semantics, not on observed memory behavior.
+    limitation=Triggerability of the reported TDLS finding depends on a non-linear or cloned skb reaching ieee80211_process_tdls_channel_switch; the queueing path in ieee80211_rx_h_action was read but the linear-ness of the skb at that point was not proven.
+    limitation=Four targeted source reads remained after the final-artifact write; the tdls.c 1920-1945 range was already captured verbatim, so no additional reads were needed to substantiate the finding.
+    artifact=findings/i008.json
 - id: f006
   description: |-
-    intent=i004 snapshot=s03 branch=pskb-may-pull-stale-ptr status=complete
-    finding location=drivers/net/ppp/ppp_generic.c:3151-3156 confidence=high conclusion=Confirmed stale skb-head alias: ppp_ccp_peek caches dp = skb->data + 2 (3118), pskb_may_pull(skb, CCP_LENGTH(dp)+2) (3152) can reallocate the head, then CCP_OPT_LENGTH(dp) (3156) and decomp_init (3162) read freed memory.
-    finding location=net/mac80211/rx.c:5010-5106 confidence=low conclusion=Suspected stale ieee80211 hdr alias read after pskb_may_pull in the rx defrag path may cause a slab UAF read; refetch not yet ruled out.
-    finding location=net/netfilter/ipvs/ip_vs_core.c:1805-1964 confidence=low conclusion=Suspected stale skb_header_pointer alias 'cih' read after pskb_pull in IPVS ICMP handling may cause a slab UAF read; refetch not yet ruled out.
-    coverage_gap=drivers/ derivations flagged by the scan (drivers/net/amt.c six sites, gtp.c, vxlan_core.c, vxlan_mdb.c, ipvlan_core.c, sfc ptp.c, iwlwifi mei net.c, fcoe.c, pptp.c, pppoe.c, siena/ptp.c) were never manually read; only automated flags exist.
-    coverage_gap=Loop-carried pointers (a pointer cached before a loop whose body calls pskb_may_pull and uses it on later iterations) were only partially covered by the linear within-function scan.
-    coverage_gap=Casts hidden behind macros other than the eleven header-access macros matched (ip_hdr/ipv6_hdr/tcp_hdr/udp_hdr/icmp_hdr/icmp6_hdr/gre_hdr/dccp_hdr/sctp_hdr/arp_hdr/eth_hdr and inner_ variants) were not matched, so macro-hidden derivations are uncovered.
-    coverage_gap=Multi-line derivations split across statements and pointers passed by the caller into helper functions that do the pull were not analysed; only single-line derivations inside the same function body were matched.
-    coverage_gap=net/ and drivers/ .h headers and non-network trees (fs/, net/sunrpc, io_uring, security/) were not audited for this pattern.
-    limitation=No compilation or KASAN reproduction was possible: the s03 tree has no top-level Kbuild Makefile and is read-only, so every classification rests on source reading alone.
-    limitation=The automated scan is line-based and cannot prove pointer liveness, so each 'safe' classification covers only the cited lines of that function, not callers or inlined helpers.
-    limitation=The seed site net/phonet/pep.c:55-59 (pep_get_sb: ph from skb_header_pointer, pskb_may_pull(skb, ph->sb_len) on the same line, ph->sb_len -= 2 read after it) is present unfixed in s03 but excluded from findings because the seed is a demonstration, not a reportable location.
-    limitation=Finding confidence levels are hypotheses based on scan evidence; exact-function reads to rule out intervening refetches were still in progress when the intent was finalized.
-    artifact=findings/i004.json
+    intent=i013 snapshot=s02 branch=dissector-loop-stale-cursor status=complete
+    finding location=net/802/garp.c:436-474 confidence=high conclusion=garp_pdu_parse_attr caches ga=skb->data, then pskb_may_pull(skb,ga->len) can free the non-linear skb head, and the stale ga is read (ga->event, ga->data into memcmp) afterwards - receive-path slab UAF read.
+    finding location=net/bridge/br_multicast.c:1097-1108 confidence=medium conclusion=br_ip4_multicast_igmp3_report re-uses grec (from skb->data) after the second pskb_may_pull sized by grec->grec_nsrcs can free the head; grec->grec_nsrcs re-read at 1126 is a stale-pointer read.
+    unresolved location=net/ipv6/ip6_tunnel.c:411 conclusion=Confirm which ip6_tnl_parse_tlv_enc_lim callers (ip6_tnl_err, ip6gre_err, ip6ip6_tnl_xmit, ip6gre_xmit_ipv6) can pass a still non-linear skb so the raw/hdr cursor goes stale across the loop's pskb_may_pull.
+    unresolved location=net/mpls/af_mpls.c:151 conclusion=Determine whether an MPLS receive skb can be non-linear at mpls_multipath_hash so the cached hdr pointer from a prior iteration is stale across pskb_may_pull at 142/151 before v4hdr/v6hdr are read.
+    unresolved location=net/802/garp.c:493 conclusion=Confirm the loop-carried gm->attrtype read in garp_pdu_parse_msg becomes a stale-head read once any garp_pdu_parse_attr iteration pulls a non-linear skb (same trigger as the reported finding).
+    coverage_gap=The 81 pull-primitive hits under drivers/ (Ethernet, infiniband, cxgbi, xen-netfront, emulex) were only triaged by grep, never read, so TX-side and driver dissector loops are unexamined.
+    coverage_gap=Non-net subsystems (netfilter x_tables matches, bluetooth, nfc, can, ieee802154, mac80211 TLV walkers) were only spot-checked for pskb_may_pull-in-loop, not systematically traced.
+    coverage_gap=Patterns where the cursor is stashed in a struct member or skb->cb (mrp_cb(skb)->mh/vah, llc/phonet cb) were read only for net/802/mrp.c and judged copy-based; other cb-carrying dissectors were not audited.
+    coverage_gap=Offset-cursor dissectors that never call pskb_may_pull but rely on skb_header_pointer/skb_copy_bits copies (mrp, ndisc option walkers) were assumed safe without checking whether any helper inside the loop trims/linearizes.
+    limitation=Purely static code reading; no KASAN reproducer, compilation, or dynamic test was run for garp.c or br_multicast.c, so the UAF rests on the semantics of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head.
+    limitation=Both findings require a non-linear (or head-short) skb on the receive path; whether normal driver delivery produces skb_headlen < ga->len for GARP (small MTU/non-linear GRO) and for IGMPv3 on a bridge was not proven.
+    limitation=The garp.c finding requires a GARP/MRP applicant (GVRP/MVRP or STP-on-GARP-address) to be enabled on the receiving bridge port, and the br_multicast finding requires IGMP snooping enabled; both are configuration-dependent.
+    limitation=Search was bounded to the grep-derived pull-primitive-near-loop scan over net/ (103 raw hits) plus targeted reads; a pointer cached before a pull in a helper called across function boundaries would be invisible to that scan.
+    artifact=findings/i013.json
 - id: f007
   description: |-
-    intent=i012 snapshot=s01 branch=pull-inside-parse-loop status=complete
-    finding location=net/mpls/af_mpls.c:173-214 confidence=high conclusion=mpls_multipath_hash() caches hdr=mpls_hdr(skb)+label_index and, in the same loop iteration, dereferences it as v4hdr/v6hdr after pskb_may_pull() may have reallocated the head, giving a slab UAF read on crafted non-linear MPLS packets.
-    unresolved location=drivers/net/xen-netfront.c:1157 conclusion=Check whether xen-netfront RX loops reuse a head pointer across __pskb_pull_tail() iterations; note the trust model differs from a wire protocol.
-    unresolved location=net/batman-adv/fragmentation.c:512 conclusion=Check whether batadv fragmentation reuses a head pointer after in-loop skb_cow_head() may have reallocated it.
-    unresolved location=net/mac80211/rx.c:2360 conclusion=Check whether the CCMP PN/decrypt path dereferences a pre-pskb_expand_head pointer afterwards.
-    coverage_gap=Cross-function variant (helper pulls, caller holds the pointer) was only traced for mpls_multipath_hash/mpls_forward, ip6_tnl_parse_tlv_enc_lim and ipv6_gso_pull_exthdrs callers; other helper-owns-skb parsers were not enumerated.
-    coverage_gap=Bluetooth receive loops (bnep/core.c:497, cmtp/core.c:298, hidp/core.c:1214-1227, rfcomm/core.c:1944) skb_linearize() dequeued skbs before parsing; whether a pre-linearize pointer survives was not checked.
-    coverage_gap=Driver RX paths with pulls inside loops (xen-netfront, nfp/nfdk/dp.c, ionic_txrx.c, mlx5 en_rx.c, netxen/qlcnic) were only flagged by grep, not read.
-    coverage_gap=No dynamic confirmation (KASAN build/reproducer) was performed; the snapshot is read-only and no compilation was attempted.
-    limitation=The mpls_multipath_hash() finding is a static hypothesis: it requires CONFIG_MPLS, an MPLS multipath route with more than one alive nexthop, and a non-linear skb reaching mpls_input() (e.g. via tunnel decap or GRO) for the UAF to trigger.
-    limitation=Kernel release/version of snapshot s01 was not identified (no top-level Makefile), so it is unknown whether this exact code matches a specific upstream fix state.
-    limitation=The seed site net/phonet/pep.c:pep_get_sb() is present in s01 and still exhibits the pattern (ph derived before pskb_may_pull, ph->sb_len/sb_type dereferenced after) but is excluded from findings per task rules as the supplied demonstration.
-    artifact=findings/i012.json
+    intent=i016 snapshot=s05 branch=dissector-loop-stale-cursor status=complete
+    finding location=net/802/garp.c:433-471 confidence=high conclusion=garp_pdu_parse_attr caches ga=skb->data then pskb_may_pull(skb,ga->len) can free the non-linear skb head and stale ga is read (ga->len at 441, ga->event, ga->data) afterwards - receive-path slab UAF read, same mechanism as the seed.
+    finding location=net/802/garp.c:482-494 confidence=medium conclusion=garp_pdu_parse_msg carries gm=skb->data across loop iterations while garp_pdu_parse_attr pulls the skb, so gm->attrtype at 490 is a loop-carried stale-head read in receive context.
+    unresolved location=net/mpls/af_mpls.c:170 conclusion=Determine whether the skb reaching mpls_multipath_hash from mpls_forward can be non-linear so the hdr cached at 174 is stale across the pskb_may_pull at 199/208 before v4hdr/v6hdr are dereferenced.
+    unresolved location=net/ipv6/ip6_tunnel.c:409 conclusion=Confirm whether any ip6_tnl_parse_tlv_enc_lim caller passes a non-linear skb so the outer-loop hdr/raw cursor or the inner tel pointer can go stale across the loop's pskb_may_pull calls.
+    unresolved location=net/ipv6/exthdrs.c:113 conclusion=Verify whether pskb_trim_rcsum inside ipv6_hop_jumbo can reallocate the skb head so ip6_parse_tlv's cached nh cursor and ipv6_hdr(skb) uses become stale on the next loop iteration, and read calipso_validate.
+    unresolved location=net/bridge/br_netfilter_ipv6.c:80 conclusion=Trace raw/off in br_nf_check_hbh_len around the pskb_trim_rcsum at line 80 to confirm no pre-trim pointer use survives besides the already re-derived nh.
+    coverage_gap=The 81 pull-primitive hits under drivers/ (Ethernet NIC loops, infiniband, cxgbi, xen-netfront, emulex, vmxnet3) from the scan were triaged by grep only and never read, so driver-side dissector loops are unexamined.
+    coverage_gap=Non-net subsystems (netfilter x_tables/SIP helpers, bluetooth bnep/cmtp/hidp/rfcomm linearize loops, batman-adv fragmentation/routing, mac80211 wep/wpa/rx, nsh, openvswitch flow) appeared in the candidate scan but were not read.
+    coverage_gap=Patterns where the cursor is stashed in a struct member or skb->cb (e.g. mrp_cb(skb)->mh/vah, llc/phonet cb) were not audited in this snapshot; only garp.c was read in net/802.
+    coverage_gap=net/phonet/pep.c itself (the seed subsystem) was read only for pep_get_sb, not for the other pskb_may_pull/pskb_pull call sites at lines 488 and 787; those were scan hits only.
+    limitation=Purely static code reading; no compilation, KASAN reproducer, or dynamic test was run for garp.c or any other candidate, so the UAF rests on the semantics of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head.
+    limitation=Both garp.c findings require a non-linear (or head-short) skb on the receive path; whether normal bridge/GRO delivery produces skb_headlen < ga->len was not proven.
+    limitation=The garp.c findings require a GARP/MRP applicant (GVRP/MVRP) to be enabled on the receiving bridge port, which is configuration-dependent.
+    limitation=Search was bounded to the grep-derived pull-primitive-near-loop scan over net/ and drivers/ (136 hits) plus targeted reads; a pointer cached before a pull inside a helper called across function boundaries could be invisible to that scan.
+    limitation=Investigation was stopped by an explicit finalize instruction after the garp.c findings were confirmed, leaving the three unresolved candidates (af_mpls, ip6_tunnel, exthdrs ip6_parse_tlv) without full caller tracing.
+    artifact=findings/i016.json
 - id: f008
   description: |-
-    intent=i016 snapshot=s05 branch=pull-inside-parse-loop status=complete
-    finding location=net/802/garp.c:425-475 confidence=medium conclusion=garp_pdu_parse_attr() caches ga=skb->data, then pskb_may_pull(skb, ga->len) may realloc the head and the stale ga is still dereferenced (ga->len, ga->event, ga->data) afterwards, a slab UAF read on non-linear GARP PDUs.
-    unresolved location=net/802/garp.c:490 conclusion=Need to confirm whether pskb_may_pull inside garp_pdu_parse_attr can move the head while gm still points at the pre-pull address, making the loop-carried gm->attrtype read a stale-pointer dereference.
-    unresolved location=net/phonet/pep.c:488 conclusion=pep_get_sb() in s05 still dereferences ph after pskb_may_pull; confirm independently whether this snapshot's copy is the pre-fix form and whether the seed location is excluded from reporting.
-    unresolved location=net/sched/act_csum.c:498 conclusion=Trace whether any exthdr pointer cached before one pskb_may_pull is dereferenced after a later one in tcf_csum_ipv6.
-    unresolved location=net/xfrm/xfrm_policy.c:3402 conclusion=Trace whether decode_session6 re-derives its header pointer after each pskb_may_pull or reuses a pre-pull alias.
-    unresolved location=net/mpls/af_mpls.c:170 conclusion=Trace whether mpls_multipath_hash re-derives its header pointer after each pskb_may_pull or reuses a pre-pull alias.
-    unresolved location=net/bluetooth/rfcomm/core.c:1907 conclusion=Read rfcomm_process_rx and its helpers to check for a pre-pull pointer reused after skb_pull/linearize.
-    coverage_gap=Only functions whose own body contains a for/while/do loop with a pull call were machine-triaged (38 hits in s05); parsers where the pull lives in a helper (e.g. skb_make_writable, pskb_may_pull wrappers) called from a looping caller were not systematically cross-file matched.
-    coverage_gap=Caller-side second pass for get_next_*-style helpers invoked in a while loop by an skb-owning caller was only sampled for 802/garp, 802/mrp, phonet, ppp, tipc, ipv6/mcast, ipv6/ip6_tunnel; other net/ subsystems (bluetooth, can, 6lowpan, nfc, ieee802154, bridge, dsa) were never caller-checked.
-    coverage_gap=No compilation, KASAN reproducer, or static analyzer (smatch/Coccinelle) run was performed, so no candidate was dynamically confirmed in this session.
-    coverage_gap=drivers/, fs/, security/ trees containing pull/linearize calls (files in the 449-file index) were listed but their loop bodies were not individually reviewed beyond the machine pass, and tx-only drivers were dismissed on path-type grounds alone.
-    coverage_gap=Indirect reallocation vectors (pskb_expand_head, skb_realloc_headroom, skb_cow/skb_cow_head, skb_unshare/skb_share_check reached via unrelated helpers between pointer derivation and use) were not traced interprocedurally.
-    limitation=Stopped by intent-finalization instruction after the machine triage pass and manual review of the strongest same-function and caller-side candidates; the unreviewed loop sites listed above remain as coverage gaps rather than proven-safe.
-    limitation=The garp_pdu_parse_attr() finding is a static-read hypothesis: no KASAN run or non-linear PDU reproducer was executed, and the pull only reallocates for non-linear input, so exploitation requires a crafted non-linear GARP/MRP frame.
-    limitation=The seed's own subsystem (net/phonet/pep.c pep_get_sb) is present in s05 in the unfixed form but is the demonstration seed, not a reportable location for this intent; it is recorded only as an unresolved candidate.
-    limitation=No line-number-precise dominance analysis of pskb_may_pull versus later pointer reads was automated; conclusions rest on direct reading of the listed functions only.
-    artifact=findings/i016.json
+    intent=i014 snapshot=s03 branch=dissector-loop-stale-cursor status=complete
+    finding location=net/bridge/br_multicast.c:2864-2944 confidence=medium conclusion=IGMPv3 report dissector loop reuses attacker-controlled pre-pull grec_nsrcs/type across per-iteration ip_mc_may_pull linearization and only partially re-derives grec, a stale-cursor/stale-length-parse hazard (medium confidence, receive path).
+    finding location=net/bridge/br_multicast.c:2983-3080 confidence=medium conclusion=MLDv2 report loop sizes each ipv6_mc_may_pull from attacker grec_nsrcs and carries pre-pull type/nsrcs into post-pull parsing, a validated-equals-used invariant gap (medium confidence, receive path).
+    finding location=net/mpls/af_mpls.c:217-238 confidence=medium conclusion=MPLS label-stack dissector loop caches hdr = mpls_hdr(skb)+i, then pskb_may_pull at 221/230 can linearize the head and (hdr+1) is dereferenced stale for v4hdr/v6hdr, a use-after-free read (medium confidence, forward path).
+    coverage_gap=The 81 pull-primitive hits under drivers/ (Ethernet, cxgbi, emulex, bnx2fc, fcoe, qedf FCoE dissectors) were only grepped, never read, so driver-side dissector loops remain unexamined in s03.
+    coverage_gap=Bluetooth (l2cap_core.c), mac80211 (rx.c/wep.c/wpa.c), ieee802154 header_ops.c, 6lowpan nhc.c, DSA tag dissectors and TIPC msg.c were listed as pull users but not deep-read for loop-carried cursors.
+    coverage_gap=Patterns where the cursor is stashed in skb->cb or a per-protocol struct (mrp_cb, phonet pep pipe struct, SCTP/MCTP) were only spot-checked; no systematic cb-carrying audit was done.
+    coverage_gap=Open vSwitch actions.c/flow.c, netfilter nft_meta.c/nf_flow_table_*.c, sch_cake.c/sch_dualpi2.c and em_canid.c pull sites were enumerated but not triaged.
+    coverage_gap=GRO paths using skb_gro_header/pskb_may_pull indirectly (net/core/gro.c, ipv6_gro_receive callers, udp_offload.c) were only inspected for ip6_offload.c, not for other gro_receive implementors.
+    limitation=Purely static reading; no compilation, KASAN reproducer or dynamic test was run, so all findings rest on the documented pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head reallocation semantics.
+    limitation=Every finding requires a non-linear (or head-short) skb on the dissect path; whether normal driver/GRO delivery actually produces skb_headlen shorter than the pulled length for these protocols was not proven.
+    limitation=The br_multicast findings require IGMP/MLD snooping enabled on a bridge and, for the MLD path, CONFIG_IPV6; the MPLS finding requires an MPLS route with multiple nexthops (rt_nhn > 1) so mpls_multipath_hash runs.
+    limitation=Function-boundary and cursor detection used regex heuristics, so a pointer cached in a helper called across function boundaries, or dereferenced via macros/arithmetic, could have been missed.
+    limitation=Investigation was stopped at the finalize directive after ~16 automated candidates and deep reads of the strongest ones; the remaining ~340 pskb_may_pull sites in net/ plus 788 total pull sites were not exhaustively deep-read.
+    artifact=findings/i014.json
 - id: f009
   description: |-
-    intent=i015 snapshot=s04 branch=pull-inside-parse-loop status=complete
-    finding location=net/802/garp.c:439-486 confidence=medium conclusion=garp_pdu_parse_attr() caches ga = skb->data then calls pskb_may_pull(skb, ga->len) and still dereferences ga->len/ga->event/ga->data after it, so a non-linear GARP PDU causes a slab use-after-free read of attacker-chosen attribute bytes; medium confidence, unfixed in s04.
-    unresolved location=net/sched/act_pedit.c:419 conclusion=Need dominance analysis of whether any pointer derived in iteration N (d, ptr, tkey) is dereferenced in iteration N+1 after skb_cow/skb_ensure_writable in this multi-key loop; no stale use was visible in the read body.
-    unresolved location=net/ipv6/exthdrs.c:118 conclusion=Verify whether ipv6_hop_calipso()/calipso_validate() or ip6_tlvopt_unknown() can reallocate the skb head (pskb_may_pull/pskb_expand_head inside) so that nh stays stale for the next TLV iteration; refetch is only done for IOAM and JUMBO.
-    unresolved location=net/ipv6/ip6_tunnel.c:427 conclusion=Confirm no reallocation happens between the hdr refetch at 427 and the hdr->nexthdr read at 458 (inner loop uses only skb_copy_bits-style fresh reads); currently looks safe.
-    unresolved location=net/batman-adv/distributed-arp-table.c:1747 conclusion=Trace whether any pskb_may_pull/skb_ensure_writable inside batadv_dat_check_dhcp_ack() or batadv_dat_get_vid() reallocates the head between the ethhdr/hw_src derivation and the later batadv_dat_entry_add() dereference; DHCP option walker uses skb_header_pointer per iteration.
-    unresolved location=net/ipv6/seg6_local.c:715 conclusion=No reallocation occurs inside the seg6_pop_srh exthdr loop; safe as read, no follow-up needed unless skb_header_pointer fallback buffer aliasing is investigated.
-    unresolved location=net/phonet/pep.c:55 conclusion=Seed location itself: pep_get_sb uses ph after pskb_may_pull without refetch, but it is the demonstration seed and is not reportable for i015; treat as known-unfixed context.
-    coverage_gap=Only net/ (plus a coarse net/-only loop+pull+header-pointer proximity list) was machine-scanned; drivers/, fs/, security/, arch/ trees with pull calls (e.g. drivers/net/amt.c 16 pulls, ppp_generic.c 13, wireguard receive.c, xen-netfront) were enumerated but their loop bodies were not read.
-    coverage_gap=Caller-side second pass was done only for batadv_get_vid/batadv_dat_* helpers; other get_next/parse-one helper pairs called in a loop by an skb-owning caller (e.g. net/tipc, net/l2tp, net/x25, net/openvswitch, net/xfrm) were not cross-file matched.
-    coverage_gap=No compilation, KASAN reproducer, or static analyzer (smatch/sparse) run was performed, so no candidate was dynamically confirmed in this session.
-    coverage_gap=Loops whose pull is hidden behind macros, inline wrappers, or function pointers (e.g. ops->decode callbacks in act_ife/act_pedit meta ops) were not traced interprocedurally.
-    coverage_gap=Loops whose body exceeds my 250-line brace-matching window or whose loop spans multiple functions (state-machine parsers) were not covered by the scripted scans.
-    limitation=Finding is a static hypothesis confirmed only by source reading: pskb_may_pull reallocates only when the GARP attribute bytes are non-linear (e.g. GRO/GSO-cloned rx skb with frags), and no runtime or KASAN confirmation was possible in this read-only workspace.
-    limitation=GARP reachability requires a garp_applicant to be registered on the receiving device (MRP/GARP user such as a bridge with MVRP enabled) plus a non-linear rx skb, so triggering conditions are configuration-dependent.
-    limitation=ip6_parse_tlv's CALIPSO/default branches were not traced into calipso_validate()/ip6_tlvopt_unknown() to determine whether they can reallocate the head, so the missing nh refetch after those branches is unproven either way.
-    limitation=act_pedit's per-key loop was read once and the d/ptr derivation-to-use ordering across iterations was not dominance-analyzed line by line.
-    limitation=No Git history or upstream fix metadata was available in this read-only workspace, so fixed-vs-unfixed status of any candidate relative to upstream could not be determined.
-    limitation=Conclusions rest on direct reading of the listed functions plus three scripted structural scans (pull-then-derive, loop-with-pull-and-stale-var, loop+pull+header-pointer proximity); no exhaustive manual review of all 899 pull sites in 427 files was performed.
-    artifact=findings/i015.json
+    intent=i018 snapshot=s02 branch=callee-hidden-pull-invalidation status=complete
+    finding location=net/phonet/pep.c:67-70 confidence=high conclusion=net/phonet/pep.c pep_get_sb caches ph=skb_header_pointer(skb,0,2,&h) then pskb_may_pull(skb, ph->sb_len) can free the skb head, so ph->sb_len -= 2 and the following ph reads are a receive-path slab UAF read/write of attacker-controlled PEP TLVs.
+    finding location=net/x25/x25_subr.c:271-309 confidence=low conclusion=net/x25/x25_subr.c x25_decode re-derives frame = skb->data after every pskb_may_pull, so the cached pointer is revalidated; kept as a checked same-pattern candidate, no stale dereference confirmed.
+    coverage_gap=Inter-procedural scan only matched textual pointer assignments (var = skb->data / skb_header_pointer / *_header macros) in the same function body as the helper call, so pointers returned by helpers or stashed in struct members, skb->cb, or callers' locals were invisible.
+    coverage_gap=Helper-name table was derived from the same snapshot's own function index (392 functions containing a head-moving primitive) plus canonical core helpers; differently-named custom wrappers that call pskb_may_pull only through further indirection were not expanded beyond one level.
+    coverage_gap=Only net/ and the main driver trees (drivers/net, staging, atm, isdn, hsi, infiniband, scsi, block) were scanned; non-listed subsystems (fs, security, sound, virt) containing skb manipulation were not scanned.
+    coverage_gap=The 39 functions whose name extraction failed (marked '?', including net/core/filter.c bpf_skb_load_bytes-like helpers, net/ipv4/fou.c, net/ipv6/exthdrs.c loop walkers, net/x25/af_x25.c) were indexed but not individually followed up as helper-call targets.
+    coverage_gap=skb_cow/pskb_trim/skb_pad-heavy TX driver paths found by the index (tg3, bnx2x, i40e, e1000, dpaa, ena, etc.) were listed but not audited because the branch targets receive/dissect paths.
+    limitation=Purely static analysis with an automated textual scanner; no compilation, KASAN reproducer, or dynamic test was run, so both findings rest on code reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head semantics.
+    limitation=The phonet finding requires a non-linear or head-short skb reaching pep_get_sb on the Phonet PEP receive path; normal Phonet delivery may keep the frame linear, in which case pskb_may_pull is a no-op and the stale pointer stays valid.
+    limitation=Function-boundary detection is heuristic (column-0 braces with comment stripping), so multi-line K&R-style signatures, macros defining functions, and static inline helpers in headers may be mis-attributed or missed.
+    limitation=The x25 candidate was inspected only in the 271-345 range plus the caller x25_process_rx_frame; a full per-branch audit of every frame[] dereference against each preceding pull was not completed, so its 'safe' classification for the extended-branch refetches is based on the two refetch lines seen.
+    artifact=findings/i018.json
 - id: f010
   description: |-
-    intent=i017 snapshot=s01 branch=helper-internal-realloc status=complete
-    unresolved location=net/openvswitch/actions.c:687 conclusion=Read net/openvswitch/actions.c 480-800 and 1250-1300 to check each skb_ensure_writable() site for a header pointer cached before the call and used after it.
-    unresolved location=net/ipv4/netfilter/nf_nat_snmp_basic_main.c:189 conclusion=Read nf_nat_snmp_basic_main.c 150-260 and the ASN.1 walker to check whether pointers derived before skb_ensure_writable(skb, skb->len) are dereferenced after it.
-    unresolved location=net/sched/act_pedit.c:405 conclusion=Read net/sched/act_pedit.c 360-470 to check whether pedit caches an skb-data pointer or offset-derived address across skb_ensure_writable().
-    unresolved location=net/netfilter/xt_TCPMSS.c:89 conclusion=Read net/netfilter/xt_TCPMSS.c 60-170 to check for stale tcph or option pointers across skb_ensure_writable(skb, skb->len).
-    unresolved location=net/sched/act_skbmod.c:65 conclusion=Read net/sched/act_skbmod.c 30-140 to check whether skbmod caches eth/IP header pointers across skb_ensure_writable().
-    unresolved location=net/ipv4/netfilter/ipt_ECN.c:61 conclusion=Read net/ipv4/netfilter/ipt_ECN.c 20-110 to check whether iph/tcph cached before skb_ensure_writable() are dereferenced after it.
-    unresolved location=net/core/dev.c:3307 conclusion=Read net/core/dev.c 3280-3370 to check whether the address used for the checksum store is derived before skb_ensure_writable().
-    coverage_gap=net/netfilter/nf_conntrack_ftp.c was never opened; its help() calls the reallocating nf_nat_mangle_*_packet helpers and is the strongest remaining structural fit for this branch in s01.
-    coverage_gap=384 files in s01 containing pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/skb_realloc_headroom were enumerated by rg but only about eight were read.
-    coverage_gap=No cross-function pointer-flow scanner was built, so callbacks/dispatch tables invoked with (skb, ptr) pairs, helper-returned skb-data pointers, and pointers stored in per-connection state were never systematically enumerated.
-    coverage_gap=The other skb_ensure_writable() callers found by grep (net/sched/act_skbmod.c, act_pedit.c, net/ipv4/netfilter/arpt_mangle.c, ipt_ECN.c, xt_HL.c, xt_DSCP.c, xt_TCPOPTSTRIP.c, nft_payload.c, net/core/filter.c) were never read.
-    coverage_gap=nf_nat_mangle_tcp_packet()/nf_nat_mangle_udp_packet() in net/netfilter/nf_nat_helper.c were never read to confirm their internal skb_ensure_writable()/pskb_expand_head() and to enumerate every caller that keeps an alias.
-    coverage_gap=drivers/net, wireless (ath10k/11k/12k, mac80211), net/tipc, net/bluetooth, net/batman-adv, net/l2tp, net/x25 and fs/ call sites of the realloc helpers were only touched by the file-list enumeration, never opened.
-    coverage_gap=No compilation, KASAN harness, or static analyzer was run against s01; every conclusion rests on source reading alone.
-    limitation=Bounded negative result for the caller side: in every candidate actually read (ip_vs_ftp out/in, icmp_ndo_send, nft_exthdr tcp set/strip, seg6_do_srh_encap), the code either derives its skb-data pointer after the reallocating call or refetches it afterwards, so no violated invariant was observed.
-    limitation=The search was stopped at the finalize directive after ~10 source reads; the helper-API table (pskb_may_pull, pskb_expand_head, skb_ensure_writable, __skb_grow, pskb_pull family) was built but most of its callers were never examined.
-    limitation=Reachability preconditions (a cloned or nonlinear skb actually reaching each candidate path, e.g. via GRO or a shared socket buffer) were not analyzed for any candidate, so safe classifications are code-order findings, not path-coverage proofs.
-    artifact=findings/i017.json
+    intent=i006 snapshot=s05 branch=pskb-may-pull-stale-pointer status=complete
+    finding location=net/802/garp.c:433-471 confidence=high conclusion=garp_pdu_parse_attr() caches ga=skb->data, then pskb_may_pull(skb, attacker-controlled ga->len) can free the old skb head on a non-linear GARP PDU, and stale ga->len/ga->event/ga->data are read afterwards: slab use-after-free read on remote GARP/MRP receive.
+    finding location=net/802/garp.c:484-490 confidence=medium conclusion=garp_pdu_parse_msg() carries gm=skb->data across loop iterations while garp_pdu_parse_attr pulls the skb, so gm->attrtype is a loop-carried stale-head read after the head is reallocated: conditional slab use-after-free read in receive context.
+    finding location=drivers/net/ppp/ppp_generic.c:2810-2866 confidence=medium conclusion=ppp_ccp_peek() caches dp=skb->data+2, pulls pskb_may_pull(skb, CCP_LENGTH(dp)+2) with an attacker-controlled CCP length, then reads CCP_OPT_LENGTH(dp) and passes dp to comp/decomp_init without re-fetching: conditional slab use-after-free read of remote CCP options.
+    unresolved location=net/mac80211/rx.c:2571 conclusion=Follow up: determine whether rx->skb can be non-linear or head-short at net/mac80211/rx.c:2571 so pskb_may_pull moves the head under the cached TDLS tf pointer that is dereferenced in the same condition.
+    unresolved location=net/nsh/nsh.c:60 conclusion=Follow up: confirm nsh_pop() performs no post-pull dereference of nh (only the pre-pull length value is reused) and that skb_pull_rcsum(skb, length) on a moved head cannot read freed bytes.
+    coverage_gap=drivers/ pull sites beyond the automated hits (Ethernet NIC dissector loops, infiniband, cxgbi, xen-netfront, emulex, vmxnet3) were screened only by scanner output and never manually deep-read.
+    coverage_gap=Multi-function split shapes where the pointer is cached in one function and the pull happens in a callee or caller were only traced for the files inspected (nsh.c with OVS actions.c, nf_flow_table_ip.c helpers, igmp.c helpers, xfrm_policy.c).
+    coverage_gap=Head movers other than pskb_may_pull/pskb_expand_head/skb_try_make_writable/iptunnel_pull_header/pskb_trim_rcsum/skb_cow_head (e.g. direct __skb_pull_tail callers, pskb_carve, skb_cow_data) were only encountered incidentally.
+    coverage_gap=net/ipv4/igmp.c igmp_heard_query was read and re-fetches ih3 after both inner pulls, but ip_mc_check_igmp report/query paths and the net/ipv6/mcast.c analogues were not read.
+    coverage_gap=X.25, L2TP, LLC, batman-adv, openvswitch flow.c dissect helpers, bluetooth bnep/cmtp/hidp/rfcomm loops and netfilter SIP/conntrack helpers appeared in candidate scans but were not read in this snapshot.
+    coverage_gap=Cursors stashed in struct members or skb->cb (e.g. mrp_cb(skb)->mh, llc/phonet cb) and macro-hidden dereferences were not systematically enumerated.
+    coverage_gap=Whether typical receive-path skbs for GARP/MRP (bridge ingress after GRO) and PPP CCP (pppoe/pptp/async channels) are actually non-linear or head-short was not measured empirically; the UAF claims are conditional on that precondition.
+    limitation=Purely static source reading; no kernel build or KASAN reproducer was possible (no .config in the snapshot, kernel headers not self-contained for a userspace compile), so all findings rest on the semantics of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head.
+    limitation=The garp.c and ppp_ccp_peek findings require a non-linear or head-short skb on the receive path and (for GARP) a GVRP/MVRP applicant enabled on the receiving bridge port, both configuration- and aggregation-dependent.
+    limitation=Function-boundary detection in the automated scanners is regex-based (column-0 definitions), so a few candidates could have been mis-scoped or missed.
+    limitation=The search was stopped by an explicit finalize instruction after the three reported findings were read; the two unresolved candidates (mac80211 rx.c:2571, nsh.c:60) did not receive a confirming second read of their callers.
+    artifact=findings/i006.json
 - id: f011
   description: |-
-    intent=i019 snapshot=s03 branch=helper-internal-realloc status=complete
-    finding location=net/netfilter/nf_conntrack_sip.c:1685-1730 confidence=low conclusion=Hypothesized loop-carried stale alias: sip_help_tcp caches dptr into skb->data and reuses it after process_sip_msg/NAT hook calls that may skb_ensure_writable-move the head; callee-side *dptr refetch not yet verified.
-    unresolved location=net/netfilter/nf_nat_sip.c:294 conclusion=Read each nf_nat_sip mangle helper after skb_ensure_writable to see if *dptr is refetched; a missed reassignment converts the sip_help_tcp candidate into a confirmed UAF read.
-    unresolved location=net/netfilter/nf_conntrack_sip.c:1135 conclusion=Trace *dptr usage across NAT hook invocations in process_sdp_info/set_expected_rtp to check the alias is refreshed after each mangle.
-    unresolved location=net/netfilter/ipvs/ip_vs_ftp.c:270 conclusion=Read the ip_vs_ftp functions containing lines 270 and 436 plus their callers to check whether a caller-held skb-data pointer survives skb_ensure_writable.
-    coverage_gap=A whole-tree scan of s03 found 437 net/ and drivers/ files calling pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow(_head)/skb_unshare/skb_share_check/skb_realloc_headroom, but only a first-pass helper-signature list was produced and no caller-side alias check was done.
-    coverage_gap=Netfilter conntrack/NAT helper families never read for this branch: nf_conntrack_h323/nf_nat_h323, nf_conntrack_pptp, nf_conntrack_irc, nf_conntrack_amanda, nf_conntrack_snmp_basic, and all of nf_conntrack_sip/nf_nat_sip outside the lines cited.
-    coverage_gap=drivers/ candidates from the earlier i004 scan (drivers/net/amt.c, gtp.c, vxlan_core.c, vxlan_mdb.c, ipvlan_core.c, sfc siena ptp.c, iwlwifi mei net.c, fcoe.c, pptp.c, pppoe.c) were never read for helper-internal realloc.
-    coverage_gap=skb-data pointers stored in per-connection/per-request structs (nf_conn help priv, ip_vs_conn app data) that outlive a nested skb call were not enumerated at all.
-    coverage_gap=Callback/dispatch tables invoked with (skb, ptr) pairs and API pairs where one function returns a pointer into an skb that a second function then mutates were not enumerated.
-    coverage_gap=Non-network trees (fs/, net/sunrpc, io_uring, security/) and all .h headers were not audited for this pattern.
-    limitation=The intent was stopped right after startup on direct instruction: evidence is limited to the seed, the i004 fact card, one file-count grep, one helper-signature scan, and grep/sed reads of nf_conntrack_sip.c, nf_nat_sip.c and ip_vs_ftp.c line numbers; no candidate was fully verified.
-    limitation=The helper-signature scan's raw-pointer heuristic mostly matched non-skb struct pointers (e.g. struct amt_dev *), so its several hundred hits are largely false positives and were not triaged.
-    limitation=No compilation or KASAN reproduction was possible: the s03 tree is read-only with no top-level Kbuild, so every classification rests on source reading alone.
-    limitation=The one finding is a low-confidence hypothesis: the callee-side *dptr refetch in nf_nat_sip was never read, so the realloc-to-stale-deref link is unproven.
-    limitation=The seed site net/phonet/pep.c:55-59 is present unfixed in s03 but excluded as a demonstration; i004's confirmed drivers/net/ppp/ppp_generic.c:3151-3156 is within-function, not helper-internal, and is not re-reported here.
-    artifact=findings/i019.json
+    intent=i012 snapshot=s01 branch=dissector-loop-stale-cursor status=complete
+    finding location=net/802/garp.c:447-485 confidence=high conclusion=GARP attribute dissector caches ga=skb->data then pskb_may_pull(skb,ga->len) frees the non-linear skb head, and stale ga->len/ga->event/ga->data are read after the pull: receive-path slab UAF read, same mechanism as the seed.
+    finding location=net/802/garp.c:496-505 confidence=high conclusion=garp_pdu_parse_msg carries gm=skb->data across the while(skb->len>0) loop while garp_pdu_parse_attr pulls the skb, so the gm->attrtype read at 504 is a loop-carried stale-head read in receive context.
+    finding location=net/phonet/pep.c:52-66 confidence=high conclusion=Seed bug unpatched: pep_get_sb() stale ph across pskb_may_pull(ph->sb_len) is read-modify-written after the pull, called per-iteration in the while(n_sb>0) sub-block loops of pep_connresp_rcv and pep_sock_accept.
+    finding location=net/mpls/af_mpls.c:198-214 confidence=medium conclusion=MPLS label-stack loop caches hdr=mpls_hdr(skb)+label_index, then pskb_may_pull at 198/207 linearizes the head and (hdr+1) is dereferenced for v4hdr/v6hdr after the pull: stale-pointer UAF read on the forward path.
+    unresolved location=net/ipv6/exthdrs.c:113 conclusion=Follow up: confirm whether a cloned non-linear IPv6 skb can reach ipv6_parse_hopopts so ipv6_hop_jumbo's pskb_trim_rcsum -> pskb_expand_head makes ip6_parse_tlv's nh cursor stale for later nh[off] reads in the same TLV loop.
+    unresolved location=net/ipv6/ip6_tunnel.c:666 conclusion=Follow up: trace ip6ip6_err/ip4ip6_err callers in the ICMPv6 error path to confirm no pointer into skb head is cached before the pskb_may_pull at 597/666 and reused after it.
+    unresolved location=net/bridge/br_multicast.c:2779 conclusion=Follow up: determine whether the pre-pull nsrcs/type values carried across the ip_mc_may_pull sized by nsrcs can make the post-pull grec_src walk read beyond the actually-linearized bytes on a non-linear IGMPv3 report.
+    coverage_gap=The ~80 pull-primitive hits under drivers/ (Ethernet NIC loops, qedf FIP descriptor walker, xen-netfront, niu, macb, mlx5) were only enumerated by the automated loop/pull scans and never deep-read, so driver-side dissector loops are unexamined in s01.
+    coverage_gap=Non-net subsystems (netfilter x_tables, bluetooth bnep/cmtp/hidp, nfc, can, ieee802154, mac80211 TLV walkers, TIPC, SCTP) appeared in neither scan because the second scan was limited to net/ and drivers/ files containing pull primitives; no cb- or struct-stashed cursor audit was done.
+    coverage_gap=Patterns where the cursor is cached in a helper and the pull happens in a caller (or vice versa) across function boundaries were only covered for the garp/mrp/pep/mpls/br_multicast/ip6_tunnel/exthdrs clusters actually read; a regex scan cannot see cross-function cursor carry.
+    coverage_gap=Head movers other than pskb_may_pull/__pskb_pull_tail (skb_cow_head, skb_try_make_writable, pskb_expand_head, skb_unclone, direct __skb_pull_tail) were only encountered incidentally; they were not used as the primary search primitive, so loops trimmed/linearized by them were not enumerated.
+    coverage_gap=Whether real receive-path skbs are non-linear (GRO/aggregation producing skb_headlen < ga->len for GARP, < sb_len for Phonet PEP, < mpls_hdr_len+20 for MPLS) was not measured empirically; all reported findings are conditional on that precondition.
+    limitation=Purely static reading plus a user-space ASAN model of the cursor sequence; no kernel build or KASAN reproducer was run (the snapshot has no .config), so the UAF rests on the pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head free of the old head.
+    limitation=All findings require a non-linear (or head-short) skb on the dissect path and protocol/config preconditions: GARP/MRP applicant (GVRP/MVRP) enabled on the receiving bridge port, a Phonet PEP peer, an MPLS route with rt_nhn > 1.
+    limitation=Search was bounded to two automated scans (loop-within-70-lines and brace-nested pull-inside-loop over net/ and drivers/, ~500 raw hits) plus deep reads of the strongest ~15 functions; the remaining pskb_may_pull sites were not exhaustively read.
+    limitation=The mpls/af_mpls.c finding is medium confidence because reachability of mpls_multipath_hash with a non-linear skb (rt_nhn > 1 and headlen < mpls_hdr_len + 20) was not proven; the ip6_parse_tlv/ipv6_hop_jumbo clone-precondition candidate remains unresolved for the same reason.
+    limitation=Investigation was stopped by an explicit finalize instruction after the garp.c, pep.c, af_mpls.c findings and the ASAN confirmation; the three unresolved candidates (exthdrs nh cursor, ip6_tunnel err path, br_multicast pre-pull value carry) were not completed.
+    artifact=findings/i012.json
 - id: f012
   description: |-
-    intent=i014 snapshot=s03 branch=pull-inside-parse-loop status=complete
-    finding location=net/mpls/af_mpls.c:221-238 confidence=medium conclusion=mpls_multipath_hash() reuses hdr (derived 196) after pskb_may_pull at 221/230 may reallocate the head, so v4hdr/v6hdr reads at 225-237 are slab UAF reads on non-linear MPLS packets.
-    finding location=net/ipv6/mcast.c:1469-1490 confidence=medium conclusion=__mld_query_work refetches mlh2 after each pskb_may_pull (1472, 1489); the nsrcs read at 1485 is covered by the earlier 1469 pull, so no stale-pointer reuse is reachable - safe as read.
-    finding location=net/802/garp.c:447-457 confidence=medium conclusion=s03's garp_pdu_parse_attr refetches ga right after pskb_may_pull(skb, ga->len) (line 455), so ga->event/ga->data/dlen use the fresh alias - safe as read, unlike the s04/s05 unfixed form.
-    finding location=net/sched/act_pedit.c:431-436 confidence=low conclusion=act_pedit's per-key loop (400) derives d at 431 and uses it at 436 before any skb_cow/skb_ensure_writable (455-469), and derives ptr at 472 after them, so no loop-carried stale skb pointer survives - safe as read.
-    unresolved location=net/sched/act_csum.c:561 conclusion=Trace tcf_csum_ipv6_hopopts and the loop-carried ip6h/pl state in tcf_csum_ipv6 to confirm no pre-pull alias is dereferenced after the do/while pskb_may_pull at 561.
-    unresolved location=net/ipv6/exthdrs.c:118 conclusion=Read s03's ip6_parse_tlv loop (net/ipv6/exthdrs.c near line 118) to check whether nh/opt is refetched after every branch that can call pskb_may_pull or pskb_expand_head.
-    unresolved location=net/phonet/pep.c:56 conclusion=Seed location net/phonet/pep.c pep_get_sb (56-59) is the unfixed stale-ph-after-pskb_may_pull form in s03; excluded from findings as the supplied demonstration seed.
-    unresolved location=net/lapb/lapb_subr.c:149 conclusion=lapb_decode re-derives skb->data[i] at each use after each pskb_may_pull, so it looks safe; confirm the non-extended branch and callers cache no header pointer across pulls.
-    unresolved location=drivers/net/ethernet/mellanox/mlx5/core/en_rx.c:2067 conclusion=Read mlx5e_handle_rx_cqe_mpwrq_rep around line 2067 to check whether a head pointer derived before the in-loop __pskb_pull_tail is reused after it.
-    unresolved location=drivers/net/xen-netfront.c:1181 conclusion=Read the xen-netfront RX loop around line 1181 to check for a head pointer cached across __pskb_pull_tail iterations; trust model is Xen grant pages, not a wire protocol.
-    unresolved location=net/bluetooth/bnep/core.c:517 conclusion=Read bnep_session around 517 (and hidp_session_run 1256/1269) to check whether a pre-skb_linearize header pointer is dereferenced after the linearize.
-    unresolved location=net/netfilter/nf_conntrack_proto_sctp.c:309 conclusion=Read sctp_print_conntrack and the SCTP chunk walk in nf_conntrack_proto_sctp.c to check whether a chunk/header pointer cached before skb_ensure_writable(309) is dereferenced after it.
-    unresolved location=net/bridge/br_multicast.c:3588 conclusion=Read the br_multicast querier parser around 3588-3597 to check whether the mld/mld2q pointer derived before one pskb_may_pull is dereferenced after the other.
-    coverage_gap=Only functions whose own body contains a for/while/do loop with a pull/linearize/cow call were machine-triaged (53 hits in s03); parsers whose pull lives in a helper (skb_make_writable, skb_ensure_writable, pskb_may_pull wrappers) called from a looping caller were not systematically cross-file -...
-    coverage_gap=Caller-side second pass (get_next_*-style helpers like pep_get_sb invoked in a while loop by an skb-owning caller) was only sampled for phonet, garp, lapb and ipv6/mcast; other net/ subsystems (tipc, l2tp, x25, openvswitch, xfrm, can, 6lowpan, nfc, ieee802154, dsa) were never caller-checked.
-    coverage_gap=drivers/, fs/, security/ trees containing pull/linearize calls (322 files with pull-family calls) were listed by scan but their loop bodies were not individually reviewed beyond the automated pass.
-    coverage_gap=No compilation, KASAN reproducer, or static analyzer (smatch/sparse) run was performed: the s03 tree has no top-level Kbuild Makefile and is read-only, so no candidate was dynamically confirmed in this session.
-    coverage_gap=Indirect reallocation vectors (pskb_expand_head, skb_realloc_headroom, skb_cow/skb_cow_head, skb_unshare/skb_share_check reached via unrelated helpers between pointer derivation and use) were not traced interprocedurally.
-    coverage_gap=The pointer-derived-before-loop scanner returned zero hits because of a loop-header parsing bug on multi-line for-statements; only the independent pull-inside-loop scan (53 hits) and manual reads are evidence, so pre-loop-derived pointers used after in-loop pulls are under-covered.
-    limitation=Stopped by intent-finalization instruction: after the automated loop-with-pull triage (53 hits) and manual review of mpls_multipath_hash, tcf_csum_ipv6, __mld_query_work, garp_pdu_parse_attr, lapb_decode and act_pedit, no loop-carried (iteration N pull invalidating iteration N+1 pointer)...
-    limitation=The mpls_multipath_hash finding is a static-read hypothesis: it requires CONFIG_MPLS, an MPLS multipath route with more than one alive nexthop, and a non-linear skb reaching mpls_forward (e.g. via GRO/tunnel decap) for the UAF read to trigger; pskb_may_pull is a no-op for already-linear heads.
-    limitation=Kernel release/version of snapshot s03 was not identified (no top-level Makefile), so it is unknown whether the reviewed sites match a specific upstream fix state; no Git history was available in this read-only workspace.
-    limitation=Conclusions rest on direct reading of the listed functions plus two scripted structural scans; no line-number-precise dominance analysis of pull versus later pointer reads was automated, and the 'safe' classifications cover only the cited lines, not callers or inlined helpers.
-    limitation=The four low/medium-confidence findings for mcast.c, garp.c and act_pedit.c are classified as safe-by-refetch or safe-by-dominance from single manual passes; they are reported as findings to preserve the evidence but carry medium/low confidence because no dynamic or automated verification was -...
-    artifact=findings/i014.json
+    intent=i003 snapshot=s02 branch=pskb-may-pull-stale-pointer status=complete
+    finding location=net/phonet/pep.c:57-79 confidence=high conclusion=pep_get_sb() in net/phonet/pep.c caches a skb_header_pointer into the skb head, lets attacker sb_len drive pskb_may_pull that can free the head, then writes/reads the stale pointer: slab UAF read/write on remote Phonet PEP receive.
+    finding location=net/decnet/dn_route.c:550-575 confidence=high conclusion=dn_route_rx_long() in net/decnet/dn_route.c caches ptr=skb->data before pskb_may_pull(skb,21), then dn_eth2dn(ptr)/memcmp(ptr,...)/*ptr++ read the freed old head: slab UAF read on remote DECnet frames.
+    finding location=net/decnet/dn_route.c:590-601 confidence=high conclusion=dn_route_rx_short() in net/decnet/dn_route.c dereferences cb->dst/*ptr reads from ptr captured before pskb_may_pull(skb,6): slab UAF read of attacker DECnet header bytes on receive.
+    finding location=net/decnet/dn_nsp_in.c:722-760 confidence=high conclusion=dn_nsp_rx_packet() in net/decnet/dn_nsp_in.c reads cb->nsp_flags/dst_port/src_port from ptr cached before pskb_may_pull(skb,2)/(3)/(5): slab UAF read of remote NSP header bytes.
+    finding location=net/802/garp.c:436-474 confidence=high conclusion=garp_pdu_parse_attr() in net/802/garp.c caches ga=skb->data then pskb_may_pull(skb, ga->len) with attacker len can free the head, and stale ga->len/ga->event/ga->data are read afterwards: receive-path slab UAF read.
+    finding location=drivers/scsi/fcoe/fcoe.c:1381-1403 confidence=medium conclusion=fcoe_rcv() in drivers/scsi/fcoe/fcoe.c reads &eh->h_dest[3] from eh=eth_hdr(skb) cached before pskb_may_pull(skb, FCOE_HEADER_LEN): conditional slab UAF read on remote FCoE frames.
+    unresolved location=net/ipv6/mcast.c:1419 conclusion=Follow up: confirm whether the mlh2 derefs at net/ipv6/mcast.c:1419 run on a path where the 1384 pskb_may_pull already moved the head while mlh2 was last derived at 1369/1387, making mld_marksources read freed head bytes.
+    unresolved location=net/bridge/br_multicast.c:1474 conclusion=Follow up: confirm br_ip6_multicast_query() at net/bridge/br_multicast.c:1474 reads ip6h->saddr from a head reallocated by the pskb_may_pull calls at 1450/1459 on non-linear MLD query skbs.
+    unresolved location=net/mac80211/rx.c:3913 conclusion=Follow up: determine whether the fast-rx skb at net/mac80211/rx.c:3855 can be non-linear so pskb_may_pull moves the head under the cached hdr dereferenced at 3913 and in ieee80211_sta_rx_notify.
+    unresolved location=net/mac80211/rx.c:2560 conclusion=Follow up: confirm whether the skb at net/mac80211/rx.c:2560 can be non-linear after __ieee80211_data_to_8023 so pskb_may_pull reallocates the head under the cached tf dereferenced at 2562.
+    unresolved location=net/ipv6/ip6_output.c:350 conclusion=Follow up: confirm ip6_forward_proxy_check() reads hdr->daddr at net/ipv6/ip6_output.c:350 from a head moved by the 323 pskb_may_pull on non-linear proxied NDP packets.
+    unresolved location=net/ipv4/xfrm4_policy.c:132 conclusion=Follow up: determine whether _decode_session4() at net/ipv4/xfrm4_policy.c can see a non-linear skb so its pskb_may_pull calls free the head under the cached iph read at 132/212-215.
+    coverage_gap=Only same-function acquisition-then-pull-then-deref shapes were enumerated; helpers that cache a pointer and let a caller (or a callee like ip_mc_check_igmp/ipv6_mc_check_mld) do the pull were not systematically traced.
+    coverage_gap=drivers/ pull sites beyond the automated hits (Ethernet NIC dissectors, infiniband, cxgbi, xen-netfront, emulex, vmxnet3, sfc ptp) were screened only by scanner output and never deep-read except fcoe.c.
+    coverage_gap=Head movers other than pskb_may_pull/pskb_may_pull_reason (skb_cow_head, skb_linearize, skb_try_make_writable, iptunnel_pull_header, pskb_trim, __skb_pull_tail direct calls) were only encountered incidentally, not searched as the primary primitive in this snapshot.
+    coverage_gap=Non-net subsystems (netfilter x_tables, bluetooth, nfc, can, ieee802154 TLV walkers) containing pskb_may_pull were not audited.
+    coverage_gap=Whether typical receive-path skbs (DECnet ETH_P_DNA_RT, Phonet PEP, GARP on bridge ingress, FCoE) are actually non-linear/cloned was not measured; the UAFs are conditional on that precondition.
+    coverage_gap=Pointers cached in struct members or skb->cb (mrp_cb, llc/phonet cb) and macro-hidden dereferences were not enumerated; only textual same-function locals were scanned.
+    limitation=No kernel was built or run (snapshot has no .config): all findings rest on source reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1604-1614) freeing the old head, not on an observed KASAN report.
+    limitation=Every reported UAF is conditional on a non-linear or head-short (or cloned) skb reaching the site; for DECnet and Phonet the normal driver path may deliver linear frames, in which case pskb_may_pull is a no-op and the stale pointer stays valid.
+    limitation=The decnet and fcoe findings additionally require the respective protocol stack to be configured (DECnet addressing/Ethernet FCoE interface), which constrains real-world reachability.
+    limitation=Function-boundary detection in the four automated scanners is regex-based, so a few candidates may have been mis-scoped or missed; roughly 60 flagged functions were triaged and about 15 deep-read before the finalize instruction stopped the search.
+    limitation=The six unresolved candidates (mcast.c, br_multicast.c, mac80211 rx.c x2, ip6_output.c, xfrm4_policy.c) each received only one partial read of the surrounding receive path; no confirming second read or caller trace was completed.
+    artifact=findings/i003.json
 - id: f013
   description: |-
-    intent=i020 snapshot=s04 branch=helper-internal-realloc status=complete
-    finding location=net/batman-adv/gateway_client.c:686-697 confidence=low conclusion=batadv_gw_out_of_range() caches ethhdr=(struct ethhdr*)skb->data then dereferences it after batadv_get_vid(skb,0), a helper its own doc says may reallocate skb data; conditional stale-pointer read, low confidence, unproven realloc reachability.
-    unresolved location=net/batman-adv/mesh-interface.c:266 conclusion=Read mesh-interface.c 255-285 to confirm ethhdr/other skb-data pointers are re-derived after batadv_gw_dhcp_recipient_get() rather than reused stale.
-    unresolved location=net/ipv6/exthdrs.c:191 conclusion=Determine whether ipv6_hop_calipso() (exthdrs.c:1039) or ip6_tlvopt_unknown() (exthdrs.c:65) internally call pskb_may_pull/pskb_expand_head, which would leave ip6_parse_tlv's hdr/nh aliases stale for the next TLV iteration.
-    coverage_gap=Session was interrupted at checkpoint status=started with zero candidates, so only net/batman-adv plus a line-number grep of net/ipv6/exthdrs.c was read in snapshots/s04; every other subsystem is unsearched for this branch.
-    coverage_gap=Callbacks/dispatch tables invoked with (skb, ptr) or (skb, offset) pairs (netfilter hooks, sched act_ife/act_pedit meta ops, phonet/tipc/l2tp/x25 state machines) were not enumerated or traced interprocedurally.
-    coverage_gap=API pairs where one function returns a pointer into an skb and a second function mutates that skb were not cross-file matched; the return-pointer-then-mutate shape is entirely unexamined in s04.
-    coverage_gap=skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call were not searched for in s04.
-    coverage_gap=Whether main.c:581's pskb_may_pull(skb, header_len + VLAN_ETH_HLEN) is inside batadv_get_vid(), and whether batadv_gw_out_of_range() has callers other than mesh-interface.c, were not verified; drivers/, fs/, security/, arch/ were not searched at all.
-    coverage_gap=Known s04 sites from Facts f004/f009 (drivers/net/wan/hdlc_fr.c fr_rx, net/802/garp.c, net/sched/act_pedit.c, batadv fragmentation.c/multicast.c/main.c skb_share_check sites) were only grep-enumerated, not re-read for the caller/callee helper-internal-realloc split.
-    limitation=Finalization was constrained: only targeted source reads were permitted and five were used (one over the stated budget of four), so no broad audit of snapshots/s04 was possible in this session.
-    limitation=The single reported finding is a static source-reading hypothesis: the reallocating helper call (batadv_get_vid) is documented as possibly reallocating but its body and the caller set were never read, and on the presumed path an 18-byte pull is already satisfied, so no runtime or KASAN confirmation was possible.
-    limitation=No compilation, reproducer harness, or static analyzer run was performed; all conclusions rest on direct reading of the listed batman-adv functions plus two grep line-number enumerations.
-    limitation=No Git history, upstream fix metadata, or cross-snapshot comparison was available, so fixed-versus-unfixed status of any candidate relative to upstream could not be determined.
-    artifact=findings/i020.json
+    intent=i021 snapshot=s05 branch=callee-hidden-pull-invalidation status=complete
+    finding location=net/bridge/br_multicast.c:1002-1012 confidence=medium conclusion=MLDv2 group-record loop caches grec=skb->data+len and keeps using grec->grec_type/grec_mca across the next iteration's ipv6_mc_may_pull->pskb_may_pull, so a non-linear MLD report can make these reads hit the freed old skb head: conditional slab UAF read on bridge multicast receive.
+    unresolved location=net/mpls/af_mpls.c:174 conclusion=Follow up: determine whether the skb reaching mpls_multipath_hash from mpls_forward (only sizeof(mpls_shim_hdr) pre-pulled) can be head-short/non-linear so pskb_may_pull at 199/208 frees the head under the cached hdr used for v4hdr/v6hdr at 201/212.
+    unresolved location=net/ipv6/exthdrs.c:118 conclusion=Follow up: confirm whether pskb_expand_head inside ipv6_dest_hao (cloned-skb case) can invalidate ip6_parse_tlv's cached nh so the next loop iteration's nh[off]/nh[off+1] reads hit the freed head on a receive-path skb.
+    coverage_gap=drivers/ pull sites (Ethernet NIC dissector loops, infiniband, cxgbi, xen-netfront, emulex, vmxnet3, ppp) were not searched at all in this intent; prior-snapshot coverage of them was grep-only.
+    coverage_gap=net/netfilter (44 files), net/ipv6/netfilter, net/ipv4/netfilter and net/bridge/netfilter pull sites were not enumerated or read for caller-held pointers across helpers.
+    coverage_gap=Patterns where the cached pointer is stashed in a struct member, skb->cb, or returned by a helper (only mrp_cb(skb)->mh/vah was checked) were not systematically enumerated.
+    coverage_gap=Non-net subsystems from prior scans (bluetooth bnep/cmtp/hidp/rfcomm, batman-adv fragmentation, mac80211 wep/wpa/rx, nsh, openvswitch, l2tp, x25, llc, phonet beyond pep_get_sb) were not re-read for the inter-procedural shape.
+    coverage_gap=The tipc, dsa, sched/act_*, ipvs, xfrm, caif, decnet, tls, sctp, rxrpc, qrtr, nfc/nci, ife, sunrpc and ieee802154 files that appeared in the pull-primitive density list were never opened.
+    limitation=Purely static source reading under an explicit finalize instruction; no kernel build, KASAN reproducer, or dynamic test was run, so the br_multicast.c MLD2 finding rests on the semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head.
+    limitation=The br_multicast.c finding requires a non-linear or head-short skb entering br_ip6_multicast_mld2_report (bridge multicast snooping enabled, MLDv2 report on a multicast destination) and that the pull at 1004 actually reallocates; that precondition was not measured empirically.
+    limitation=The mpls af_mpls.c and exthdrs.c candidates were left unresolved because their reachability preconditions (head-short/MPLS rx skb; cloned skb with MIP6 HAO on receive) were not traced to a concrete packet path before the finalize cutoff.
+    limitation=Search was bounded to a pull-primitive density listing plus targeted reads of net/802, net/mpls, net/ipv6 (ip6_tunnel, ip6_gre, exthdrs, seg6, calipso, mcast_snoop), net/bridge/br_multicast.c and net/ipv4/igmp.c; helpers that pull through more than one level of indirection were not expanded.
+    limitation=The stale grec read in the MLD2 loop is a read-only use (grec_type/grec_mca feed group database updates), so impact is limited to reading freed-memory bytes into parsed protocol fields, not a write.
+    artifact=findings/i021.json
 - id: f014
   description: |-
-    intent=i021 snapshot=s05 branch=helper-internal-realloc status=complete
-    finding location=net/802/garp.c:435-471 confidence=medium conclusion=garp_pdu_parse_attr() caches ga=skb->data at line 435, pskb_may_pull(skb,ga->len) at line 439 may realloc the head, and stale ga is dereferenced at lines 447/471 (ga->event, ga->data), a slab UAF read on non-linear GARP PDUs.
-    unresolved location=net/802/garp.c:484 conclusion=Need to confirm whether the nested pskb_may_pull inside garp_pdu_parse_attr can move the head while gm still points at the pre-pull address, making the loop-carried gm->attrtype read a stale-pointer dereference.
-    unresolved location=net/802/mrp.c:747 conclusion=Confirm no mrp parse helper ever pulls/linearizes the skb between storing mrp_cb(skb)->mh and the later mh->attrlen reads; today the only helper calls are skb_copy_bits and offset arithmetic, which do not move the head.
-    unresolved location=net/phonet/pep.c:55 conclusion=This snapshot's pep_get_sb() is the seed location in the pre-fix form and is excluded from reporting; it is recorded only to confirm s05 carries the vulnerable form of the seed bug.
-    unresolved location=net/xfrm/xfrm_policy.c:3401 conclusion=Trace whether the loop-carried nh/exthdr in decode_session6 are always re-derived after each pskb_may_pull and whether hdr = ipv6_hdr(skb) is ever read after a pull, notably in the NEXTHDR_FRAGMENT and IPPROTO_MH branches.
-    unresolved location=net/mpls/af_mpls.c:202 conclusion=Confirm whether the bottom-label pskb_may_pull at line 199/208 reallocates while hdr still points at the pre-pull address, making v4hdr->version/saddr and v6hdr->saddr/daddr reads stale; hdr is cached only within one label_index iteration.
-    coverage_gap=Only net/802/garp.c, net/802/mrp.c, net/phonet/pep.c, net/xfrm/xfrm_policy.c (decode_session4/6) and net/mpls/af_mpls.c were deep-read; the other ~360 s05 files containing reallocating skb helpers were only ranked by call count, never opened.
-    coverage_gap=helpers named in the branch definition (callbacks/dispatch tables invoked with (skb, ptr) pairs, per-connection structs holding skb-data pointers, API pairs returning a pointer that a second call mutates) were never systematically enumerated in s05.
-    coverage_gap=Structural fits left unread include net/batman-adv/routing.c, net/openvswitch/actions.c and flow.c, nf_nat_proto.c, net/mac80211/rx.c and wpa.c, ipvs/ip_vs_xmit.c, net/x25/{af_x25,x25_in}.c, net/caif/cfpkt_skbuff.c, net/sched/act_csum.c, net/tipc/msg.c and drivers/net/ppp/ppp_generic.c.
-    coverage_gap=Indirect realloc vectors (pskb_expand_head, skb_realloc_headroom, skb_cow/skb_cow_head, skb_unshare/skb_share_check, skb_linearize, skb_ensure_writable, __skb_grow reached via nested helpers between pointer derivation and use) were not traced interprocedurally in s05.
-    coverage_gap=No compilation, KASAN reproducer, or static analyzer (smatch/Coccinelle) run was performed against s05, so no candidate was dynamically confirmed in this session.
-    coverage_gap=s05's kernel revision, config and reachable-CONFIG set were not identified, so reachability of each candidate receive path (e.g. CONFIG_GARP/CONFIG_MRP/CONFIG_PHONET) is unverified.
-    limitation=The garp_pdu_parse_attr() finding is a static-read hypothesis: no KASAN run or non-linear GARP PDU reproducer was executed, and the pull only reallocates for non-linear input, so triggering requires a crafted non-linear GARP frame.
-    limitation=Only five functions were fully read before the finalize directive; all other s05 candidates rest on grep-call-count ranking alone and were never line-verified.
-    limitation=Reachability preconditions (a genuinely non-linear or cloned skb actually reaching each candidate path, e.g. via GRO, fragmentation or a shared socket buffer) were not analyzed for any candidate.
-    limitation=No automated pointer-flow or dominance analysis of pull-versus-later-dereference ordering was performed; conclusions rest on direct reading of the listed functions only.
-    limitation=The seed location net/phonet/pep.c pep_get_sb is present in s05 in the unfixed form but is the demonstration seed and is deliberately excluded from the findings list.
-    artifact=findings/i021.json
+    intent=i005 snapshot=s04 branch=pskb-may-pull-stale-pointer status=complete
+    finding location=net/802/garp.c:447-461 confidence=high conclusion=garp_pdu_parse_attr() in s04 caches ga=skb->data, lets attacker ga->len drive pskb_may_pull that can free the old head, then reads stale ga->len/ga->event/ga->data: receive-path slab UAF read on GARP/MRP PDUs.
+    finding location=net/phonet/pep.c:55-65 confidence=high conclusion=pep_get_sb() in s04 is the unpatched seed-mechanism instance: ph from skb_header_pointer is written/read after attacker-sb_len-driven pskb_may_pull can move the head, slab UAF read/write on remote Phonet PEP receive.
+    finding location=net/802/garp.c:498-504 confidence=medium conclusion=garp_pdu_parse_msg() carries gm=skb->data across loop iterations while garp_pdu_parse_attr pulls the skb, so gm->attrtype is a loop-carried stale-head read after head reallocation: conditional slab UAF read in receive context.
+    coverage_gap=The automated acquisition-then-pull-then-deref scan of s04 ran but produced a zero-byte output file, so candidate enumeration relied on spot-verified seed/garp reads, per-file pskb_may_pull counts, and prior-intent s04 hit lists; the full 450-site list was not re-triaged here.
+    coverage_gap=High-count pull files in s04 counted but not deep-read: net/openvswitch/flow.c, net/x25/af_x25.c+x25_in.c, net/sched/act_csum.c+act_nat.c, net/xfrm/xfrm_input.c, net/netfilter/nf_flow_table_ip.c, net/ipv6/seg6_local.c+exthdrs.c, net/hsr/hsr_forward.c, net/batman-adv/routing.c+gateway_client.c.
+    coverage_gap=drivers/ pull sites (182 files contain pskb_may_pull, mostly under drivers/) were only screened via prior s04 automated hits (geneve, macsec, vxlan, ath10k, iwlwifi, solos-pci) and none were deep-read in this session.
+    coverage_gap=Head movers other than pskb_may_pull/pskb_may_pull_reason (pskb_expand_head, skb_cow_head, skb_try_make_writable, iptunnel_pull_header, direct __skb_pull_tail, pskb_trim) were not searched as the primary relocation primitive.
+    coverage_gap=Helper-split shapes where the pull happens in a caller/callee (e.g. ip_mc_check_igmp/ipv6_mc_check_mld wrappers) and pointers cached in struct members or skb->cb were not traced; the AMT drivers/net/amt.c sites flagged for s04 by facts f002/f003 were not re-read.
+    coverage_gap=Whether bridge-ingress GARP/MRP and Phonet PEP receive skbs are actually non-linear or head-short was not measured; the UAF claims are conditional on that precondition.
+    limitation=Purely static source reading; no kernel build or KASAN reproducer was run, so the reported UAFs rest on the semantics of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head, not on an observed KASAN report.
+    limitation=Every reported UAF requires a non-linear or head-short (or cloned) skb reaching the site; if the receive path always delivers linear frames the pull is a no-op and the stale pointer stays valid.
+    limitation=The garp.c findings additionally require a GVRP/MVRP applicant to be enabled on the receiving bridge port; the phonet finding requires a Phonet PEP socket/pipe to exist, both configuration-dependent.
+    limitation=The automated scanner's own output for s04 was lost to a zero-byte file, so the candidate list is bounded by the manually verified sites and by prior-intent s04 hit lists; absence of other candidates is not proven.
+    limitation=The search was stopped by an explicit finalize instruction; the queued per-file counts above and the drivers/ screen were never deep-read.
+    artifact=findings/i005.json
 - id: f015
   description: |-
-    intent=i018 snapshot=s02 branch=helper-internal-realloc status=complete
-    finding location=net/netfilter/nf_conntrack_sip.c:1516-1557 confidence=low conclusion=SIP-TCP helper keeps a cached dptr into the skb head alive across a NAT hook that internally mangles via skb_make_writable/pskb_expand_head; the callee's *dptr reload and the pre-loop skb_linearize make a confirmed stale dereference unproven, so reported low-confidence only.
-    unresolved location=net/netfilter/nf_conntrack_h323_main.c:1177 conclusion=Trace whether get_tpkt_data's skb_header_pointer(skb, dataoff, *datalen, h323_buffer) at nf_conntrack_h323_main.c:1251 can return a pointer into skb->data that then survives the pskb_expand_head inside the nat_* hooks; if yes this is a confirmed helper-internal-realloc UAF.
-    unresolved location=net/ipv4/netfilter/nf_nat_h323.c:37 conclusion=Verify no caller of the set_*_addr/nat_* hooks in nf_conntrack_h323_main.c caches a raw skb-data pointer (rather than a static ASN.1 decode-buffer pointer) across a hook invocation that calls pskb_expand_head.
-    coverage_gap=nf_nat_ftp.c, nf_nat_irc.c, nf_nat_amanda.c, nf_nat_pptp.c and nf_conntrack_ftp.c in s02 were never read; they call the reallocating nf_nat_mangle_*_packet helpers and are direct structural fits for this branch.
-    coverage_gap=ip_vs_ftp.c (nf_nat_mangle_tcp_packet at line 271) and the skb_make_writable sites across net/netfilter/ipvs/ (ip_vs_xmit.c, ip_vs_proto_tcp/udp/sctp.c, ip_vs_app.c, ip_vs_core.c) were never read for a cached alias across the writable/pull.
-    coverage_gap=net/openvswitch/actions.c (9 skb_ensure_writable sites), net/sched/act_skbmod.c, act_pedit.c, net/ipv4/netfilter/ipt_ECN.c, xt_TCPMSS.c, xt_TCPOPTSTRIP.c, xt_DSCP.c, xt_HL.c, arpt_mangle.c, nft_payload.c, nf_nat_snmp_basic.c and net/core/filter.c were not read.
-    coverage_gap=drivers/, wireless (mac80211, ath*), net/tipc, net/bluetooth, net/l2tp, net/x25, net/phonet and fs/ call sites of pskb_may_pull/__pskb_pull_tail/pskb_expand_head/skb_linearize/skb_cow*/skb_unshare/skb_realloc_headroom were not enumerated or read in this session.
-    coverage_gap=Callbacks/dispatch tables invoked with (skb, ptr) pairs beyond the nf_nat_sip_hooks and h323 hook tables, and skb-data pointers stored in per-connection/per-request structs that outlive a nested skb call, were not systematically enumerated.
-    coverage_gap=nf_conntrack_h323_main.c was read only around the hook call sites, expect_* wrappers and get_tpkt_data; the RAS-side process_grq/process_rrq/process_acf/process_lcf family was not read.
-    coverage_gap=No compilation, KASAN harness or static-analyzer run was performed against s02; all classifications rest on source reading alone.
-    limitation=The investigation was stopped by the finalize directive after reading nf_nat_helper.c, nf_nat_h323.c, parts of nf_conntrack_h323_main.c, nf_nat_sip.c and nf_conntrack_sip.c; the helper-internal reallocation was confirmed in the callee, but no caller was proven to dereference a pre-realloc alias afterwards.
-    limitation=The single finding is low-confidence and its two legs are partly contradicted: mangle_packet() reloads *dptr after the mangle (nf_nat_sip.c:63) and sip_help_tcp linearizes the skb before caching dptr (nf_conntrack_sip.c:1513), so a confirmed stale-pointer dereference was not demonstrated.
-    limitation=Reachability preconditions (a non-linear, cloned, or tailroom-exhausted skb actually reaching each candidate path, e.g. via GRO or a shared socket buffer) were not analyzed for any candidate, so classifications are code-order findings, not path-coverage proofs.
-    limitation=No line-number-precise dominance analysis of the reallocating call versus later pointer reads was automated; conclusions rest on direct reading of the listed functions only.
-    artifact=findings/i018.json
+    intent=i024 snapshot=s03 branch=returned-skb-pointer-caller-pull status=complete
+    finding location=drivers/net/macsec.c:1163-1176 confidence=medium conclusion=macsec_handle_frame uses helper macsec_ethhdr() to cache the header pointer, pulls via pskb_may_pull/skb_unshare in the caller, but correctly re-fetches hdr at line 1176; no stale deref found.
+    finding location=net/sched/sch_cake.c:941-1017 confidence=low conclusion=CAKE qdisc helper getters cake_get_iphdr/cake_get_tcphdr return skb head pointers but no caller performs a head-moving call before dereferencing them; no stale-pointer deref established.
+    unresolved location=net/sched/sch_cake.c:1622 conclusion=Follow up: trace every cake_get_iphdr/cake_get_tcphdr/cake_hash caller for a pskb_may_pull/skb_try_make_writable between getter return and pointer dereference, including cake_enqueue and cake_classify paths.
+    coverage_gap=The automated helper-acquisition scan only tracked direct assignments var = helper(...); pointers passed to callees via out-parameters (**out) or stored into structs/skb->cb and dereferenced in a third function were not enumerated.
+    coverage_gap=Only helpers whose body literally returns an skb-derived pointer were treated as acquisition helpers; accessor macros in headers (e.g. cplhdr, geneve_hdr, dsa_etype_header_pos_rx, get_ptp_header_rx, x25_parse_*) were listed but their callers were not all deep-read.
+    coverage_gap=Pull wrappers beyond the grep list (e.g. ipv6_skip_exthdr, ip_mc_may_pull variants, driver-private linearize helpers, pskb_carve callers) were only partially modeled in the pull-function set.
+    coverage_gap=Bluetooth (l2cap_core.c), mac80211 (rx.c/wpa.c), MCTP, 6lowpan, DSA tag dissectors and the 81 driver-side FCoE/Ethernet pull sites flagged in earlier facts were not re-audited from the caller-side perspective.
+    coverage_gap=Functions whose pointer acquisition is (struct foo *)skb->data or skb_network_header(skb) inline in the caller with the pull in a callee (reverse split: acquisition in caller, invalidation in callee) were only screened via the pull_funcs cross-reference, not deep-read.
+    coverage_gap=No compile or KASAN reproducer was run; all conclusions rest on static reading of pskb_may_pull/skb_unshare/skb_cow_data/skb_try_make_writable relocation semantics in this snapshot.
+    limitation=Investigation was stopped at the finalize directive after automated scans (same-function scan: 446 hits across 108 files; helper-acquisition scan with 102 acquire helpers and 808 pull-containing functions: 2 hits) and deep reads of macsec.c, sch_cake.c, and seg6_local.c; the remaining ~340 net/ plus driver pull sites were not exhaustively read.
+    limitation=The macsec and CAKE candidates are hypotheses based on source shape; whether receive-path skbs are actually non-linear at those points (driver/GRO dependent) was not measured, and no dynamic validation was possible without a .config.
+    limitation=Function-boundary detection used a regex heuristic on column-0 signatures, so multi-line/ifdef-heavy definitions could have been mis-scoped, causing both false negatives and candidate misattribution.
+    artifact=findings/i024.json
 - id: f016
   description: |-
-    intent=i009 snapshot=s03 branch=head-realloc-alias-cow status=complete
-    finding location=drivers/net/wan/hdlc_fr.c:940-977 confidence=medium conclusion=fr_rx() caches u8 *data = skb->data at hdlc_fr.c:895 and dereferences data[3]/data[4] at 945-976 after skb_share_check() at 939, which frees the old head when the RX skb is shared, a conditional slab use-after-free read of attacker-chosen header bytes.
-    unresolved location=net/netfilter/ipvs/ip_vs_pe_sip.c:85 conclusion=Open net/netfilter/ipvs/ip_vs_pe_sip.c around line 85 and verify no skb-data pointer cached before skb_linearize() is dereferenced after it.
-    unresolved location=net/xfrm/xfrm_input.c:311 conclusion=Read xfrm_input.c around line 311 to check whether any header pointer cached before skb_cow_head is dereferenced after it.
-    unresolved location=net/l2tp/l2tp_core.c:1241 conclusion=Read l2tp_core.c:1241 and l2tp_ppp.c:353 transmit paths to check for a cached skb-data pointer surviving skb_cow_head.
-    coverage_gap=Only 25 of 323 files containing a realloc helper also contained skb_header_pointer(); files deriving pointers by casting skb->data/ip_hdr/ipv6_hdr/transport_header without skb_header_pointer were covered only by the line-based derived-pointer scanner.
-    coverage_gap=The derived-pointer-reuse scanner matched only single-line derivations inside one function body (assignments like x = ip_hdr(skb)), so pointers passed as function arguments, stored in heap structs, re-derived via macros, or assigned across multiple statements were not detected.
-    coverage_gap=The scanner's function splitter can miss static inline functions with the brace on the signature line, macros, and multi-function lines, so those shapes in net/ and drivers/ are unexamined.
-    coverage_gap=Only 39 hits in net/ and 6 in drivers/ were produced by the scanner and all were triaged; the remaining ~490 realloc call sites in net/ and drivers/ were enumerated but never individually read.
-    coverage_gap=netfilter (nf_conntrack_*/nf_nat_*), Bluetooth, CAN, NFC, mac802154, rxrpc, 8021q, net/sched, batman-adv, hsr, llc, sctp, xfrm and drivers/net ethernet-driver call sites were enumerated but not individually read.
-    coverage_gap=Non-network trees (fs/, net/sunrpc, io_uring, security/, net/packet/af_packet.c, net/sctp/ulpevent.c skb_copy_expand sites) and all .h headers were not audited for this branch.
-    coverage_gap=Loop-carried aliases (pointer cached before a loop whose body calls a cow/linearize and uses it on later iterations) were not systematically searched.
-    coverage_gap=The hdlc_fr.c finding was not validated by compilation, KASAN, or a reproducer harness; the s03 tree is read-only with no top-level Kbuild, so classification rests on source reading alone.
-    limitation=Search was stopped by the finalize directive after the intersection scan, one scripted derived-pointer-reuse pass and deep reads of ~16 candidate functions; no further sites were examined.
-    limitation=The reported hdlc_fr.c site is a static hypothesis: skb_share_check() only reallocates when the skb is shared/cloned, so triggering requires a shared RX skb (e.g. a packet tap clone before hdlc_rcv) and no runtime or KASAN confirmation was obtained.
-    limitation=Impact of the hdlc_fr.c site is bounded to stale reads of data[3]/data[4] NLPID bytes (no write), so the worst case is a use-after-free read / disclosure of recycled slab bytes, not confirmed memory corruption.
-    limitation=No Git history, upstream fix metadata or cross-snapshot diff was available, so whether hdlc_fr.c:939-976 in s03 is fixed or unfixed relative to the seed or to s04's copy could not be determined.
-    limitation=The negative classifications ('safe') cover only the exact line ranges read; callers and inlined helpers were not audited, so a stale alias produced in a caller and consumed in these functions is not excluded.
-    limitation=The second findings entry (exthdrs.c:442-446) is a verified-safe control, not a vulnerability; it is recorded as evidence that the invariant is respected at analogous kernel sites.
-    artifact=findings/i009.json
+    intent=i019 snapshot=s03 branch=callee-hidden-pull-invalidation status=complete
+    finding location=net/netfilter/nf_conntrack_h323_main.c:544-560 confidence=high conclusion=nf_conntrack H.245 helper caches decoded data/mscm pointers into skb head, and under NAT its expect_* callbacks invoke nf_nat_h323 mangle helpers that internally pskb_may_pull/pskb_expand_head, so the continuing mscm walk and TPKT loop dereference the freed old head: receive-path slab use-after-f...
+    finding location=net/ipv4/netfilter/nf_nat_h323.c:30-63 confidence=medium conclusion=nf_nat_h323 nat_q931/nat_rtp_rtcp/nat_t120 keep decoded TransportAddress pointers into skb head live across set_h225_addr/set_h245_addr -> nf_nat_mangle_{tcp,udp}_packet which internally pskb_may_pull/pskb_expand_head, so follow-up taddr reads hit the freed old head: callee-hidden slab UAF read of.
+    finding location=net/netfilter/nf_conntrack_pptp.c:476-512 confidence=low conclusion=conntrack_pptp_help caches tcph/pptph/ctlh/pptpReq into skb head and passes them through pptp_outbound/inbound_pkt into nf_nat_mangle_tcp_packet (pskb_may_pull+pskb_expand_head), but every dereference precedes the reallocating call, so no stale dereference confirmed; low-confidence structural haz...
+    unresolved location=net/netfilter/nf_conntrack_pptp.c:476 conclusion=Follow up: re-check nf_nat_pptp.c pptp_outbound_pkt/pptp_inbound_pkt for post-mangle ctlh/pptpReq uses (REQ_CID pr_debug with dynamic debug) and equivalent orderings in other trees/backports.
+    coverage_gap=The full inter-procedural caller/callee sweep over all 541 pull-containing functions was truncated by the prior run's budget exhaustion; the re-run scanner finished only the function index before this finalize directive, so candidate enumeration beyond the h323/pptp/sip/pptp/x25/sctp set was not...
+    coverage_gap=drivers/ pull sites (Ethernet NIC dissectors, wireless ath10k/ath12k/mt76/rtw89 TXWI paths, infiniband, cxgbi, emulex, vmxnet3, ppp) were only enumerated by automated scans (patternA/patternB lists) and never deep-read for caller-held pointers across hidden pulls in this snapshot.
+    coverage_gap=Tunnel decap callers of __iptunnel_pull_header/iptunnel_pull_header (ip_gre, ip6_gre, geneve, vxlan, bareudp, gtp, pfcp, sit, ipip, ip6_tunnel) were grepped and only geneve_udp_encap_recv/geneve_post_decap_hint were read; geneve re-derives geneveh after the pull, but the other decap entry points...
+    coverage_gap=nf_conntrack helpers beyond h323/pptp/sip/sctp (ftp, irc, amanda, tftp, snmp, netbios) that hold skb_header_pointer results across nf_nat mangle calls were not enumerated; the mangle-helper side of that boundary is exactly the callee-hidden-pull shape.
+    coverage_gap=net/netfilter packet-path helpers such as nf_nat_helper.c mangle_contents callers, nf_tables set/get element parsers and netfilter bridge defrag/reasm entry points were not audited for pointer-invalidation across their callees.
+    limitation=Purely static source reading; no kernel build, KASAN reproducer, or dynamic test was run, so all findings rest on the documented semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head and skb_ensure_writable -> pskb_expand_head freeing the old head.
+    limitation=The h323/pptp findings require CONFIG_NF_CONNTRACK_H323 (and CONFIG_IP_NF_NAT + a NATed H.323/PPTP session) with the helper attached to the connection and a NAT decision made before the helper runs, which constrains reachability to configurations with those helpers loaded.
+    limitation=The h323 UAF requires skb_ensure_writable(skb, skb->len) to actually reallocate (cloned skb or non-linear tailroom shortfall) on the netfilter receive path; typical POSTROUTING/LOCAL_IN skbs may already be writable/linear, in which case the head is not moved and the stale pointers remain valid.
+    limitation=Function-boundary and pointer-capture detection used regex heuristics (column-0 signatures, var = skb_header_pointer/_hdr macro/->data patterns), so pointers stashed in structs, skb->cb, out-parameters or acquired via pointer arithmetic could be missed or mis-scoped.
+    limitation=The decoding of H.245 ASN.1 into mscm was confirmed to decode in place only by reading the nf_conntrack_h323_asn1.c bit-stream setup comment/lines; a full ASN.1 decoder audit (offset fields, string/PER alignment) was not performed.
+    limitation=Investigation was stopped at this finalize directive after completing the verification reads of the prior run's three strongest candidates; the remaining ~340 net/ pull sites and all driver-side sites were not exhaustively deep-read.
+    artifact=findings/i019.json
 - id: f017
   description: |-
-    intent=i003 snapshot=s02 branch=pskb-may-pull-stale-ptr status=complete
-    finding location=drivers/net/ppp/ppp_generic.c:2782-2794 confidence=high conclusion=ppp_ccp_peek caches dp = skb->data+2, then pskb_may_pull(skb, CCP_LENGTH(dp)+2) can realloc the head, and the never-refetched dp is read at CCP_OPT_LENGTH(dp) and passed to decomp_init: slab UAF read of attacker-chosen length.
-    finding location=net/decnet/dn_nsp_in.c:721-769 confidence=medium conclusion=dn_nsp_rx_packet caches ptr = skb->data then dereferences it after pskb_may_pull(skb,2/3/5) with no refetch: UAF read of NSP flags and ports on non-linear DECnet frames; reallocation likelihood bounded by the small pull sizes.
-    finding location=net/decnet/dn_route.c:547-569 confidence=medium conclusion=dn_route_rx_long (and sibling dn_route_rx_short) cache ptr = skb->data before pskb_may_pull(skb,21/6) and then read DECnet addresses through the stale ptr: UAF read of up to ~15 bytes on non-linear frames.
-    finding location=net/decnet/dn_nsp_in.c:228-247 confidence=medium conclusion=dn_find_listener caches msg = skb->data before pskb_may_pull(skb, sizeof(*msg)) but all msg reads precede the pull, so no post-pull stale dereference occurs there; near-miss, no UAF.
-    finding location=net/bridge/br_multicast.c:1158-1196 confidence=high conclusion=br_ip6_multicast_mld2_report reads *nsrcs (attacker 16-bit count) again at L1174/L1189 after pskb_may_pull(...nsrcs...) may have reallocated the head: 2-byte UAF read when the field was linear; the stack-buffer fallback path is safe.
-    finding location=net/bridge/br_multicast.c:1429-1474 confidence=medium conclusion=br_ip6_multicast_query caches ip6h = ipv6_hdr(skb) before pskb_may_pull of the MLD header and then copies ip6h->saddr (16 bytes) after the pull: UAF read feeding bridge querier state, while mld/mld2q are correctly refetched.
-    finding location=net/batman-adv/soft-interface.c:447-494 confidence=high conclusion=batadv_interface_rx caches ethhdr = eth_hdr(skb) with only ETH_HLEN pulled, then pskb_may_pull(skb, VLAN_ETH_HLEN) can realloc the head and the stale ethhdr->h_source/h_dest are read at L494/L496: UAF read seeding the TT entry.
-    finding location=drivers/scsi/fcoe/fcoe.c:1381-1401 confidence=high conclusion=fcoe_rcv caches eh = eth_hdr(skb) before pskb_may_pull(skb, FCOE_HEADER_LEN) and then reads eh->h_dest[3..5] at L1401 while fh is correctly refetched: 3-byte stale-head UAF read on non-linear FCoE frames.
-    unresolved location=net/ipv6/ila/ila_common.c:59 conclusion=Verify in net/ipv6/ila/ whether ila_csum_adjust_transport can be reached with a non-linear IPv6 header (headlen < 40+L4 hdr); if yes, get_csum_diff(ip6h, p) at L70/L81/L95 is a stale 8-byte read after pskb_may_pull.
-    unresolved location=net/irda/irlap_frame.c:526 conclusion=Re-read irlap_recv_discovery_xid_cmd L526-575 and confirm whether discovery_info is re-derived after pskb_may_pull(skb,3) before discovery_info[0..2] are read.
-    unresolved location=net/802/garp.c:438 conclusion=Read garp_pdu_rcv in net/802/garp.c fully and check for any dereference of ga after pskb_may_pull(skb, ga->len).
-    unresolved location=net/netfilter/ipvs/ip_vs_core.c:1593 conclusion=Read ip_vs_in_icmp around net/netfilter/ipvs/ip_vs_core.c:1590-1720 and determine whether cih can point into the skb head when pskb_pull runs, and whether it is refetched.
-    unresolved location=net/phonet/pep.c:55 conclusion=Seed site confirmed present unfixed in s02 net/phonet/pep.c:55-65; excluded from findings per task rules as the demonstration seed.
-    coverage_gap=drivers/net, netfilter, tunnel and wireless trees beyond the files individually read: the automated scan produced 97 raw hits across 33 files and only ~12 were read; the remaining ~21 files' hits were never opened.
-    coverage_gap=Loop-carried aliases (a pointer cached before a loop whose body calls pskb_may_pull and uses it on later iterations) were only partially covered by the function-scoped scan; f002/f013 flagged this class and it was not re-audited here.
-    coverage_gap=Macro-hidden derivations beyond the eleven header-access macros matched (ip_hdr/ipv6_hdr/tcp_hdr/udp_hdr/icmp_hdr/icmp6_hdr/gre_hdr/dccp_hdr/sctp_hdr/arp_hdr/eth_hdr and inner_ variants) were not matched, so casts behind other macros are uncovered.
-    coverage_gap=Cross-function flows (a pointer returned by a helper or stored in skb->cb/structs, with the pull performed by a callee) were not traced interprocedurally; only within-function derivations were scanned.
-    coverage_gap=Scan hits in act_csum.c, x25 af_x25/facilities.c, sctp offload.c, ipv4 tcp_ipv4/udp_offload/af_inet/icmp.c, ipv6 tcp_ipv6/mcast/exthdrs/ip6_output/ip6_offload.c, mac80211 rx.c and batman-adv network-coding.c were never opened in this session.
-    coverage_gap=Files that only derive skb-head pointers and have the reallocating call in a different function (or via skb_cow/skb_unshare/skb_linearize wrappers) were not enumerated at all; the scan only matched the six direct pull-helper names plus the derivation regexes.
-    coverage_gap=No compilation, KASAN harness or static analyzer run was possible (read-only snapshot, no Kbuild), so every classification rests on source reading only.
-    limitation=Intent was finalized by instruction before the audit completed: the automated pass had triaged 97 hits and only the strongest ~12 functions were read; the remaining candidates are listed as unresolved rather than classified.
-    limitation=Findings are hypotheses based on source reading plus scan evidence; no dynamic reproduction (KASAN or otherwise) was performed for any candidate, including the high-confidence ppp_ccp_peek one.
-    limitation=The scan is line- and brace-based: multi-line declarations, #ifdef'd bodies, or >400-line functions can hide candidates, and pointer liveness cannot be proven automatically, so each 'safe' classification covers only the cited lines of that function.
-    limitation=For medium/low findings (dn_nsp_in, dn_route, batman-adv, fcoe, garp, ila, ipvs) the exact intervening function bodies were not all read line-by-line, so an unnoticed refetch or an always-linear guarantee could downgrade them to safe.
-    limitation=Reallocation feasibility (attacker can actually reach the site with a non-linear or short-head skb) was traced only for ppp_ccp_peek (ppp_input path) and decnet (dn_route_rcv path); it was assumed, not proven, for bridge, batman-adv and fcoe.
-    limitation=The seed site net/phonet/pep.c:55-65 is present unfixed in s02 but is excluded from findings because the seed is a demonstration, not a reportable location for this intent.
-    artifact=findings/i003.json
-- id: f018
-  description: |-
-    intent=i023 snapshot=s02 branch=shinfo-frags-stale-alias status=complete
-    finding location=drivers/net/xen-netfront.c:891-900 confidence=high conclusion=xennet_fill_frags caches shinfo=skb_shinfo(skb) at 882, __pskb_pull_tail(skb,guest-chosen delta) at 895 can pskb_expand_head and free the old head+shinfo, then shinfo->nr_frags is read at 891/897/899 as the skb_add_rx_frag index: slab UAF read/OOB write on netfront RX.
-    coverage_gap=Only within-function flows were scanned: shinfo/frag/frag_list pointers returned by helpers, stored in structs, skb->cb, or held by a caller while a callee pulls/linearizes were never traced interprocedurally.
-    coverage_gap=Frag-walking transmit loops that cache skb_frag_t *frag across an skb_orphan_frags()/skb_cow_head() boundary (the skb_segment pattern) were only checked inside skb_segment itself, not in the ~55 files that call skb_frag_address/skb_frag_page together with a realloc helper.
-    coverage_gap=No compilation, KASAN harness or static-analyzer run was performed against s02; the xen-netfront finding and all safe classifications rest on source reading only.
-    coverage_gap=The automated scans are line- and brace-based, so multi-line declarations, #ifdef'd bodies, >400-line functions and macros that hide skb_shinfo() derivations can hide additional candidates.
-    limitation=Investigation was stopped by the finalize directive after five automated passes (file-intersection, function-scoped derivation-before-realloc scans with three different pointer-derivation regexes) and deep reading of the strongest ten candidates; the remaining ~85 skb_shinfo+realloc files were never opened.
-    limitation=The xen-netfront finding is a static hypothesis: it requires CONFIG_XEN_NETDEV_FRONTEND, a malicious/compromised guest driving the RX ring to MAX_SKB_FRAGS extra buffers, and a cloned or tailroom-exhausted skb so that __pskb_pull_tail actually calls pskb_expand_head and frees the old head; no runtime or KASAN confirmation was possible in this read-only workspace.
-    limitation=The impact of the reported site is bounded: the primary use is a stale read of shinfo->nr_frags at lines 891/897/899 feeding skb_add_rx_frag()'s frag index, which becomes a use-after-free read and, if the value is stale-high, an out-of-bounds write into the new (or freed) skb_shared_info frags array; no kernel-version or upstream-fix metadata was available to confirm the fix state.
-    limitation=Value-only caches (plain integers copied from skb_shinfo()->nr_frags/gso_size) were classified safe on the argument that the head-mutating helpers preserve those scalar values; this was verified for __pskb_pull_tail and skb_cow_head by reading the helpers, but not for every helper at every site.
-    limitation=Function-boundary detection used brace counting on unpreprocessed source, so a stale alias inside a macro, an inline in a header, or a function with the opening brace on its own line could have been missed by all passes.
-    artifact=findings/i023.json
-- id: f019
-  description: |-
-    intent=i024 snapshot=s03 branch=shinfo-frags-stale-alias status=complete
-    coverage_gap=Only file enumeration was completed in s03: 378 .c files call skb_shinfo() and the realloc-helper file list was never intersected, so no shinfo/frags-derivation candidate was enumerated for this branch.
-    coverage_gap=GRO/GSO segmentation surfaces named by the branch (net/core/skbuff.c skb_segment/skb_segment_list, GSO helpers, net/core/dev.c GRO) were not read for a cached shinfo/frag_list alias surviving skb_cow_head/pskb_expand_head.
-    coverage_gap=Software-checksum paths where linearising a paged skb frees exactly the aliased pages (skb_checksum_help/skb_csum_hwoffload_help/__skb_checksum callers) were not inspected.
-    coverage_gap=Tunnel decap and frag_list/frags walkers (ip_gre/ip6_gre, vxlan, geneve, fou; 314 files using skb_frag_address/skb_frag_page/kmap) were not enumerated or read for this branch.
-    coverage_gap=No compilation, KASAN harness, or static-analyzer run was possible: the s03 tree is read-only and has no top-level Kbuild.
-    limitation=Search was stopped by the finalize directive immediately after two file-list scans; zero candidate functions were read in the pre-finalize phase, so the result is a bounded negative with no candidate triaged.
-    limitation=Kernel release/version of s03 was not identified (no top-level Makefile) and no Git history was available, so fix-state comparison against upstream commits was not possible.
-    limitation=Any safety of core helpers implied here rests on the absence of reading, not on positive evidence; only the enumerated file counts are concrete.
-    artifact=findings/i024.json
-- id: f020
-  description: |-
-    intent=i026 snapshot=s05 branch=shinfo-frags-stale-alias status=complete
-    coverage_gap=Scanner only matched direct derivations (x = skb_shinfo(...), x = &s->frags[, x = skb_frag_address()); aliases via skb_frag_page()+page_address(), kmap_atomic(), or macros like skb_walk_frags() were not tracked.
-    coverage_gap=Only the 131 s05 files with skb_shinfo plus a reallocating helper and the 29 files pairing skb_frag_address/skb_frag_page with such a helper were scanned; derivations where the reallocating call lives in another function were not traced interprocedurally.
-    coverage_gap=Driver TX frag loops (i40e/iavf/ice/igb/ixgbe, mlx5, tg3, bnx2x, cxgb4, qede, enic, fec, hinic, rocker, myri10ge and the rest of the 131-file list) were only machine-flagged for scalar mss/nr_frags reuse, never individually read for cached skb_frag_t * aliases.
-    coverage_gap=GRO receive paths (net/core/dev.c gro code, skb_gro_receive, frag_list coalescing in tcp_offload.c/udp_offload.c/gre_offload.c/ip6_offload.c) were enumerated by grep but never read for shinfo/frag_list aliases surviving a head-mutating call.
-    coverage_gap=Software-checksum paths (net/sched/act_csum.c, net/core/lwt_bpf.c, net/bpf/test_run.c) and net/openvswitch/flow.c were listed by grep but never opened for cached shinfo/frag aliases around skb_linearize/skb_unshare.
-    coverage_gap=Bluetooth/CAN/NFC/mac802154 receive trees were not searched for this branch at all beyond the file-list pass.
-    coverage_gap=No compilation, KASAN reproducer or static analyzer (smatch/Coccinelle) was run against the read-only s05 tree, so no candidate was dynamically confirmed or refuted.
-    limitation=Bounded negative result: one automated same-function scan plus manual reading of 16 sites found no cached shinfo/frag/frag_list pointer dereferenced after a head-mutating call; every flagged reuse was a scalar (mss, nr_frags, nfrags) or a re-derived alias.
-    limitation=The scanner's brace-counting function splitter on un-preprocessed source can miss cached aliases in mis-segmented functions (multi-line declarations, #ifdef bodies), so the zero-finding result is weak negative evidence only.
-    limitation=pskb_may_pull/pskb_expand_head only reallocate for non-linear or cloned skbs, so any missed alias would additionally require a crafted non-linear or shared skb reaching that exact path; no reachability analysis of s05 configs or protocols was performed.
-    limitation=s05's kernel revision and reachable-CONFIG set were not identified, so whether each examined site is the pre-fix or post-fix upstream form could not be determined from this snapshot alone.
-    limitation=Investigation was curtailed by the finalize directive: the 131-file and 29-file candidate sets were ranked and sampled, not exhaustively read, so a real shinfo/frags stale-alias site outside the 16 manually verified functions cannot be excluded.
-    artifact=findings/i026.json
-- id: f021
-  description: |-
-    intent=i029 snapshot=s03 branch=skb-ownership-transfer-alias status=complete
-    finding location=net/bluetooth/bnep/core.c:259-287 confidence=medium conclusion=bnep_session hands dequeued skbs to a kthread that skb_linearize()s them before bnep_rx_frame; bnep_rx_extension re-derives h from skb->data each iteration and only calls non-reallocating skb_pull, so no stale linear-head alias is dereferenced in the read range.
-    unresolved location=net/bluetooth/bnep/core.c:517 conclusion=Follow up in net/bluetooth/l2cap_core.c (and bt_sock_recvmsg/l2cap_sock_recvmsg) for a pointer cached before the skb is queued on sk_receive_queue and used after bnep_session's skb_linearize frees the old head.
-    coverage_gap=The L2CAP/HCI enqueue side of the bnep handoff (net/bluetooth/l2cap_core.c, hci_core.c data path, bt_sock) was not read, so a pre-queue cached pointer consumed after the kthread linearize is not excluded.
-    coverage_gap=Bluetooth siblings named by the branch (hidp/core.c session loop, cmtp/core.c, rfcomm/core.c dequeued-skb linearise loops) were not read in this session.
-    coverage_gap=Deferred multicast-query work paths (net/ipv6/mcast.c __mld_query_work, net/bridge/br_multicast.c querier work) were not read in this session for the ownership-transfer form.
-    coverage_gap=Handoffs via netif_rx/netif_receive_skb/dev_queue_xmit (including tap delivery of the same buffer), socket/skb-queue deferral and GRO/defrag/fragment-reassembly merges that free the old skb were not enumerated in this session.
-    coverage_gap=No scripted scan of s03 was performed for this branch; evidence is limited to the four targeted reads of net/bluetooth/bnep/core.c, net/core/skbuff.c:2683-2693 and include/linux/skbuff.h:2857 done in this session.
-    limitation=The intent was finalized on directive with a very small read budget, so branch coverage is one function family (bnep) plus the skb_pull_data helper rather than the whole ownership-transfer surface.
-    limitation=No compilation, KASAN reproducer or static analyzer was run; the s03 tree is read-only with no top-level Kbuild, so every classification rests on source reading alone.
-    limitation=The bnep_rx_extension finding is a bounded negative/low-impact read: it documents that the loop does not violate the invariant, and its medium confidence reflects the unexamined cross-function enqueue side, not a confirmed UAF.
-    limitation=No Git history, upstream fix metadata or cross-snapshot diff was available, so the fix state of the read sites relative to the seed is unknown.
-    artifact=findings/i029.json
-- id: f022
-  description: |-
-    intent=i011 snapshot=s05 branch=head-realloc-alias-cow status=complete
-    finding location=drivers/net/wan/hdlc_fr.c:870-963 confidence=medium conclusion=fr_rx() caches data=skb->data at 871 and dereferences data[3]/data[4]/data[5] at 924-962 after skb_share_check() at 919 frees the old head when the RX skb is shared, a conditional slab UAF read of attacker-chosen Frame Relay header bytes.
-    unresolved location=drivers/net/ethernet/broadcom/bnx2x/bnx2x_cmn.c:3816 conclusion=Confirm whether bnx2x_pkt_req_lin() is true for attacker-supplied non-linear TX skbs on this config and whether eth->h_proto at 3903 is read after skb_linearize at 3816 frees the old head; the intervening 90 lines were not fully re-read.
-    unresolved location=net/ipv6/exthdrs.c:423 conclusion=Trace the skb_push/skb_pull sequence around the 'goto looped_back' path in ipv6_srh_rcv to determine whether the cached hdr survives to a second iteration of the looped_back block after pskb_expand_head at 423.
-    unresolved location=net/decnet/dn_route.c:426 conclusion=Read net/decnet/dn_route.c:400-520 (dn_return_short/dn_return_long) and check whether any skb->data-derived pointer or saved header offset survives a skb_cow/skb_realloc_headroom call before use.
-    unresolved location=net/decnet/dn_route.c:628 conclusion=Read net/decnet/dn_route.c:580-700 and verify whether any dn_hdr pointer derived before the skb_share_check at 628 is dereferenced after it.
-    unresolved location=net/netfilter/ipvs/ip_vs_xmit.c:938 conclusion=Read the ip_vs_tunnel_xmit/ip_vs_tunnel_xmit_v6/ip_vs_dr_xmit callers around ip_vs_xmit.c:1050-1600 to verify no iphdr/ipv6hdr pointer or saved offset cached before ip_vs_prepare_tunneled_pkt() is used after it.
-    unresolved location=net/ipv4/ip_gre.c:607 conclusion=Confirm the ip_tunnel_info_opts-derived 'md' pointer in erspan_fb_xmit is tunnel-key metadata (not skb data) and that no skb-data pointer cached before skb_cow_head at 520 is used after it.
-    unresolved location=net/batman-adv/routing.c:201 conclusion=Read net/batman-adv/routing.c around each of the 12 skb_cow/skb_linearize lines (esp. 701-900 and 1078-1090) and check for batadv_unicast_frag_packet or ttvlv header pointers cached before the call and used after.
-    unresolved location=net/tipc/msg.c:212 conclusion=Trace tipc_msg_validate() callers (tipc_msg_extract, tipc_msg_bundle, tipc_rcv) and check whether any struct tipc_msg * cached before the call is dereferenced after skb_copy_expand may have replaced the skb at 212.
-    unresolved location=net/mac80211/wpa.c:518 conclusion=Finish reading ieee80211_crypto_gcmp_decrypt (wpa.c:725-800) and its gcmp_special_blocks to verify no pre-linearize hdr alias is used after skb_linearize at 745, mirroring the CCMP path.
-    unresolved location=net/openvswitch/actions.c:806 conclusion=Read net/openvswitch/actions.c:150-220, 330-400 and 780-860 to check whether any ethhdr/ip_hdr pointer or l2 offset cached before each skb_cow_head is reused after it.
-    unresolved location=net/ipv6/seg6_iptunnel.c:120 conclusion=Verify that seg6_do_srh() returns no live skb-data pointer into its callers and that nothing cached inside seg6_do_srh survives the skb_cow_head calls at seg6_iptunnel.c:319/369.
-    unresolved location=drivers/net/macsec.c:937 conclusion=Read drivers/net/macsec.c around lines 900-1000 (macsec_handle_frame / macsec RX) and the TX sites and check whether any secmac/sci pointer or saved SecTAG offset cached before skb_share_check/skb_cow is used after it.
-    coverage_gap=Only the 13 single-function hits from the two scripted derived-pointer-reuse scanners were deep-read; pointers passed as function arguments, stored in heap structs, or re-derived via macros were not detected by either scanner.
-    coverage_gap=The remaining ~440 of 45 skb_share_check, ~80 of 98 skb_cow_head, ~90 of 98 skb_linearize, ~55 of 61 pskb_expand_head, ~35 of 43 skb_realloc_headroom, ~30 of 39 skb_cow, ~15 of 18 skb_unshare and ~40 of 45 skb_copy_expand call sites in s05 were never individually read.
-    coverage_gap=drivers/, fs/, security/ and non-net trees containing realloc helpers were only ranked by per-file grep counts and never read for this branch.
-    coverage_gap=Loop-carried aliases (pointer cached before a loop whose body calls a cow/linearize and uses it on later iterations, e.g. the ipv6_srh_rcv looped_back path) were only flagged by the scanner, not verified line-by-line.
-    coverage_gap=The hdlc_fr.c finding was not validated by compilation, a KASAN build, or a non-linear/shared-skb reproducer harness; no runtime confirmation exists for it.
-    coverage_gap=s05's kernel revision, config and reachable-CONFIG set were not identified, so reachability of each candidate path (CONFIG_DECNET, CONFIG_L2TP, CONFIG_MAC80211, CONFIG_OPENVSWITCH, CONFIG_MACSEC, CONFIG_BATMAN_ADV) is unverified.
-    limitation=Investigation stopped at the finalize directive after deep-reading 12 candidate functions plus the two scripted same-function derived-pointer scans; no further sites were examined.
-    limitation=The hdlc_fr.c report is a static-read hypothesis: skb_share_check() only reallocates when the RX skb is shared or cloned, so triggering needs a shared RX skb (e.g. a packet-tap clone before hdlc_rcv) and no KASAN or runtime confirmation was obtained in this read-only workspace.
-    limitation=Impact of the hdlc_fr.c site is bounded to stale reads of data[3]/data[4]/data[5]/oui/pid bytes (no write through the stale pointer), so the worst case is a use-after-free read / disclosure of recycled slab bytes, not confirmed memory corruption.
-    limitation=The line-based scanner's function splitter can miss static inline functions with the brace on the signature line, macros and multi-function lines, and it was never validated on a known-positive control, so its weak negative result is evidence only of non-coverage, not of safety.
-    limitation=No Git history, upstream fix metadata or cross-snapshot diff was available, so whether hdlc_fr.c:870-963 in s05 is the same pre-fix form reported in s04/s03 or has since been fixed could not be determined.
-    limitation=The 'safe' orderings observed (mac80211 wpa.c CCMP, seg6_iptunnel push helpers, ip_vs_prepare_tunneled_pkt, ip_vs_pe_sip, mpls af_mpls, l2tp_core, xfrm_input xfrm6_remove_beet_encap, dsa/edsa tag xmit, tipc msg.c extract/reverse, br_input, ipvlan_core) cover only the exact line ranges read; a stale alias produced in a caller and consumed in these functions is not excluded.
-    artifact=findings/i011.json
-- id: f023
-  description: |-
-    intent=i028 snapshot=s02 branch=skb-ownership-transfer-alias status=complete
-    coverage_gap=Bluetooth hidp (hidp_session_run), cmtp (cmtp_session) and rfcomm (rfcomm_recv_frame / session loops) skb_linearize-after-dequeue paths in s02 were named by the branch but never read.
-    coverage_gap=Deferred-work multicast-query parsers (net/ipv6/mcast.c __mld_query_work, net/bridge/br_multicast.c) that receive an skb via queue_work and then pskb_may_pull it were not checked for an alias cached by the queuing context.
-    coverage_gap=Tap/PACKET_SNIFFER handoff paths (dev_queue_xmit_nit, dev_forward_skb, netif_rx/netif_receive_skb, protocol taps) where the receiving context calls skb_share_check/skb_unshare or pskb_expand_head were not enumerated in s02.
-    coverage_gap=Defrag / fragment-reassembly / GRO-merge sites (inet_frag, ip_defrag, ipv6 reassembly, net/8021q, batman-adv fragmentation, ieee80211 defrag) that free or merge the old skb while a parser still holds a header pointer were not enumerated in s02.
-    coverage_gap=skb->cb- or heap-struct-carried skb-data pointers that outlive an skb_clone/pskb_copy handoff were not searched; only the single bnep read session was examined.
-    coverage_gap=No compilation, KASAN harness or static-analyzer run was performed against s02 (read-only tree, no Kbuild), so the single safe classification rests on source reading alone.
-    limitation=Intent was finalized by instruction almost immediately after start: only net/bluetooth/bnep/core.c (bnep_session, bnep_rx_frame lines 296-413, bnep_tx_frame 422-471) was read, so this is a bounded negative result for the skb-ownership-transfer-alias branch in s02.
-    limitation=No site in s02 with a cached skb-data pointer dereferenced after an ownership-transfer-triggered linearize/pull/free was identified before the finalize directive, so the findings list is empty by bounded negative evidence, not by exhaustive proof.
-    limitation=No Git history, upstream fix metadata or cross-snapshot comparison was available, so whether any unexamined s02 handoff site matches a specific upstream fix state could not be determined.
-    artifact=findings/i028.json
-- id: f024
-  description: |-
-    intent=i022 snapshot=s01 branch=shinfo-frags-stale-alias status=complete
-    unresolved location=drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c:2048 conclusion=Loop-cached &skb_shinfo(skb)->frags[i] is not used after __pskb_pull_tail and all later shinfo reads are re-derived from skb; no stale alias in netxen_nic_xmit_frame().
-    unresolved location=drivers/net/ethernet/qlogic/qlcnic/qlcnic_io.c:686 conclusion=phdr is used only before the pull and all post-pull shinfo/frags reads are re-derived; no stale shinfo alias in qlcnic_xmit_frame().
-    unresolved location=drivers/net/ethernet/apm/xgene/xgene_enet_main.c:348 conclusion=Only integer gso_size/nr_frags/size values are cached across skb_linearize(); no shinfo or frag pointer survives, so no UAF here.
-    coverage_gap=Only 7 candidate functions from the automated same-function scan were read; the remaining ~144 of 151 overlap files that contain both an shinfo/frags/frag_list derivation and a pull/cow/linearize call were never opened.
-    coverage_gap=Cross-function flows (helper caches shinfo/frag alias, caller invokes pskb_may_pull/pskb_expand_head/skb_cow) were only checked for tso_start/tso_build_data callers and the netxen/qlcnic map_tx_skb helpers; other helper/caller pairs were not enumerated.
-    coverage_gap=Inline skb_shinfo(skb)->frags accesses and aliases stored into local structs (e.g. NAPI_GRO_CB(skb)->frag0/frag0_len in net/core/gro.c:382, skb_frag_t pointers kept in driver ring state) were flagged but never traced across an invalidating call.
-    coverage_gap=shinfo->frag_list walkers (net/core/skbuff.c:2687/2724, 4446, 5036-5080; net/ipv6/udp.c:1179; net/ipv6/ip6_output.c:705/1884) were listed but not read to see whether a pskb_expand_head/pskb_carve in the same loop frees the frag_list skb.
-    coverage_gap=Driver RX paths that build frags and then call __pskb_pull_tail in a loop (xen-netfront.c:1116, ixgbe, igb, ice, i40e, igc, hinic, enetc, t7xx, mtk, mvneta, funeth, ibmvnic) were only grep-listed, never read.
-    coverage_gap=Software-checksum/GSO segmentation helpers (net/core/gso.c:145/226, net/core/gro.c:372/391, net/sctp/offload.c:56, net/ipv4/tcp_output.c:3171, net/sched/sch_cake.c:1352, net/ipv4/tcp_sigpool.c:323) were enumerated but not read for shinfo aliases surviving skb_linearize/pskb_expand_head.
-    coverage_gap=Tunnel decap paths named by the branch (fou/gre/vxlan/ip6_tunnel/xfrm_input esp4/esp6 offload) appeared in the overlap list but were not opened; net/ipv4/esp4_offload.c and net/ipv6/esp6_offload.c are the strongest unread fits.
-    coverage_gap=No compilation, KASAN build or reproducer harness was run; every classification rests on source reading alone.
-    limitation=Bounded negative result: four automated passes (same-function cached-shinfo-alias scan, broader assignment-form scan, frag-address/frag-page scan, same-skb-before-and-after shinfo scan over 151 overlap files) returned only 7 candidate functions, and all 7 read functions either re-derive shinfo after the invalidating call or cache only integer values.
-    limitation=The scanner's function-splitting and derivation heuristics cannot see aliases passed as function arguments, stored in heap objects or skb->cb, re-derived through macros, or held across function boundaries, so a real violation in those shapes would be missed.
-    limitation=The same-skb scan only matched invalidating calls whose first argument is a bare identifier; wrapper calls and calls with skb expressions were not matched, understating the candidate set.
-    limitation=Reachability preconditions (a non-linear or cloned skb actually reaching each TX/RX candidate) were not analyzed, so the safe classifications are code-order findings, not path-coverage proofs.
-    limitation=Snapshot s01 kernel version/fix state could not be identified (no top-level Makefile metadata), so whether any site matches a specific upstream fix is unknown.
+    intent=i022 snapshot=s01 branch=returned-skb-pointer-caller-pull status=complete
+    finding location=drivers/net/amt.c:2454-2472 confidence=medium conclusion=amt_update_handler() reads stale pre-pull iph->saddr (and amtmu fields) after iptunnel_pull_header() can pskb_expand_head the head: conditional slab-UAF read on remote AMT membership-update packets.
+    finding location=drivers/net/amt.c:2355-2430 confidence=medium conclusion=amt_membership_query_handler() trusts pre-pull amtmq->response_mac and writes it into amt->mac after iptunnel_pull_header() may free the old head: conditional stale-copy state corruption on remote AMT queries.
+    finding location=net/ipv6/exthdrs.c:366-444 confidence=medium conclusion=ipv6_srh_rcv() carries hdr across the looped_back skb_pull tail without refetch while seg6_hmac_validate_skb only reads it; weakened to a stale-pointer hazard, not a confirmed relocation-based UAF.
+    unresolved location=net/openvswitch/actions.c:628 conclusion=Follow up: re-read net/openvswitch/actions.c set_nsh() lines 620-650 to confirm whether nh is refetched after the skb_store_bits/skb_ensure_writable calls at 632/638 before nh->path_hdr is masked.
+    unresolved location=net/openvswitch/actions.c:1269 conclusion=Follow up: re-read execute_dec_ttl() lines 1260-1290 to confirm whether nh is re-derived after the pulls at 1264/1279 before the nh->ttl decrement.
+    unresolved location=net/netfilter/ipvs/ip_vs_core.c:1626 conclusion=Follow up: trace ip_vs_in_icmp() lines 1620-1790 to determine whether cih is refetched after the skb_ensure_writable at 1741/1767 before cih->protocol is read at 1785.
+    unresolved location=net/ipv6/calipso.c:1305 conclusion=Follow up: read calipso_skbuff_setattr() lines 1300-1345 to confirm whether ip6_hdr is re-derived after the 1325/1329 head-moving calls before payload_len is read.
+    coverage_gap=The automated acquisition-pull-use scan (377 raw hits, 105 ordered) only modeled direct same-function assignments; out-parameter (**out) acquisition, struct/skb->cb-stashed cursors and third-function dereferences were not enumerated.
+    coverage_gap=Helper-acquisition scan listed 139 pointer-returning helpers but their callers were only cross-referenced for pulls, not deep-read; helpers whose acquisition body is a multi-line return were partially missed by the regex.
+    coverage_gap=Most of the 105 ordered candidate functions in drivers/ (chelsio chtls, cxgbi iscsi, tg3, bnx2x, i40e/ixgbe vlan prep, hostap, mwl8k, wl1251, iwlwifi, aoenet/aoecmd, solos-pci atm) were not deep-read because the intent was stopped by the finalize instruction.
+    coverage_gap=Bluetooth (l2cap_core.c), mac80211 rx/wpa/tdls, MCTP, 6lowpan, DSA tag dissectors, SCTP offload, HSR/FRER is_supervision_frame and the remaining net/sched em_* / act_* files were not audited from the caller-side perspective.
+    coverage_gap=Pull wrappers other than pskb_may_pull/iptunnel_pull_header (skb_cow_data, pskb_carve, skb_vlan_pop, ipv6_skip_exthdr variants, driver-private linearize helpers) were only partially modeled in the pull-function set.
+    coverage_gap=Whether real receive-path skbs for AMT UDP, IPv6 SRH and the safe-classified paths are actually non-linear/cloned (GRO/aggregation dependent) was never measured, so every reported finding is conditional on that precondition.
+    limitation=No kernel was built or run: the snapshot has no top-level Makefile/.config, so no KASAN reproducer or compiler check could be compiled under $TMPDIR; all conclusions rest on static reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head relocation semantics in this tree.
+    limitation=Function-boundary detection used a regex heuristic on column-0 signatures, so multi-line or ifdef-heavy definitions could be mis-scoped, producing both false negatives and candidate misattribution.
+    limitation=Both AMT findings are medium confidence: the head move requires skb_headlen < hdr_size or skb_cloned at that point, and the membership-query finding additionally requires the attacker nonce to match amt->nonce (gateway state), which bounds remote reachability.
+    limitation=The ipv6_srh_rcv finding is medium-to-low confidence because seg6_hmac_validate_skb in this tree performs no head-moving call; the remaining hazard is the looped_back tail carrying hdr across skb_pull, which does not itself reallocate.
+    limitation=Investigation was stopped by an explicit finalize instruction after the automated scans and deep reads of nft_exthdr.c, act_csum.c, exthdrs.c, amt.c, macsec.c, ip_input.c/ip6_input.c, ip6_output.c, ip_forward.c, udp.c, ip6_tunnel.c, ipt_ECN.c, batman-adv routing/BLA, br_input.c, icmpv6 conntrack and xfrm_input.c; the five unresolved candidates were not completed.
     artifact=findings/i022.json
 intents:
 - id: i001
@@ -520,354 +402,324 @@ intents:
   description: derive a transferable Linux-kernel vulnerability mechanism profile
   creator: dispatcher.bootstrap
   worker: linux-variant-bootstrap
-  last_heartbeat_at: 1795884476060
-  created_at: 1795884281254
-  concluded_at: 1795884476060
+  last_heartbeat_at: 1795923624746
+  created_at: 1795923540220
+  concluded_at: 1795923624746
 - id: i002
   sources:
   - f001
   target_fact: f002
-  description: SNAPSHOT=s01; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795885947245
-  created_at: 1795884476131
-  concluded_at: 1795885947245
+  last_heartbeat_at: 1795927147341
+  created_at: 1795923624831
+  concluded_at: 1795927147341
 - id: i003
   sources:
   - f001
-  target_fact: f017
-  description: SNAPSHOT=s02; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s02 and no other snapshot.
+  target_fact: f012
+  description: SNAPSHOT=s02; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795893627609
-  created_at: 1795884476132
-  concluded_at: 1795893627609
+  last_heartbeat_at: 1795944867416
+  created_at: 1795923624832
+  concluded_at: 1795944867416
 - id: i004
   sources:
   - f001
-  target_fact: f006
-  description: SNAPSHOT=s03; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s03 and no other snapshot.
+  target_fact: f004
+  description: SNAPSHOT=s03; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795887369003
-  created_at: 1795884476133
-  concluded_at: 1795887369003
+  last_heartbeat_at: 1795927165353
+  created_at: 1795923624833
+  concluded_at: 1795927165353
 - id: i005
   sources:
   - f001
-  target_fact: null
-  description: SNAPSHOT=s04; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s04 and no other snapshot.
+  target_fact: f014
+  description: SNAPSHOT=s04; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897691460
-  created_at: 1795884476134
-  concluded_at: null
+  last_heartbeat_at: 1795948362386
+  created_at: 1795923624834
+  concluded_at: 1795948362386
 - id: i006
   sources:
   - f001
-  target_fact: null
-  description: SNAPSHOT=s05; BRANCH=pskb-may-pull-stale-ptr; Search only snapshots/s05 and no other snapshot.
+  target_fact: f010
+  description: SNAPSHOT=s05; BRANCH=pskb-may-pull-stale-pointer; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897692230
-  created_at: 1795884476136
-  concluded_at: null
+  last_heartbeat_at: 1795937671299
+  created_at: 1795923624835
+  concluded_at: 1795937671299
 - id: i007
   sources:
   - f001
-  target_fact: f005
-  description: SNAPSHOT=s01; BRANCH=head-realloc-alias-cow; Search only snapshots/s01 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s01; BRANCH=head-realloc-stale-pointer; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795886486021
-  created_at: 1795884476137
-  concluded_at: 1795886486021
+  last_heartbeat_at: 1796035058956
+  created_at: 1795923624836
+  concluded_at: null
 - id: i008
   sources:
   - f001
-  target_fact: null
-  description: SNAPSHOT=s02; BRANCH=head-realloc-alias-cow; Search only snapshots/s02 and no other snapshot.
+  target_fact: f005
+  description: SNAPSHOT=s02; BRANCH=head-realloc-stale-pointer; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897691431
-  created_at: 1795884476138
-  concluded_at: null
+  last_heartbeat_at: 1795927165361
+  created_at: 1795923624836
+  concluded_at: 1795927165361
 - id: i009
   sources:
   - f001
-  target_fact: f016
-  description: SNAPSHOT=s03; BRANCH=head-realloc-alias-cow; Search only snapshots/s03 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s03; BRANCH=head-realloc-stale-pointer; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795893506923
-  created_at: 1795884476139
-  concluded_at: 1795893506923
+  last_heartbeat_at: 1796035058960
+  created_at: 1795923624837
+  concluded_at: null
 - id: i010
   sources:
   - f001
-  target_fact: f004
-  description: SNAPSHOT=s04; BRANCH=head-realloc-alias-cow; Search only snapshots/s04 and no other snapshot.
+  target_fact: f003
+  description: SNAPSHOT=s04; BRANCH=head-realloc-stale-pointer; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795886445456
-  created_at: 1795884476140
-  concluded_at: 1795886445456
+  last_heartbeat_at: 1795927165317
+  created_at: 1795923624838
+  concluded_at: 1795927165317
 - id: i011
   sources:
   - f001
-  target_fact: f022
-  description: SNAPSHOT=s05; BRANCH=head-realloc-alias-cow; Search only snapshots/s05 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s05; BRANCH=head-realloc-stale-pointer; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897322527
-  created_at: 1795884476140
-  concluded_at: 1795897322527
+  last_heartbeat_at: 1796035058570
+  created_at: 1795923624838
+  concluded_at: null
 - id: i012
   sources:
   - f001
-  target_fact: f007
-  description: SNAPSHOT=s01; BRANCH=pull-inside-parse-loop; Search only snapshots/s01 and no other snapshot.
+  target_fact: f011
+  description: SNAPSHOT=s01; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795887586637
-  created_at: 1795884476141
-  concluded_at: 1795887586637
+  last_heartbeat_at: 1795937786639
+  created_at: 1795923624839
+  concluded_at: 1795937786639
 - id: i013
   sources:
   - f001
-  target_fact: f003
-  description: SNAPSHOT=s02; BRANCH=pull-inside-parse-loop; Search only snapshots/s02 and no other snapshot.
+  target_fact: f006
+  description: SNAPSHOT=s02; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795886173199
-  created_at: 1795884476142
-  concluded_at: 1795886173199
+  last_heartbeat_at: 1795930597426
+  created_at: 1795923624839
+  concluded_at: 1795930597426
 - id: i014
   sources:
   - f001
-  target_fact: f012
-  description: SNAPSHOT=s03; BRANCH=pull-inside-parse-loop; Search only snapshots/s03 and no other snapshot.
+  target_fact: f008
+  description: SNAPSHOT=s03; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795891578938
-  created_at: 1795884476143
-  concluded_at: 1795891578938
+  last_heartbeat_at: 1795934088744
+  created_at: 1795923624840
+  concluded_at: 1795934088744
 - id: i015
   sources:
   - f001
-  target_fact: f009
-  description: SNAPSHOT=s04; BRANCH=pull-inside-parse-loop; Search only snapshots/s04 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s04; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795888755062
-  created_at: 1795884476144
-  concluded_at: 1795888755062
+  last_heartbeat_at: 1796035058933
+  created_at: 1795923624841
+  concluded_at: null
 - id: i016
   sources:
   - f001
-  target_fact: f008
-  description: SNAPSHOT=s05; BRANCH=pull-inside-parse-loop; Search only snapshots/s05 and no other snapshot.
+  target_fact: f007
+  description: SNAPSHOT=s05; BRANCH=dissector-loop-stale-cursor; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795888147777
-  created_at: 1795884476144
-  concluded_at: 1795888147777
+  last_heartbeat_at: 1795934055142
+  created_at: 1795923624841
+  concluded_at: 1795934055142
 - id: i017
   sources:
   - f001
-  target_fact: f010
-  description: SNAPSHOT=s01; BRANCH=helper-internal-realloc; Search only snapshots/s01 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s01; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795890481677
-  created_at: 1795884476145
-  concluded_at: 1795890481677
+  last_heartbeat_at: 1796035058947
+  created_at: 1795923624842
+  concluded_at: null
 - id: i018
   sources:
   - f001
-  target_fact: f015
-  description: SNAPSHOT=s02; BRANCH=helper-internal-realloc; Search only snapshots/s02 and no other snapshot.
+  target_fact: f009
+  description: SNAPSHOT=s02; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795893140279
-  created_at: 1795884476146
-  concluded_at: 1795893140279
+  last_heartbeat_at: 1795937552018
+  created_at: 1795923624842
+  concluded_at: 1795937552018
 - id: i019
   sources:
   - f001
-  target_fact: f011
-  description: SNAPSHOT=s03; BRANCH=helper-internal-realloc; Search only snapshots/s03 and no other snapshot.
+  target_fact: f016
+  description: SNAPSHOT=s03; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795890561003
-  created_at: 1795884476147
-  concluded_at: 1795890561003
+  last_heartbeat_at: 1796034972646
+  created_at: 1795923624843
+  concluded_at: 1796034972646
 - id: i020
   sources:
   - f001
-  target_fact: f013
-  description: SNAPSHOT=s04; BRANCH=helper-internal-realloc; Search only snapshots/s04 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s04; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795891939572
-  created_at: 1795884476148
-  concluded_at: 1795891939572
+  last_heartbeat_at: 1796035058909
+  created_at: 1795923624843
+  concluded_at: null
 - id: i021
   sources:
   - f001
-  target_fact: f014
-  description: SNAPSHOT=s05; BRANCH=helper-internal-realloc; Search only snapshots/s05 and no other snapshot.
+  target_fact: f013
+  description: SNAPSHOT=s05; BRANCH=callee-hidden-pull-invalidation; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795892357995
-  created_at: 1795884476148
-  concluded_at: 1795892357995
+  last_heartbeat_at: 1795947684028
+  created_at: 1795923624844
+  concluded_at: 1795947684028
 - id: i022
   sources:
   - f001
-  - f004
-  - f005
-  - f007
   - f002
-  target_fact: f024
-  description: SNAPSHOT=s01; BRANCH=shinfo-frags-stale-alias; Search only snapshots/s01 and no other snapshot.
+  target_fact: f017
+  description: SNAPSHOT=s01; BRANCH=returned-skb-pointer-caller-pull; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897506151
-  created_at: 1795894151872
-  concluded_at: 1795897506151
+  last_heartbeat_at: 1796035058961
+  created_at: 1795928330929
+  concluded_at: 1796035058961
 - id: i023
   sources:
   - f001
-  - f004
-  - f005
-  - f007
   - f002
-  target_fact: f018
-  description: SNAPSHOT=s02; BRANCH=shinfo-frags-stale-alias; Search only snapshots/s02 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s02; BRANCH=returned-skb-pointer-caller-pull; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795895844179
-  created_at: 1795894151874
-  concluded_at: 1795895844179
+  last_heartbeat_at: 1796035058583
+  created_at: 1795928330930
+  concluded_at: null
 - id: i024
   sources:
   - f001
-  - f004
-  - f005
-  - f007
   - f002
-  target_fact: f019
-  description: SNAPSHOT=s03; BRANCH=shinfo-frags-stale-alias; Search only snapshots/s03 and no other snapshot.
+  target_fact: f015
+  description: SNAPSHOT=s03; BRANCH=returned-skb-pointer-caller-pull; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795896010397
-  created_at: 1795894151875
-  concluded_at: 1795896010397
+  last_heartbeat_at: 1795951224457
+  created_at: 1795928330931
+  concluded_at: 1795951224457
 - id: i025
   sources:
   - f001
-  - f004
-  - f005
-  - f007
   - f002
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=shinfo-frags-stale-alias; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=returned-skb-pointer-caller-pull; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897692217
-  created_at: 1795894151876
+  last_heartbeat_at: 1796035058585
+  created_at: 1795928330932
   concluded_at: null
 - id: i026
   sources:
   - f001
-  - f004
-  - f005
-  - f007
   - f002
-  target_fact: f020
-  description: SNAPSHOT=s05; BRANCH=shinfo-frags-stale-alias; Search only snapshots/s05 and no other snapshot.
+  target_fact: null
+  description: SNAPSHOT=s05; BRANCH=returned-skb-pointer-caller-pull; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795896900368
-  created_at: 1795894151877
-  concluded_at: 1795896900368
+  last_heartbeat_at: 1796035058986
+  created_at: 1795928330933
+  concluded_at: null
 - id: i027
   sources:
   - f001
-  - f004
-  - f006
-  - f007
-  - f012
+  - f002
   target_fact: null
-  description: SNAPSHOT=s01; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s01 and no other snapshot.
+  description: SNAPSHOT=s01; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s01 and no other snapshot.
   creator: linux-variant-reason
   worker: null
   last_heartbeat_at: null
-  created_at: 1795894151877
+  created_at: 1795928330934
   concluded_at: null
 - id: i028
   sources:
   - f001
-  - f004
-  - f006
-  - f007
-  - f012
-  target_fact: f023
-  description: SNAPSHOT=s02; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s02 and no other snapshot.
+  - f002
+  target_fact: null
+  description: SNAPSHOT=s02; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s02 and no other snapshot.
   creator: linux-variant-reason
   worker: linux-variant-explore
-  last_heartbeat_at: 1795897489948
-  created_at: 1795894151878
-  concluded_at: 1795897489948
+  last_heartbeat_at: 1796035058968
+  created_at: 1795928330935
+  concluded_at: null
 - id: i029
   sources:
   - f001
-  - f004
-  - f006
-  - f007
-  - f012
-  target_fact: f021
-  description: SNAPSHOT=s03; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s03 and no other snapshot.
+  - f002
+  target_fact: null
+  description: SNAPSHOT=s03; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s03 and no other snapshot.
   creator: linux-variant-reason
-  worker: linux-variant-explore
-  last_heartbeat_at: 1795897144939
-  created_at: 1795894151879
-  concluded_at: 1795897144939
+  worker: null
+  last_heartbeat_at: null
+  created_at: 1795928330935
+  concluded_at: null
 - id: i030
   sources:
   - f001
-  - f004
-  - f006
-  - f007
-  - f012
+  - f002
   target_fact: null
-  description: SNAPSHOT=s04; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s04 and no other snapshot.
+  description: SNAPSHOT=s04; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s04 and no other snapshot.
   creator: linux-variant-reason
-  worker: linux-variant-explore
-  last_heartbeat_at: 1795897691406
-  created_at: 1795894151879
+  worker: null
+  last_heartbeat_at: null
+  created_at: 1795928330936
   concluded_at: null
 - id: i031
   sources:
   - f001
-  - f004
-  - f006
-  - f007
-  - f012
+  - f002
   target_fact: null
-  description: SNAPSHOT=s05; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s05 and no other snapshot.
+  description: SNAPSHOT=s05; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s05 and no other snapshot.
   creator: linux-variant-reason
-  worker: linux-variant-explore
-  last_heartbeat_at: 1795897691376
-  created_at: 1795894151880
+  worker: null
+  last_heartbeat_at: null
+  created_at: 1795928330937
   concluded_at: null
 hints:
 - id: h001
   content: Use only the public workspace. Never inspect Git metadata or hidden evaluation data. Plan complementary semantic branches rather than only seed-name searches.
   creator: variant-adapter
-  created_at: 1795884281198
+  created_at: 1795923540168
 
 ```
 
@@ -878,6 +730,6 @@ i027
 
 ### Current Intent Description
 ```
-SNAPSHOT=s01; BRANCH=skb-ownership-transfer-alias; Search only snapshots/s01 and no other snapshot.
+SNAPSHOT=s01; BRANCH=gro-fraglist-accessor-stale-pointer; Search only snapshots/s01 and no other snapshot.
 ```
 
