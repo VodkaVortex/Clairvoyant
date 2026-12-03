@@ -306,11 +306,10 @@ def run_dispatch(args: argparse.Namespace, manifest: dict) -> str:
         # timeout, otherwise the dispatcher releases and immediately retries
         # the same intent forever.
         "VARIANT_CLAUDE_TIMEOUT": str(max(30, args.worker_timeout - 60)),
-        # Give exploration most of the worker lease.  If it has not called done
-        # by then, the adapter resumes that exact session for a short finalize
-        # phase (the remaining ~10 minutes) that turns accumulated evidence
-        # into the native done event.
-        "VARIANT_EXPLORE_TIMEOUT": str(max(30, args.worker_timeout - 660)),
+        # Reserve 2340s for the same-session finalize phase (the window the
+        # original design gave it); exploration gets the rest of the lease.
+        # With --worker-timeout 5340: explore 2940s, finalize 2340s.
+        "VARIANT_EXPLORE_TIMEOUT": str(max(30, args.worker_timeout - 60 - 2340)),
         "CLAUDE_MAX_TURNS": str(args.worker_max_turns),
         # Reason calls the model once this many new Facts have arrived (or on a new
         # hint, or when no Intent is open).  1 reproduces the dispatcher's triggers.
