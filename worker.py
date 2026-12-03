@@ -205,6 +205,19 @@ def extract_session_id(raw: str) -> str:
     return session_id
 
 
+def hit_max_turns(raw: str) -> bool:
+    """Whether a stream-json run ended because it used up --max-turns."""
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(value, dict) and value.get("type") == "result"
+                and value.get("subtype") == "error_max_turns"):
+            return True
+    return False
+
+
 def run_streaming(command: list[str], *, user_prompt: str, cwd: Path,
                   environment: dict[str, str], timeout: int,
                   stream_log: Path, stderr_log: Path,
@@ -1138,9 +1151,11 @@ def main() -> int:
 
     # Command workers cannot rely on Clairvoyant's generic conclude fallback:
     # that fallback starts a fresh command and loses the Claude Code session
-    # which contains all source evidence.  Give exploration a bounded phase,
-    # then resume the same session for a mandatory artifact-and-done phase.
-    if (timed_out and args.role == "explore" and not conclude
+    # which contains all source evidence.  Give exploration a bounded phase
+    # (time or turns), then resume the same session for a mandatory
+    # artifact-and-done phase.
+    if ((timed_out or hit_max_turns(raw_stdout))
+            and args.role == "explore" and not conclude
             and phase_timeout < timeout and not terminal_triggered):
         session_id = extract_session_id(raw_stdout)
         finalize_timeout = timeout - phase_timeout
