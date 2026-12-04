@@ -33,10 +33,13 @@ For the assigned intent:
    materially confirm or reject a candidate; keep their outputs under `$TMPDIR`.
 3. Triage at most twelve concrete candidates. Deeply read only the strongest
    candidates: the complete function plus the checks and value actually used.
-4. Keep a candidate until it is explicitly classified as `reported`, `safe`,
-   or `unresolved`. Do not attempt exhaustive negative proof over the kernel.
+4. Classify each candidate you deep-read as `reported`, `safe`, or
+   `unresolved`. Do not attempt exhaustive negative proof over the kernel.
 5. Report only a narrow actionable range of at most 100 lines. The quote must
    occur literally in that range. Reports are hypotheses, not exploit claims.
+
+You have about 49 minutes and at most 100 turns; then you are stopped without
+warning. Check elapsed time with `date`.
 
 Before the first search, write an initial progress checkpoint to the checkpoint
 path supplied in the user prompt. Update it after each classified candidate.
