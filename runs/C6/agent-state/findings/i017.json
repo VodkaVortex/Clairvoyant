@@ -9,88 +9,139 @@
   "findings": [
     {
       "snapshot": "s01",
-      "path": "net/batman-adv/multicast.c",
-      "start": 995,
-      "end": 1005,
-      "quote": "static bool batadv_mcast_is_report_ipv6(struct sk_buff *skb)\n{\n\tif (ipv6_mc_check_mld(skb) < 0)\n\t\treturn false;\n\n\tswitch (icmp6_hdr(skb)->icmp6_type) {",
+      "path": "net/netfilter/nf_synproxy_core.c",
+      "start": 665,
+      "end": 747,
+      "quote": "th = skb_header_pointer(skb, thoff, sizeof(_th), &_th);",
       "confidence": "medium",
-      "reason": "Untrusted source: a multicast Ethernet frame received on a batman-adv soft interface (remote mesh peer controls the IPv6/MLD bytes). Callee-hidden pull: ipv6_mc_check_mld() -> ipv6_mc_check_mld_reportv2()/ipv6_mc_check_mld_query() -> ipv6_mc_may_pull() (include/net/addrconf.h:219, wraps pskb_may_pull) can call __pskb_pull_tail and pskb_expand_head, freeing/reallocating the skb head when the frame is non-linear. The callee returns only an int, so the invalidation is invisible at the call site. Unsafe use: the caller then dereferences icmp6_hdr(skb)->icmp6_type (skb->data + transport offset into the old head) after the pull, and its own caller batadv_mcast_forw_mode_check_ipv6() continues to ipv6_hdr(skb)->daddr reads after the same helper chain. The file even documents the hazard ('This call might reallocate skb data.') yet the re-derivation pattern used elsewhere (ethhdr = eth_hdr(skb) after batadv_bla_tx) is applied in soft-interface.c but not for these header reads. Impact is a read of freed-memory bytes into a parsed protocol field (icmp6_type / daddr) used for multicast forwarding decisions; write impact not established. Counterevidence checked: ipv6_mc_check_mld_query/reportv2 pull sizes derive from fixed struct sizes, so reallocation only occurs when the received frame is non-linear/head-short (GRO/aggregation dependent), which was not measured.",
-      "conclusion": "batman-adv MLD check: ipv6_mc_check_mld() hidden pskb_may_pull can free the skb head, then icmp6_hdr(skb)->icmp6_type (and caller's ipv6_hdr reads) dereference the old head: conditional receive-path slab-UAF read."
+      "reason": "UNTRUSTED SOURCE: a remote peer's TCP header on a conntrack SYNPROXY connection (ipv4_synproxy_hook / ipv6_synproxy_hook run at LOCAL_IN/LOCAL_OUT on attacker-supplied segments). CACHED POINTER: th = skb_header_pointer(skb, thoff, sizeof(_th), &_th) at line 665 (v4) / 1088 (v6) captures a pointer into the skb head (or the _th stack copy when only 20 bytes are linear, so the deref target is attacker-chosen between the two). HIDDEN MOVER: that exact th pointer is passed to synproxy_tstamp_adjust(skb, thoff, th, ...) at 747/1170, whose body calls skb_ensure_writable(skb, optend) at 199; skb_ensure_writable -> pskb_may_pull (net/core/skbuff.c:5951-5953) -> __pskb_pull_tail -> pskb_expand_head frees/reallocates the head when the skb is cloned or head-short (optend = protoff + th->doff*4, attacker-controlled via the 4-bit TCP data-offset). STALE DEREFERENCE AFTER THE MOVER inside the callee: optend = protoff + th->doff * 4 is READ from th AFTER skb_ensure_writable only via line 197 which is BEFORE the writable call - verified order: 197 computes optend from the possibly-stale th, then 199 makes it writable; afterwards the option walk re-derives its own cursor (op = skb->data + optoff), so option parsing is safe, BUT inet_proto_csum_replace4(&th->check, skb, old, *ptr, false) at 229 dereferences th->check AFTER skb_ensure_writable, i.e. a post-reallocation read of the cached caller pointer whose value was pre-computed from the old head. When the head moved, th->check is read from freed memory and the resulting checksum update is computed from stale (disclosed) bytes. Counterevidence checked: synproxy_parse_options(28) only reads th->doff before any mover and copies options into a u8 buf[40]; synproxy_send_* and synproxy_recv_client_ack consume th before tstamp_adjust or build fresh skbs; in the default: arm th is unused after the call; the only post-mover dereference of th is the csum read at 229. Impact bound: single 2-byte stale read whose old value feeds an inet_proto_csum_replace4 computation on a packet that is then transmitted; with KASAN this is a slab-use-after-free read, matching the seed's 'read of freed head into protocol field' consequence, but the practical disclosure is limited to the checksum-delta channel.",
+      "conclusion": "ipv4/ipv6_synproxy_hook caches th into skb head and passes it to synproxy_tstamp_adjust, whose skb_ensure_writable can pskb_expand_head the head; the callee's optend pre-computation and inet_proto_csum_replace4(&th->check) read the stale caller pointer after the realloc: receive-path conditional ..."
     },
     {
       "snapshot": "s01",
-      "path": "net/netfilter/ipvs/ip_vs_ftp.c",
-      "start": 274,
-      "end": 384,
-      "quote": "\t\tdata = ip_vs_ftp_data_ptr(skb, ipvsh);\n\t\tdata_limit = skb_tail_pointer(skb);\n\n\t\tif (!data || data >= data_limit)\n\t\t\treturn 1;\n\n\t\tif (ip_vs_ftp_get_addrport(data, data_limit,",
-      "confidence": "medium",
-      "reason": "Untrusted source: FTP control-channel payload bytes of a connection scheduled by IPVS (remote client/server controls the 227/EPSV response text). Callee-hidden mover: ip_vs_ftp_out() derives data = ip_vs_ftp_data_ptr(skb, ipvsh) and data_limit = skb_tail_pointer(skb) (pointers into skb head data), then, holding them, calls nf_nat_mangle_tcp_packet(skb, ct, ctinfo, ipvsh->len, start - data, end - start, buf, buf_len) at lines 374-378. nf_nat_mangle_tcp_packet() -> __nf_nat_mangle_tcp_packet() (net/netfilter/nf_nat_helper.c:86) does skb_ensure_writable(skb, skb->len) and, when rep_len > match_len with insufficient tailroom, enlarge_skb() -> pskb_expand_head, both of which free and reallocate the head. The offsets passed (start - data, end - start) are pre-move offsets and are re-applied by mangle_contents against the new head, which is safe for the mangle itself; the caller then only touches skb metadata (ip_summed) after the call, so no post-call dereference of data/data_limit/ipvsh was found in the lines read (274-384). The stale-pointer hazard is therefore latent rather than a confirmed UAF read here; it is reported at medium confidence as a callee-hidden invalidation whose pre-call pointers are kept live across the call, with the explicit note that no post-call dereference was seen. Counterevidence checked: ip_vs_ftp_in() has the same shape but ends with connection creation only; ipvsh values are consumed before the mangle call in both functions read. Verified post-write: line 381's ipvsh->protocol is a read of the caller's stack-resident struct ip_vs_iphdr value copy (filled by ip_vs_fill_iph_skb_off, which copies fields out of the skb), not an skb-data pointer, so it is not a stale dereference.",
-      "conclusion": "IPVS FTP PASV path keeps data/data_limit/ipvsh pointers into skb head live across nf_nat_mangle_tcp_packet's hidden skb_ensure_writable/enlarge_skb; no post-call dereference found, so reported as latent stale-pointer hazard at medium confidence."
+      "path": "net/802/garp.c",
+      "start": 496,
+      "end": 506,
+      "quote": "gm = (struct garp_msg_hdr *)skb->data;",
+      "confidence": "high",
+      "reason": "Inter-procedural variant of the branch in s01 confirmed on re-read. garp_pdu_parse_msg (net/802/garp.c:492) caches gm = (struct garp_msg_hdr *)skb->data at 498 after its own pskb_may_pull at 496, then loops while (skb->len > 0) calling garp_pdu_parse_attr(app, skb, gm->attrtype) at 504; garp_pdu_parse_attr (439) performs pskb_may_pull(skb, ga->len) at 454 with the attacker-controlled attribute length, so on a non-linear/head-short GARP PDU the callee's pull can pskb_expand_head the head between iterations, after which the loop-carried gm->attrtype read at 504 dereferences the old head. UNTRUSTED SOURCE: GARP/MRP (GVRP/MVRP) PDU received on a bridge port with the applicant enabled. UNSAFE USE: stale read feeding the dissector's attribute-type dispatch, and garp_pdu_parse_attr itself keeps ga across its own pull (ga->len read before, ga->event/ga->data read after at 459+). Counterevidence checked: gm is re-fetched only at function entry, never inside the loop; the pull is genuinely callee-hidden from parse_msg's perspective (no pskb_may_pull in parse_msg's body after entry).",
+      "conclusion": "garp_pdu_parse_msg carries gm = skb->data across garp_pdu_parse_attr's attacker-length pskb_may_pull, so the loop-carried gm->attrtype read hits the freed old skb head: receive-path slab-UAF read in the GARP dissector loop, callee-hidden-pull shape."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/phonet/pep.c",
+      "start": 55,
+      "end": 64,
+      "quote": "ph = skb_header_pointer(skb, 0, 2, &h);\n\tif (ph == NULL || ph->sb_len < 2 || !pskb_may_pull(skb, ph->sb_len))\n\t\treturn NULL;\n\tph->sb_len -= 2;",
+      "confidence": "high",
+      "reason": "Seed mechanism present unpatched in s01 and reachable in the callee-hidden shape: pep_get_sb's callers pep_connresp_rcv/pep_sock_accept iterate while(n_sb>0) and pass the same skb through pipe_handler_do_rcv/pep_do_rcv to the helper, i.e. the pull and the stale read-modify-write ph->sb_len -= 2 straddle the helper boundary from the caller's viewpoint. ph = skb_header_pointer(skb, 0, 2, &h) at 55, pskb_may_pull(skb, ph->sb_len) at 56 with attacker-controlled sb_len, then ph->sb_len -= 2 (RMW write) and *ptype/*plen reads at 58-59 after the pull. This is the seed location itself; kept as a cross-check that the branch's transferable invariant also holds in this snapshot, per branch context facts f002/f012 which reported it from s01.",
+      "conclusion": "net/phonet/pep.c pep_get_sb is unpatched in s01: ph cached via skb_header_pointer then pskb_may_pull(ph->sb_len) frees the head and the stale ph is read-modify-written (sb_len -= 2) - the seed UAF, helper-split across pep_do_rcv callers."
     }
   ],
   "candidates": [
     {
       "snapshot": "s01",
-      "path": "net/netfilter/ipvs/ip_vs_core.c",
-      "line": 1785,
-      "status": "unresolved",
-      "reason": "ip_vs_in_icmp() caches iph = ip_hdr(skb), ic = skb_header_pointer(...), cih = skb_header_pointer(skb, offset, sizeof(_ciph), &_ciph) before the tunnel branch; the ICMP-FRAG_NEEDED branch then calls pskb_pull(skb, ihl + sizeof(_icmph)) and pskb_pull(skb, offset2), which can pskb_may_pull/linearize the head. All ip_hdr(skb) reads after the pulls are re-derived, but cih and ic were not fully traced across the remaining lines, and ip_vs_fill_iph_skb_icmp() (include/net/ip_vs.h:115) re-derives via skb_header_pointer, so it is self-contained. The specific f017 question (is cih re-derived after the skb_ensure_writable calls at 1741/1767 before cih->protocol at 1785?) was not answered because the finalize directive arrived first.",
-      "conclusion": "Follow up: confirm in ip_vs_in_icmp() whether the cached cih from skb_header_pointer is re-read after the pskb_pull/ensure_writable calls and before the cih->frag_off/protocol uses at the tail of the function."
+      "path": "net/netfilter/nf_synproxy_core.c",
+      "line": 1088,
+      "status": "reported",
+      "reason": "Identical shape in ipv6_synproxy_hook: th = skb_header_pointer(skb, thoff, sizeof(_th), &_th) at 1088, synproxy_tstamp_adjust(skb, thoff, th, ...) at 1170, callee skb_ensure_writable at 199 and stale inet_proto_csum_replace4(&th->check) at 229; folded into the synproxy finding above.",
+      "conclusion": "IPv6 synproxy hook shares the same cached-th-across-skb_ensure_writable shape; reported together with the v4 finding."
     },
     {
       "snapshot": "s01",
-      "path": "net/openvswitch/actions.c",
-      "line": 628,
+      "path": "net/ipv4/netfilter/iptable_mangle.c",
+      "line": 44,
       "status": "safe",
-      "reason": "set_nsh() at lines 608-660 acquires nh = nsh_hdr(skb) at 628, then calls skb_ensure_writable() at 634-637 which can pskb_expand_head the head; the code immediately re-derives nh = nsh_hdr(skb) at line 639 before the skb_postpull_rcsum(skb, nh, length), nsh_get_flags(nh), ttl, nsh_set_flags_and_ttl(nh,...), and nh->path_hdr masked accesses, so every post-pull dereference uses the refreshed pointer.",
-      "conclusion": "set_nsh() re-fetches nh = nsh_hdr(skb) right after skb_ensure_writable, so no stale-pointer dereference exists on this path."
-    },
-    {
-      "snapshot": "s01",
-      "path": "net/openvswitch/actions.c",
-      "line": 1269,
-      "status": "safe",
-      "reason": "execute_dec_ttl() at lines 1259-1297 acquires nh = ipv6_hdr(skb) / ip_hdr(skb) only after the skb_ensure_writable() calls at 1264 and 1279, so the hops-limit/ttl read-modify-writes (nh->hop_limit, nh->ttl--, csum_replace2(&nh->check,...)) all operate on the post-realloc pointer.",
-      "conclusion": "execute_dec_ttl() acquires nh strictly after skb_ensure_writable in both the IPv6 and IPv4 branches, so no stale-pointer use."
+      "reason": "ipt_mangle_out caches iph = ip_hdr(skb) at 46 but re-derives iph = ip_hdr(skb) after ipt_do_table (line 'iph = ip_hdr(skb);' following the verdict check) before reading saddr/daddr/tos; no stale dereference.",
+      "conclusion": "ipt_mangle_out re-fetches iph after ipt_do_table; caller-held pointer is re-derived, no stale dereference."
     },
     {
       "snapshot": "s01",
       "path": "net/netfilter/xt_TCPMSS.c",
-      "line": 202,
+      "line": 199,
       "status": "safe",
-      "reason": "tcpmss_tg4()/tcpmss_tg6() cache iph/ipv6h before tcpmss_mangle_packet(), which internally calls skb_ensure_writable(skb, skb->len) (line 89) and pskb_expand_head (line 155) and can free the old head; both callers re-derive iph = ip_hdr(skb) (line 199) and ipv6h = ipv6_hdr(skb) (line 224) inside the 'ret > 0' branch before the tot_len/payload_len read-modify-writes. tcpmss_mangle_packet() itself re-derives tcph after its own pskb_expand_head (line 158). The only pre-call use is iph->ihl*4 passed as an offset, which is a value copy, not a post-call dereference.",
-      "conclusion": "tcpmss_tg4/tg6 re-fetch iph/ipv6h after tcpmss_mangle_packet's skb_ensure_writable/pskb_expand_head, so no stale dereference."
+      "reason": "tcpmss_tg4/tg6 read iph->ihl/ipv6h->nexthdr before tcpmss_mangle_packet and both re-derive ip_hdr(skb)/ipv6_hdr(skb) inside the 'if (ret > 0)' arm before the tot_len/payload_len updates; the callee's own pskb_expand_head re-fetches tcph. No post-call stale dereference.",
+      "conclusion": "xt_TCPMSS callers re-derive the IP header pointer after the mangle helper; classified safe on re-read."
     },
     {
       "snapshot": "s01",
-      "path": "drivers/net/wireless/marvell/mwl8k.c",
-      "line": 1936,
-      "status": "unresolved",
-      "reason": "mwl8k_txq_xmit() caches mgmt = (struct ieee80211_mgmt *)skb->data at line 1918, then calls mwl8k_add_dma_header(priv, skb, 0, 0) at line 1936 (or mwl8k_encapsulate_tx_frame -> same helper); mwl8k_add_dma_header() can pskb_expand_head(skb, REDUCED_TX_HEADROOM, 0, GFP_ATOMIC) (line 851) when ap_fw is set and the 802.11 header is short, freeing the old head. After the call, mgmt->u.action.category and mgmt->u.action.u.addba_req.action_code/capab are dereferenced at lines ~1981-1985 while wh is re-derived (wh = &((struct mwl8k_dma_data *)skb->data)->wh) but mgmt is not. This is a transmit path (mac80211 hands the frame to the driver), so the untrusted-source requirement (remote receive-path packet bytes) is weaker; the frame content is locally or remotely generated management data queued for TX. It is left unresolved rather than reported because the TX-path source qualifier was not resolved before the finalize directive.",
-      "conclusion": "Follow up: decide whether mwl8k_txq_xmit's stale mgmt dereference after mwl8k_add_dma_header's pskb_expand_head qualifies (TX path, attacker-influenced 802.11 management frame) or is out of branch scope."
+      "path": "net/netfilter/ipvs/ip_vs_core.c",
+      "line": 1785,
+      "status": "safe",
+      "reason": "In ip_vs_in_icmp the last cih->protocol read at 1785 and cih->frag_off at 1738 both precede ip_vs_icmp_xmit (1788); ip_vs_icmp_xmit does skb_ensure_writable/skb_cow internally (ip_vs_xmit.c) but the caller never dereferences cih/ic afterwards, resolving the inherited f022 follow-up negatively.",
+      "conclusion": "ip_vs_in_icmp performs no cih/ic dereference after ip_vs_icmp_xmit; inherited follow-up resolved safe."
     },
     {
       "snapshot": "s01",
-      "path": "net/mac80211/rx.c",
-      "line": 3171,
+      "path": "net/openvswitch/actions.c",
+      "line": 631,
+      "status": "safe",
+      "reason": "set_nsh re-derives nh = nsh_hdr(skb) after skb_ensure_writable (line 'nh = nsh_hdr(skb);' following the ensure_writable call) before flags/ttl/path_hdr/masked writes; resolves inherited f022 follow-up.",
+      "conclusion": "set_nsh refetches nh after skb_ensure_writable; inherited follow-up resolved safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/openvswitch/actions.c",
+      "line": 1257,
+      "status": "safe",
+      "reason": "execute_dec_ttl acquires nh = ipv6_hdr(skb)/ip_hdr(skb) only after skb_ensure_writable in both the IPv6 and IPv4 arms; no pre-call pointer exists; resolves inherited f022 follow-up.",
+      "conclusion": "execute_dec_ttl acquires nh after skb_ensure_writable in both arms; inherited follow-up resolved safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/calipso.c",
+      "line": 1321,
+      "status": "safe",
+      "reason": "calipso_skbuff_setattr resets ip6_hdr = ipv6_hdr(skb) with the explicit comment 'Reset as skb_cow() may have moved it' after skb_cow, and re-derives it again after the memmove; resolves inherited f022 follow-up.",
+      "conclusion": "calipso_skbuff_setattr explicitly re-derives ip6_hdr after skb_cow; inherited follow-up resolved safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/bridge/br_multicast.c",
+      "line": 2856,
+      "status": "safe",
+      "reason": "br_ip4_multicast_igmp3_report re-derives grec after the second ip_mc_may_pull ('grec = (void *)(skb->data + len - sizeof(*grec) - (nsrcs * 4));' before the switch) and eth/ip_hdr re-reads are live-header reads; the pre-pull nsrcs/type are integers copied by value, not pointers; resolves the inherited f011/f013 follow-up for the IPv4 loop.",
+      "conclusion": "IGMPv3 report loop re-derives grec after each ip_mc_may_pull; only integer values are carried across the pull, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/bridge/br_multicast.c",
+      "line": 2945,
+      "status": "safe",
+      "reason": "br_ip6_multicast_mld2_report reads nsrcs via skb_header_pointer into a stack local, computes grec_len by value, then re-derives grec = (struct mld2_grec *)(skb->data + len) after ipv6_mc_may_pull; the later grec uses point into the post-pull head.",
+      "conclusion": "MLDv2 loop re-derives grec after ipv6_mc_may_pull with nsrcs carried only by value; safe on this re-read."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 528,
       "status": "unresolved",
-      "reason": "ieee80211_rx_h_data() (lines 3125-3200) caches tf = (void *)rx->skb->data at line 3168, then calls pskb_may_pull(rx->skb, offsetof(struct ieee80211_tdls_data, u)) at line 3171 and immediately dereferences tf->payload_type, tf->category, tf->action_code in the same condition without refetching tf. This is a same-function pull rather than a callee-hidden one, so it is outside the strict branch definition, but it is a live stale-pointer shape on a receive path with attacker-controlled TDLS frames; it is left unresolved rather than reclassified because the finalize directive stopped the deeper reachability analysis (whether the 802.3-converted skb can be non-linear at this point).",
-      "conclusion": "Follow up: ieee80211_rx_h_data keeps tf over the pskb_may_pull at 3171 (same-function shape); determine whether the skb can be non-linear there and reassign to the appropriate branch."
+      "reason": "h245_help/get_tpkt_data route the TPKT data pointer through *data (either the static h323_buffer or skb head bytes when linear), and under NAT the expect_*/process_olc chain calls nathook->nat_rtp_rtcp/nat_t120/nat_h245 -> set_h245_addr -> set_addr, whose nf_nat_mangle_tcp_packet/udp does skb_ensure_writable and then relocates *data. set_addr's relocation covers the TCP/UDP arms, but whether every h323 walk (process_irr's set_sig_addr over taddr[] items, nat_q931's second set_h225_addr at nf_nat_h323.c:423-443, and the TPKT loop's next-iteration tpkt = *data + *datalen after a mangling iteration) re-derives or re-reads every offset before use was not fully traced before the finalize cutoff.",
+      "conclusion": "Follow up: trace each H.245/H.225/RAS walk iteration after a NAT mangle to confirm *data relocation in set_addr covers all taddr[]/tpkt re-reads, especially nat_q931's second set_h225_addr and process_irr's set_sig_addr loop."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/netfilter/nf_conntrack_sip.c",
+      "line": 1026,
+      "status": "unresolved",
+      "reason": "process_sdp's media loop keeps mediaoff/sdpoff offsets (not pointers) across set_expected_rtp_rtcp -> nat_rtp_rtcp/nat_t120 -> mangle_packet, and mangle_packet re-derives *dptr = skb->data + dataoff and adjusts *datalen after each mangle; the offset-carry design looks safe because offsets are re-applied to the fresh dptr on every parse, but the exact re-read of *dptr + mediaoff in the next loop iteration after a dataoff shift (msglen accumulation in sip_help) was not verified line by line before the cutoff.",
+      "conclusion": "Follow up: verify that SIP/SDP media-loop offsets (mediaoff, sdpoff, matchoff) stay consistent after mangle_packet shifts *dptr/*datalen and after sip_help advances dataoff, i.e. that no cached *dptr value survives a mangle."
     }
   ],
   "coverage_gaps": [
-    "The full automated caller-vs-helper sweep over the 624 realloc-potential helper functions found in s01 was never completed: the scan script produced no results before the finalize directive, so only the candidate clusters already known from prior facts (openvswitch, ipvs, xt_TCPMSS, mwl8k, batman-adv, mac80211, mcast_snoop) were read.",
-    "net/netfilter and net/ipv4/netfilter conntrack helpers beyond ftp/h323/pptp (irc, amanda, sip, snmp) were only grepped for nf_nat_mangle_* call sites, not deep-read for pointers held across those hidden skb_ensure_writable/enlarge_skb calls.",
-    "Tunnel decap entry points that call __iptunnel_pull_header/iptunnel_pull_header (ip_gre, ip6_gre, geneve, vxlan, bareudp, gtp, pfcp, sit, ipip, ip6_tunnel) were not re-audited in this session for caller-side pointers that survive the hidden pull.",
-    "drivers/ pull sites beyond mwl8k (Ethernet NIC dissectors, wireless ath10k/ath12k/mt76/rtw89, infiniband, cxgbi, emulex, vmxnet3, ppp, aoe) were not searched this session; prior-session indexes listed them but they were never deep-read.",
-    "Pointers stashed in struct members, skb->cb, or returned through out-parameters from pulling helpers were not enumerated; only direct local-variable captures of the form 'type *var = <skb head accessor>' before a helper call were considered.",
-    "Whether real receive-path batman-adv multicast frames are non-linear/head-short at batadv_mcast_is_report_ipv6 (GRO/aggregation dependent) was not measured; no kernel build, .config, or KASAN reproducer was possible in this source-only snapshot."
+    "drivers/ was indexed (205 files, 322 primitive-containing functions) but never scanned for caller-held pointers across hidden pulls; only net/ (7089 functions, 140 direct + 32 level-2 helpers) was caller-scanned.",
+    "Function pointers/hooks (nathook->*, hooks->*, cp->packet_xmit) were followed only for the h323/sip/ipvs instances actually opened; a systematic expansion of every indirect callee that can move the head was not done.",
+    "Helpers that pull through more than two levels of indirection, inline helpers in headers, and multi-line K&R signatures were outside the two-level name-matching scanner, so absence from the hit list is not proof of safety.",
+    "Whether real receive-path skbs are actually cloned/non-linear at nf_synproxy_core LOCAL_IN (GRO/fraglist dependent) was not measured; no .config exists in the snapshot and no kernel was built, so the synproxy UAF is conditional on skb_ensure_writable reallocating.",
+    "batman-adv bridge_loop_avoidance, ip_tables ipt_do_table loop, and the remaining scanner hits (batadv_bla_loopdetect_check ethhdr) were flagged but not deep-read before the finalize directive.",
+    "The seed location net/phonet/pep.c is reported only as a cross-check that the branch invariant holds; same-function pskb_may_pull sites without an inter-procedural boundary were left to intents i002/i012 per branch rules."
   ],
   "limitations": [
-    "Purely static source reading: no kernel was built or run (the snapshot has no top-level Makefile/.config), so both findings rest on the documented semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head and skb_ensure_writable/enlarge_skb -> pskb_expand_head freeing the old head.",
-    "The batman-adv finding requires a non-linear or head-short multicast frame entering batadv_mcast_forw_mode_check_ipv6 (batman-adv multicast mode enabled) so the hidden ipv6_mc_may_pull actually reallocates; if such frames are always linear the reads are harmless, hence medium confidence.",
-    "The IPVS FTP candidate was reported at medium confidence as a latent hazard: data/data_limit/ipvsh are kept live across the hidden skb_ensure_writable/enlarge_skb inside nf_nat_mangle_tcp_packet, but no post-call dereference of those pointers was found in lines 274-384, so a slab-UAF read is not confirmed.",
-    "The automated inter-procedural scanner used a column-0 signature heuristic with comment stripping; multi-line signatures, inline header helpers, and function-pointer-mediated calls were invisible, so absence from the (incomplete) hit list is not proof of safety.",
-    "Investigation was stopped by an explicit finalize directive after deep reads of net/openvswitch/actions.c, net/netfilter/ipvs/ip_vs_ftp.c and ip_vs_core.c, net/netfilter/xt_TCPMSS.c, net/batman-adv/multicast.c and soft-interface.c, net/ipv6/mcast_snoop.c, include/net/ip_vs.h, include/net/addrconf.h, and the mwl8k/mac80211 rx sites; the ip_vs_in_icmp cih trace and the mwl8k TX-path classification were left unresolved."
+    "Purely static source reading plus a two-level regex scanner; no kernel build, KASAN reproducer, or dynamic test was run (the snapshot has no top-level .config), so all findings rest on the semantics skb_ensure_writable/pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head.",
+    "The synproxy finding is medium confidence: the UAF requires the skb to be cloned or head-short at LOCAL_IN so skb_ensure_writable(optend) reallocates, and the stale th->check read only feeds an inet_proto_csum_replace4 delta, bounding the observable impact to a 2-byte freed-memory read and a corrupted checksum on transmit; when only 20 bytes are linear, th points at the stack copy _th and no UAF occurs.",
+    "The garp finding requires a GVRP/MVRP applicant enabled on the receiving bridge port and a non-linear/head-short PDU; both preconditions are configuration- and path-dependent and were not demonstrated empirically.",
+    "The synproxy optend computation at line 197 reads th->doff before skb_ensure_writable (order verified), so that specific read is pre-mover and safe; only the post-mover th->check read at 229 is claimed stale.",
+    "Function-boundary detection used a column-0 signature heuristic, so pointers stashed in structs, skb->cb, out-parameters, or acquired by multi-line declarations may have been missed or mis-scoped by the caller scan.",
+    "Investigation was stopped by the finalize directive after the caller scans and deep reads of nf_synproxy_core.c, iptable_mangle.c, xt_TCPMSS.c, ip_vs_core.c/ip_vs_xmit.c, openvswitch actions.c, calipso.c, br_multicast.c, garp.c, mcast_snoop.c/igmp.c, nsh.c, ieee802154 header_ops.c, nf_nat_sip.c/nf_conntrack_sip.c, and the h323 cluster; the two unresolved candidates were not completed."
   ]
 }

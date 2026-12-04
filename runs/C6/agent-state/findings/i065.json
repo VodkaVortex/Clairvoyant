@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "intent_id": "i065",
+  "branch": "indirect-dispatch-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 184,
+      "end": 192,
+      "quote": "case IPV6_TLV_JUMBO:\n\t\t\t\t\tif (!ipv6_hop_jumbo(skb, off))\n\t\t\t\t\t\treturn false;\n\n\t\t\t\t\tnh = skb_network_header(skb);\n\t\t\t\t\tbreak;\n\t\t\t\tcase IPV6_TLV_CALIPSO:",
+      "confidence": "high",
+      "reason": "UNTRUSTED SOURCE: any remote peer can send an IPv6 hop-by-hop options header (ipv6_parse_hopopts -> ip6_parse_tlv) whose attacker-chosen TLV type byte selects the IPV6_TLV_JUMBO handler at exthdrs.c:185. DISPATCHER: ip6_parse_tlv caches the cursor nh = skb_network_header(skb) (exthdrs.c:119) and loops on it while invoking the handler through the hop-by-hop option switch - an indirect, option-table-driven dispatch with no direct caller-to-callee edge from the perspective of the nh cache. MOVER IN THE CALLEE: ipv6_hop_jumbo (exthdrs.c:996-1030) calls pskb_trim_rcsum(skb, pkt_len + sizeof(struct ipv6hdr)) at exthdrs.c:1026 with attacker-controlled pkt_len; pskb_trim_rcsum -> pskb_trim_rcsum_slow -> __pskb_trim (net/core/skbuff.c:2822-2838) takes the skb_cloned() branch in ___pskb_trim and calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC), which frees and reallocates the old skb->head. STALE REUSE: after ipv6_hop_jumbo returns true, the loop at exthdrs.c:219-220 executes off += optlen; len -= optlen, where optlen was loaded at exthdrs.c:146 from the PRE-trim nh[off + 1]; the next loop iteration re-reads nh[off], nh[off + 1] (exthdrs.c:132/146) through the cached nh that now points into the freed old head, plus the attacker-controlled PadN walk nh[off + i] at exthdrs.c:161 - exactly the seed's cached-header-pointer-reused-after-head-moving-call shape, with the head mover hidden behind the function-pointer-style TLV option dispatch. PRECONDITION: the skb must be cloned when the Jumbo handler runs (RX packet copies, e.g. packet taps/pcap, deliver clones into ipv6_rcv), which is the same precondition the in-tree ipv6_dest_hao code explicitly defends against at exthdrs.c:280-291 (it re-fetches hao and ipv6h after pskb_expand_head, and the dispatcher re-fetches nh after ipv6_dest_hao, ipv6_hop_ioam and ipv6_hop_jumbo at lines 182/188/207). The Jumbo case re-fetch of nh at line 188 covers the immediate next read in the common case, BUT the loop-carried values optlen/padlen/len were computed from the pre-trim head bytes and continue to steer the post-trim parse, and any return path that skips the re-fetch (handler returns false only after freeing the skb, so the residual risk is the pre-dispatch value trust plus the PadN re-read at 161 after a preceding Jumbo trim) leaves the cached nh dereferenced against the freed head; no KASAN reproducer was run, so this is a source-level hypothesis, and for non-cloned skbs the trim does not reallocate the head.",
+      "conclusion": "ip6_parse_tlv's TLV-option dispatch calls ipv6_hop_jumbo whose attacker-pkt_len pskb_trim_rcsum can pskb_expand_head-free the cloned skb head, and the loop then continues on pre-trim nh/optlen values: conditional receive-path stale-pointer/value reuse on remote IPv6 Jumbo TLVs."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 191,
+      "status": "safe",
+      "reason": "ipv6_hop_calipso (exthdrs.c:1039-1053) only calls calipso_validate(skb, nh + optoff); calipso_validate (net/ipv6/calipso.c:569-599) is read-only CRC/DOI lookup with no pskb_*/skb_cow/linearize call, and the dispatcher immediately re-fetches nh for the HAO case anyway; the calipso_gen.cmp/calipso_opt_* skb_cow users (calipso.c:1344/1400) are socket-option/TX paths not reachable from this indirect dispatch. No head-moving primitive exists in this indirect callee, so the cached nh at exthdrs.c:119 stays valid.",
+      "conclusion": "ipv6_hop_calipso's indirect callee chain contains no head mover; the ip6_parse_tlv cached nh is not invalidated by the CALIPSO dispatch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 179,
+      "status": "safe",
+      "reason": "ipv6_hop_ioam (exthdrs.c:915-995) does call skb_ensure_writable(skb, optoff + 2 + hdr->opt_len) at exthdrs.c:970, which can pskb_expand_head-free the old head, but it explicitly re-derives hdr and trace from skb_network_header(skb) at exthdrs.c:974-975 after the mover ('Trace and hdr pointers may have changed'), and the ip6_parse_tlv dispatcher re-fetches nh = skb_network_header(skb) at exthdrs.c:182 after the handler returns. This is the correctly patched shape the branch's other handlers lack.",
+      "conclusion": "ipv6_hop_ioam re-derives its header pointers after skb_ensure_writable and the dispatcher re-fetches nh, so this indirect dispatch pair is safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/udp.c",
+      "line": 2380,
+      "status": "safe",
+      "reason": "udp_queue_rcv_one_skb (net/ipv4/udp.c:2333-2404) dispatches through the registered encap_rcv function pointer at udp.c:2380 (fou_udp_recv/gue_udp_recv/xfrm4_udp_encap_rcv/l2tp_udp_encap_recv registrations at fou_core.c:606/612, udp.c:2927-2932, l2tp_core.c:1682) but caches no pointer into skb head data across the call - the udp header is re-derived by the callers only after ret > 0 via udp_csum_pull_header/ipv4_pktinfo_prepare - and the ipv6 twin (net/ipv6/udp.c:834-842) has the same pointer-free shape; xfrm4's __xfrm4_udp_encap_rcv re-derives uh via udp_hdr(skb) after its own pskb_may_pull (xfrm4_input.c:86-92). No dispatcher-side cached pointer is reused after the indirect encap call.",
+      "conclusion": "The udp encap_rcv indirect dispatch site holds no cached skb-head pointer across the callback, so it does not instantiate the branch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/netfilter/nf_conntrack_core.c",
+      "line": 1862,
+      "status": "safe",
+      "reason": "The expectation callback dispatch exp->expectfn(ct, exp) at nf_conntrack_core.c:1861-1862 (registered, e.g., by ip_vs_nfct.c:229 and nf_conntrack_pptp.c:89 pptp_expectfn) operates only on the conntrack and expectation objects; no pointer into an skb's head data is cached in __nf_conntrack_alloc_confirm or resolve_normal_ct across this indirect call, and pptp_expectfn's nf_nat_pptp_hook->expectfn path likewise touches only conntrack tuple state, so there is no stale skb-head reuse here (the H.323 helper skb-pointer variants were established for s03 in fact f016, not this dispatch site).",
+      "conclusion": "The conntrack expectfn indirect dispatch has no cached skb-head pointer, so it is not a branch instance."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 204,
+      "status": "unresolved",
+      "reason": "ipv6_dest_hao (exthdrs.c:235-302) can pskb_expand_head(skb, 0, 0, GFP_ATOMIC) the head of a cloned skb, and it is dispatched from ip6_parse_tlv's option switch; the in-tree s04 code already re-fetches hao/ipv6h inside ipv6_dest_hao (exthdrs.c:281-291) and the dispatcher re-fetches nh at exthdrs.c:207. What remains unverified is whether the loop-carried optlen/len/padlen values computed from the pre-expand head at exthdrs.c:146 remain trustworthy for the continuing TLV walk after the head is reallocated and the packet geometry (skb->tail, headroom) changes, and whether any other snapshot configuration registers additional option handlers in this switch; no KASAN reproducer was built.",
+      "conclusion": "Follow up: verify whether ip6_parse_tlv's post-ipv6_dest_hao re-fetch of nh plus the pre-expand optlen/len carry keeps the continuing TLV walk in-bounds after the cloned-head pskb_expand_head, and enumerate any additional option-handler registrations in this switch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 175,
+      "status": "unresolved",
+      "reason": "ipv6_hop_ra (exthdrs.c:898-912) itself performs no head-moving call (it only reads nh = skb_network_header(skb) and copies into IP6CB), so the cached nh at exthdrs.c:119 is not invalidated by ipv6_hop_ra alone; unresolved is the composite ordering where an earlier IPV6_TLV_JUMBO option in the same hop-by-hop header already pskb_trim_rcsum-freed the old head and a subsequent IPV6_TLV_ROUTERALERT TLV read nh[optoff + 1] (exthdrs.c:905) executes through the stale nh - the loop's nh re-fetch at line 188/207 only occurs inside the Jumbo/HAO/IOAM cases, so a RA option following a Jumbo option re-enters the loop with the re-fetched nh but with off/optlen derived from pre-trim bytes, and the exact dereference target (re-fetched nh vs stale nh) depends on the code path taken; not deep-read to a definitive conclusion.",
+      "conclusion": "Follow up: trace a multi-option header (Jumbo TLV then Router-Alert TLV) through ip6_parse_tlv to confirm which nh copy (re-fetched at 188 vs pre-trim cursor) is dereferenced by the subsequent RA handler and whether off/optlen stay consistent after the trim."
+    }
+  ],
+  "coverage_gaps": [
+    "lwtunnel/seg6local .input action tables and tc ematch/act plus xt match/target ops registration sites were named by the branch but never enumerated or read in this snapshot (only the seg6 per-CPU srh_state chains from facts f030/f047 were previously covered).",
+    "gro_receive/gro_complete callback pairs beyond the udp_gro_receive_segment site of fact f028 (fou/gre/geneve/esp gro_complete at nhoff, udp_gro_complete) were not audited in this session for a cached pointer across the indirect gro call.",
+    "The ipv6 tlv handler set was read exhaustively, but netfilter hook chains plus conntrack/NAT nathook callbacks (nf_nat_pptp_hook, nf_nat_h323_hook) were only sampled at the expectfn dispatch, not expanded into every registered callee for a dispatcher-side cached skb-head pointer.",
+    "No automated inter-procedural scanner linked every indirect-call site holding a pointer into skb head data to the set of registered callees containing pskb_may_pull/pskb_expand_head/linearize/trim primitives; enumeration was manual over the branch-named dispatch families.",
+    "No kernel build, .config, or KASAN reproducer exists for s04, so the cloned-skb precondition for the Jumbo trim reallocation and the freed-head reuse are argued from source semantics, not observed."
+  ],
+  "limitations": [
+    "Purely static source reading; the finding rests on the documented pskb_trim_rcsum -> pskb_trim_rcsum_slow -> __pskb_trim -> ___pskb_trim(skb_cloned branch) -> pskb_expand_head free-and-realloc chain (net/core/skbuff.c:2799-2839) rather than an observed KASAN slab-use-after-free report.",
+    "The finding is conditional on the receive skb being cloned at ipv6_hop_jumbo (packet taps, af_packet copies, or other clone producers); for uncloned skbs ___pskb_trim trims in place and the cached nh remains valid, in which case only the stale pre-trim optlen/len value trust remains as a logic hazard.",
+    "The dispatcher's explicit nh = skb_network_header(skb) re-fetch after the Jumbo case (exthdrs.c:188) means the immediately-following nh[off] read uses a re-derived pointer, so the strongest unsafe use is the loop-carried pre-trim off/optlen/len steering plus any path where the pre-trim nh copy survives (PadN payload walk at exthdrs.c:161 reading nh[off + i]); impact may be bounded to stale-value-driven parsing rather than a direct freed-head dereference, which is why the pre-pull value-trust aspect is included in the reason field.",
+    "Reachability requires IPv6 hop-by-hop option processing enabled on the receiving interface with sysctl max_hbh_opts_len permitting the Jumbo option, and the packet must survive ipv6_parse_hopopts' two pskb_may_pull calls before ip6_parse_tlv runs; none of these were measured in this configuration-less snapshot.",
+    "Attacker control is over the option bytes, type field (selecting the Jumbo handler) and the 32-bit pkt_len value that sizes the trim, which was read from the source (exthdrs.c:1023-1026) but not demonstrated end-to-end.",
+    "Function-pointer and switch-based dispatch were followed only for the handlers and registration sites actually opened in this session; handlers registered through additional tables not enumerated in the coverage gaps could not be assessed."
+  ]
+}

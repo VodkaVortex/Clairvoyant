@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "intent_id": "i042",
+  "branch": "frag-reassembly-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "start": 2225,
+      "end": 2235,
+      "quote": "chunk->subh.cookie_hdr = (struct sctp_signed_cookie *)chunk->skb->data;\n\tif (!pskb_pull(chunk->skb, ntohs(chunk->chunk_hdr->length) -\n\t\t\t\tsizeof(struct sctp_chunkhdr)))\n\t\tgoto nomem;",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: chunk_hdr->length and the whole SCTP chunk stream come from a remotely received, attacker-crafted SCTP packet; the packet is received on sctp_rcv (net/sctp/input.c:120), which calls skb_linearize() only when !is_gso, so GSO/SCTP (frag-list) skbs keep chunk->skb non-linear and cover-letter skbs (chunk->head_skb) are dissected by sctp_inq_pop directly (net/sctp/inqueue.c:124-141) without any linearization. VIOLATED INVARIANT: sctp_sf_do_5_2_4_dupcook caches subh.cookie_hdr (and sctp_sf_do_5_1D_ce at 746-750 the same) into chunk->skb head data, then calls pskb_pull(chunk->skb, ntohs(chunk->chunk_hdr->length) - sizeof(struct sctp_chunkhdr)); pskb_pull is pskb_may_pull + data advance (include/linux/skbuff.h:2684), and on a non-linear skb it runs __pskb_pull_tail -> pskb_expand_head which reallocates and frees the old head, exactly the merge/ownership transition of this branch (the chunk skb is simultaneously being absorbed as a reassembly/frag-list unit). UNSAFE USE: sctp_unpack_cookie(ep, asoc, chunk, ...) at 2235 (and 756 in the 5_1D_ce twin) walks chunk->subh.cookie_hdr, whose bytes are stale freed-head bytes; later lines (797-800 dupcook twin, 746-748 twin) also read cookie_hdr->c.peer_addr and peer_init from the same cached pointer, and the same shape appears in sctp_sf_beat_8_3 (1187-1198) with param_hdr read after the paylen pskb_pull for sctp_make_heartbeat_ack. COUNTEREVIDENCE CHECKED: for non-GSO skbs sctp_rcv linearizes, and chunk->skb->len == skb->len head geometry makes the pull pure pointer arithmetic; the struct sctp_chunk comment at net/sctp/inqueue.c:102-105 warns about shallow-copy semantics but none of the pulls re-derive subh pointers; no re-fetch of chunk_hdr after pskb_pull exists in these functions. Impact: slab-use-after-free read (and length decisions made on pre-pull bytes) in softirq receive context, reachable by an unauthenticated remote SCTP peer.",
+      "conclusion": "sctp_sf_do_5_2_4_dupcook/5_1D_ce/beat_8_3 cache subh cookie/param pointers into the non-linear GSO frag-list chunk skb and pskb_pull can free the old head: stale-pointer UAF read on remote SCTP, medium confidence."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 1187,
+      "status": "reported",
+      "reason": "sctp_sf_beat_8_3 caches hb_hdr/param_hdr into chunk->skb->data and reads param_hdr->length after the attacker-sized pskb_pull(chunk->skb, paylen) at 1195; covered by the same finding mechanism.",
+      "conclusion": "Same reported mechanism as the finding: heartbeat param_hdr pointer cached before paylen pskb_pull is used for sctp_make_heartbeat_ack afterwards."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 4218,
+      "status": "safe",
+      "reason": "sctp_sf_eat_fwd_tsn/eat_fwd_tsn_fast (4218-4224, 4285-4291) cache fwdtsn_hdr before skb_pull(chunk->skb, len), but only plain skb_pull (no pskb_may_pull) is used, which never reallocates; fwdtsn_hdr->new_cum_tsn read stays valid.",
+      "conclusion": "FWD-TSN handlers use non-reallocating skb_pull, so the cached fwdtsn_hdr is safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 4360,
+      "status": "safe",
+      "reason": "sctp_sf_authenticate uses plain skb_pull for auth_hdr and sig_len and memset(digest,0,sig_len) reads/writes within the still-live head; no pskb_* mover intervenes.",
+      "conclusion": "AUTH chunk path uses plain skb_pull only; no head relocation, safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/inqueue.c",
+      "line": 200,
+      "status": "safe",
+      "reason": "sctp_inq_pop caches chunk->chunk_hdr/chunk_end into the head at 200-201 and advances with skb_pull at 141/202, but skb_pull never reallocates; the only linearizing movers (input.c:120) run before sctp_chunkify, and pop re-derives ch from chunk->skb->data at 139/183 each iteration.",
+      "conclusion": "Inqueue frag-list walker uses non-reallocating pulls and re-derives each chunk header pointer per iteration; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_fragment.c",
+      "line": 429,
+      "status": "safe",
+      "reason": "ip_frag_reasm calls inet_frag_reasm_prepare (which unclones/splits frag lists and may skb_morph/consume the old head) and only then re-derives iph = ip_hdr(skb) at 444 before any tot_len/tos/frag_off write; no pre-merge header pointer survives.",
+      "conclusion": "IPv4 reassembly re-derives ip_hdr after the merge; no stale pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/netfilter/nf_conntrack_reasm.c",
+      "line": 326,
+      "status": "safe",
+      "reason": "nf_ct_frag6_reasm re-derives skb_network_header/ipv6_hdr after inet_frag_reasm_finish and uses post-prepare offsets for the frag-header removal memmove; the gather path pulls before any header pointer is cached beyond it.",
+      "conclusion": "nf_conntrack IPv6 reassembly re-derives headers after the merge; no stale pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/reassembly.c",
+      "line": 271,
+      "status": "safe",
+      "reason": "ip6_frag_reasm re-derives skb_network_header(skb)/ipv6_hdr(skb) after inet_frag_reasm_finish; ipv6_frag_rcv refetches hdr = ipv6_hdr(skb) at 349 right after the pskb_may_pull at 345.",
+      "conclusion": "Native IPv6 reassembly refetches the ipv6 header after the pull and after the merge; no stale pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/ip_output.c",
+      "line": 784,
+      "status": "safe",
+      "reason": "ip_do_fragment caches iph = ip_hdr(skb) before skb_checksum_help (which can pskb_expand_head), but after the move it only reads iph->ihl at 794; the frag-list loop never dereferences the cached iph and ip_fraglist_prepare re-derives iter->iph = ip_hdr(frag) inside (ip_output.c:631).",
+      "conclusion": "Output frag-list walker re-derives the IP header per fragment and does not dereference the pre-checksum_help iph; safe (consistent with f027)."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/bridge/netfilter/nf_conntrack_bridge.c",
+      "line": 47,
+      "status": "safe",
+      "reason": "nf_br_ip_fragment caches iph before skb_checksum_help but only reads iph->ihl for hlen afterwards and passes iph to ip_fraglist_init which copies hlen bytes into iter state before the output loop; no post-move header field dereference.",
+      "conclusion": "Bridge refragmentation reads only ihl from the pre-move pointer and copies the header into the iterator; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_output.c",
+      "line": 944,
+      "status": "safe",
+      "reason": "ip6 fragmenters (ip6_output.c:944, netfilter.c:183, ip6_fraglist_init at 692) kmemdup the header into iter->tmp_hdr owned memory before the loop and re-push it into each frag head; prevhdr is only written before the move.",
+      "conclusion": "IPv6 output frag-list walkers use an owned tmp_hdr copy, not a pointer into the head; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/appletalk/ddp.c",
+      "line": 975,
+      "status": "safe",
+      "reason": "atalk_sum_skb walks frags purely by skb_frag_t/headlen offsets, kmap_atomic per frag, no pointer into head or frag data is cached across any mover; called from receive but performs no pulls.",
+      "conclusion": "Appletalk DDP frag walker caches no data pointers; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/bluetooth/af_bluetooth.c",
+      "line": 451,
+      "status": "safe",
+      "reason": "bt_sock_recvmsg's skb_walk_frags block only adjusts len/data_len and __skb_pull on each frag; no data pointer into head or a frag is cached and dereferenced across the walk.",
+      "conclusion": "Bluetooth recvmsg frag pull walker dereferences no cached data pointer; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/skbuff.c",
+      "line": 4565,
+      "status": "safe",
+      "reason": "skb_segment clones list_skb, then pskb_trim and skb_cow_head(nskb,...) act on the clone nskb; the outer list_skb/f frag pointers are advanced after the movers and head_skb pointers (iph/tnl_hlen) are read via skb_copy_from_linear_data_offset with values (tnl_hlen, doffset) captured before the loop but only used as lengths/copy sources from the still-referenced head_skb; the observed reads are on live buffers.",
+      "conclusion": "skb_segment/skb_segment_list apply movers only to per-segment clones and re-read head bytes from the live head; no confirmed stale dereference."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/core/gso.c",
+      "line": 235,
+      "status": "safe",
+      "reason": "skb_gso_size_check only accumulates skb_headlen(iter) per frag; no data pointers cached or dereferenced.",
+      "conclusion": "GSO size check walker uses lengths only; safe."
+    }
+  ],
+  "coverage_gaps": [
+    "sctp chunk dissector uses outside sm_statefuns (chunk.c, ulpevent.c, stream_*.c command processing like SCTP_CMD_PROCESS_FWDTSN) were enumerated for pull primitives but not deep-read for subh.* pointers cached across the inqueue skb_pulls.",
+    "Driver-side frag_list walkers flagged by grep (ath10k htt_rx, ath11k/ath12k dp_rx, xen-netback netback.c, mt76 sdio_txrx/dma/tx, hns3, iwlwifi pcie/queue tx, mhi_wwan_mbim, lan743x, s2io, t7xx) were only spot-read at the walker; a mid-walk skb_cow_head/linearize inside their helpers was not traced.",
+    "batman-adv fragmentation.c, tls_strp.c copyin/anchor paths, kcm, tipc msg/crypto, phonet pep-gprs, mac80211 tx/status and netlink af_netlink frag_list users were listed by grep but not opened for this branch.",
+    "Whether real receive-path SCTP GSO skbs actually carry non-linear chunk->skb with linear part shorter than the attacker-chosen chunk length was not measured empirically; the UAF precondition rests on source reading of sctp_rcv's !is_gso linearize condition.",
+    "skb_segment's captured doffset/tnl_hlen/headroom scalars were treated as values (not pointers) and assumed safe; no automated aliasing audit of every helper called between capture and use was run."
+  ],
+  "limitations": [
+    "Purely static reading of the s01 snapshot; no kernel was built or run (no .config present), so no KASAN reproducer was compiled under $TMPDIR; the UAF rests on pskb_pull -> pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head relocation semantics in net/core/skbuff.c.",
+    "The SCTP finding is medium confidence: for non-GSO skbs sctp_rcv linearizes at input.c:120 making the pskb_pull a pure pointer advance, so the stale dereference requires the skb to arrive GSO/SCTP-marked (or otherwise non-linear with headlen < chunk payload) on the receive path.",
+    "The finding is a shared-memory validated-fetch/later-fetch hazard hypothesis: the pre-pull cookie/param bytes are read into association state (peer_init, heartbeat ack, new association parameters) rather than into a direct write primitive, and exploitation impact was not proven.",
+    "Search was bounded to about six grep families (ip_frag_reasm/nf_defrag reasm, ip_fraglist_*, skb_walk_frags/frag_list, sctp inqueue/pull, head movers) plus deep reads of the reasm/fraglist/sctp clusters; the finalize instruction stopped the driver and remaining walker triage.",
+    "Function-boundary and ordering judgements were made by manual reading with a small line-number helper; cross-function pointer propagation through struct sctp_chunk.subh stored pointers into helpers beyond sctp_unpack_cookie/sctp_make_heartbeat_ack was not exhaustively traced."
+  ]
+}

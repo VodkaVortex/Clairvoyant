@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "intent_id": "i059",
+  "branch": "skb-shinfo-frags-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s03"],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "arch/um/drivers/vector_kern.c",
+      "start": 285,
+      "end": 311,
+      "quote": "\tnr_frags = skb_shinfo(skb)->nr_frags;\n\tif (nr_frags > MAX_IOV_SIZE) {\n\t\tif (skb_linearize(skb) != 0)\n\t\t\tgoto drop;\n\t}",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: prep_msg() runs on the UML vector ndo_start_xmit path (vector_enqueue/writev_tx) over an skb built from whatever the local network stack queued; the frag count comes from skb_shinfo(skb)->nr_frags. MISSING GUARANTEE: nr_frags is captured at line 293 before the head-moving call; skb_linearize (include/linux/skbuff.h:3999-4013) -> __pskb_pull_tail(skb, skb->data_len) -> pskb_expand_head (net/core/skbuff.c:2881) frees the old head allocation including the old skb_shared_info block, and __pskb_pull_tail then compacts the frags array so the new shinfo->nr_frags is the surviving k (skbuff.c:2985), 0 for a full linearize. The cached scalar is never re-read (no nr_frags = skb_shinfo(skb)->nr_frags after the branch, unlike the fixed shape in drivers/net/ethernet/tehuti/tn40.c:588-590). UNSAFE USE: line 304 'if (nr_frags > 0)' selects iov_len = skb->len - skb->data_len (data_len is 0 after linearize, so iov_len wrongly covers the whole frame again), and the loop at 310-314 walks frag < nr_frags over the NEW shinfo->frags[frag] reading skb_frag_address_safe/skb_frag_size from descriptors that are stale/uninitialized garbage (the new shinfo has nr_frags==0, so those slots hold no valid frags), pushing garbage iov_base/iov_len into the iovec array that writev_tx (line 903-907, iov[3 + MAX_IOV_SIZE]) and vector_enqueue (line 344, mmsg iovec) then hand to uml_vector_writev/sendmmsg. The iovec array is sized 3 + MAX_IOV_SIZE, and the loop only runs when nr_frags > MAX_IOV_SIZE = MAX_SKB_FRAGS + 1, so 3 + nr_frags entries overflow the fixed iov array in writev_tx: a stack/struct buffer overflow of (nr_frags - MAX_IOV_SIZE) iovec entries plus reading invalid frag descriptors from the new shinfo. COUNTEREVIDENCE CHECKED: pskb_expand_head copies the shared_info verbatim into the new head (skbuff.c:2316-2318) so a NON-linearizing path would be value-safe, but skb_linearize then compacts/zeroes nr_frags, so the copied-verbatim argument does not hold here; MAX_IOV_SIZE == MAX_SKB_FRAGS + 1 (vector_kern.c:83, skbuff.h:350-354), so the condition nr_frags > MAX_IOV_SIZE is reachable whenever an skb carries more than MAX_SKB_FRAGS+1 frags (CONFIG_MAX_SKB_FRAGS can be raised to 45 on 64K-page builds; tun/tap and frag_list-producing paths can also build such skbs). TX-side and UML-only (CONFIG_UML), so the trigger is a local sender able to transmit a >17-frag skb through a UML vector device, weaker than the remote receive seed.",
+      "conclusion": "UML vector prep_msg caches nr_frags before skb_linearize frees the old shinfo and compacts frags to 0, then reuses the stale count to walk the new (empty) frags array and overflow the fixed iov[3+MAX_IOV_SIZE] iovec array on the TX path."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/xen-netfront.c",
+      "line": 1181,
+      "status": "safe",
+      "reason": "xennet_fill_frags re-derives skb_shinfo(skb) at every use (1177, 1183, 1190, 1194) after the __pskb_pull_tail at 1181; nfrag at 1173 points into nskb's shinfo, not skb's, and nskb is never the pull target; matches the upstream fixed shape (d75a5e415182).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/dev.c",
+      "line": 4110,
+      "status": "safe",
+      "reason": "qdisc_pkt_len_segs_init caches shinfo then calls pskb_may_pull twice, but explicitly re-fetches shinfo = skb_shinfo(skb) at 4147 with the comment 'prior pskb_may_pull() might have changed skb->head'; the s04 sibling concern does not exist in this tree.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/dev.c",
+      "line": 5561,
+      "status": "safe",
+      "reason": "netif_skb_check_for_xdp: skb_cow_data_for_xdp (skbuff.c:1012-1020) returns -EINVAL when the prog lacks xdp frags, otherwise skb_pp_cow_data replaces *pskb and returns 0 on success; the non-zero path never replaced *pskb (all failure branches return before *pskb = nskb), so the pskb_expand_head at 5568 runs on the original skb, and the pre-call skb local is only used for headroom/tailroom scalars.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/filter.c",
+      "line": 3668,
+      "status": "safe",
+      "reason": "bpf_skb_net_grow uses shinfo->gso_type/gso_segs and skb_decrease_gso_size(shinfo, len_diff) strictly before 'return skb_linearize(skb)' at 3682; linearize is the last statement, so there is no post-mover dereference of the cached shinfo.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/skbuff.c",
+      "line": 2720,
+      "status": "safe",
+      "reason": "___pskb_trim caches nfrags across its own pskb_expand_head, but pskb_expand_head copies the shared_info block verbatim into the new head (skbuff.c:2316-2318) before freeing the old one, so the scalar value is identical on the new shinfo; this is the primitive itself, not a stale use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/tls/tls_strp.c",
+      "line": 218,
+      "status": "safe",
+      "reason": "tls_strp_copyin_frag re-derives frag = &skb_shinfo(skb)->frags[nfrag] each call and only mutates frag->len itself; no head-moving call exists between the capture and the loop-carried uses, and the anchor skb is not expanded inside copyin.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/tls/tls_strp.c",
+      "line": 147,
+      "status": "safe",
+      "reason": "tls_strp_msg_hold reads shinfo->frag_list and shinfo->nr_frags before any skb_clone; clones are of frag_list children (different skbs/heads), never of the anchor, so the anchor's shinfo pointer stays valid across the loop.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/xfrm/xfrm_iptfs.c",
+      "line": 337,
+      "status": "safe",
+      "reason": "iptfs_skb_prepare_frag_walk copies frag descriptors by value into walk->frags[] (line 352/369 '*frag = *from'); the later iptfs_skb_can_add_frags/iptfs_skb_add_frags calls re-derive skb_shinfo(skb) themselves and no head mover runs between prepare and add (the skb_linearize at 904 is on newskb, after add_frags returned); function-local shinfo pointers are never held across a mover.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/xfrm/xfrm_iptfs.c",
+      "line": 2156,
+      "status": "safe",
+      "reason": "iptfs_consume_frags holds fromi/toi shinfo pointers on two distinct skbs and only memcpy/ref/zero them; no head-moving call is made between the captures and the uses inside that function.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/gro.c",
+      "line": 94,
+      "status": "safe",
+      "reason": "skb_gro_receive holds skbinfo = skb_shinfo(skb) and pinfo = skb_shinfo(lp) across its own frag-steal mutations, but every mutation is through these same live pointers and no call that reallocates either head occurs inside the function; the frag-steal mutates pinfo->frags in place, which is the branch's mutation-of-frag-extents case, but no pre-steal descriptor pointer is cached and reused afterwards (all frag reads happen before the steal or through re-derived pinfo/skbinfo).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "include/net/gro.h",
+      "line": 348,
+      "status": "safe",
+      "reason": "skb_gro_remcsum_cleanup re-derives ptr via skb_gro_header(skb, plen, grc->offset) which returns skb->data + offset (or pskb_may_pull first), so grc->offset is an offset re-resolved at use time, not a stale pointer; remcsum_adjust in skb_gro_remcsum_process likewise operates on the freshly returned ptr. The s01/s05 unresolved aliasing question (a mid-chain frag-steal advancing page_offset past grc->offset) is an extent-bounds question, not a stale-pointer one, and no gro_receive caller in s03 (fou_core.c:302-460 gue, drivers/net/vxlan/vxlan_core.c:627-705 vxlan, geneve.c:873-940, gre_offload.c:134-225, udp_offload.c) caches a pre-pull shinfo/frag descriptor across skb_gro_receive.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/ethernet/google/gve/gve_tx_dqo.c",
+      "line": 573,
+      "status": "safe",
+      "reason": "gve_prep_tso reads shinfo->gso_size before skb_cow_head and shinfo->gso_type after; pskb_expand_head inside cow copies the shared_info verbatim (skbuff.c:2316-2318) so the post-cow gso_type read returns the same value from the new head, not freed memory; no frags-array or nr_frags reuse across the cow.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/ethernet/tehuti/tn40.c",
+      "line": 578,
+      "status": "safe",
+      "reason": "tn40_tx_map_skb caches nr_frags but re-reads nr_frags = skb_shinfo(skb)->nr_frags immediately after the skb_linearize at 588 (line 589-590), so the loop at 604/619 uses the post-linearize count; the fixed shape is present in this tree.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/s390/net/qeth_core_main.c",
+      "line": 3900,
+      "status": "safe",
+      "reason": "qeth_get_elements_for_frags' frag local lives entirely inside that helper with no head mover inside it; the skb_linearize in qeth_add_hw_header (3994) runs after the helper returned, and qeth_fill_buffer re-derives skb_shinfo(skb)->frags[cnt] at 4113-4114; the hdr produced by qeth_add_hw_header is either cache-allocated (not in the skb head) or pushed after the linearize (skb_push at 4006-4008), so no qeth_hdr pointer survives the mover.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/ethernet/aquantia/atlantic/aq_nic.c",
+      "line": 706,
+      "status": "safe",
+      "reason": "aq_nic_map_skb caches nr_frags = skb_shinfo(skb)->nr_frags at 706 and reads shinfo->gso_size/gso_type/tx_flags afterwards, but aq_nic_map_skb contains no head-moving call (no cow/linearize/trim); the same holds for the xdp-frame sinfo paths at 623-645 (xdp_frame heads are not reallocated between capture and use).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/udp_offload.c",
+      "line": 697,
+      "status": "safe",
+      "reason": "udp_gro_receive_segment caches uh/ulen before the pskb_may_pull at 750, but that is the data-pointer stale case already reported by intent i029 on this snapshot, not an skb_shared_info/frags case; no shinfo/frags local is captured across the pull here, and the same-flow gso_size reads at 317-323 use fresh skb_shinfo(p)/skb_shinfo(skb) expressions.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/xdp.c",
+      "line": 691,
+      "status": "safe",
+      "reason": "xdp_copy_frags_from_zc holds sinfo = skb_shinfo(skb) (destination) and xinfo = xdp_get_shared_info_from_buff(xdp) (source, inside the xdp_buff's data_hard_start) and only memcpy/fills between them; no call that reallocates the skb head occurs between capture and use in this function.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/skbuff.c",
+      "line": 6196,
+      "status": "safe",
+      "reason": "skb_try_coalesce caches to_shinfo/from_shinfo and only reads/memcpys them; the function performs no head reallocation (skb_put on tailroom only, checked skb_cloned(to) and frag_list-free earlier), so neither shinfo pointer can go stale inside this function.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/skbuff.c",
+      "line": 6930,
+      "status": "safe",
+      "reason": "pskb_carve_inside_nonlinear caches nfrags before kmalloc and re-derives skb_shinfo(skb) inside the loop (line 6969); the new shinfo pointer is computed from the fresh data buffer after allocation; this is the carve primitive itself with correct re-derivation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/tcp_output.c",
+      "line": 2611,
+      "status": "safe",
+      "reason": "tcp_clone_payload caches fragto = skb_shinfo(to)->frags and fragfrom per skb, but performs no head-moving call between capture and use (only skb_frag_ref and field copies); the TX-side shinfo consumers flagged by sibling facts were read here and show no mover-then-use shape.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/ethernet/fungible/funeth/funeth_tx.c",
+      "line": 154,
+      "status": "safe",
+      "reason": "write_pkt_desc caches shinfo = skb_shinfo(skb) and passes it to fun_map_pkt, but the only preceding skb-replacing call is fun_tls_tx (line 352) whose tls_encrypt_skb replacement happens strictly before write_pkt_desc captures shinfo; inside write_pkt_desc no head mover runs.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "Inter-procedural propagation of shinfo/frags pointers (cached in skb->cb like NETFRONT_SKB_CB, struct members, or returned to callers before a head mover in another function) is invisible to the four same-function scans; only the tls_strp anchor, iptfs walk, qeth, funeth, aq_nic and vector_kern cross-function flows were traced manually.",
+    "The ~228 'struct skb_shared_info *' and ~40 skb_frag_t capture sites in net/ and drivers/ were enumerated by grep but only those flagged by the automated capture-then-mover-then-use scans (6 ptr hits, 2 scalar hits) were deep-read; captures whose mover sits more than one function away were not enumerated.",
+    "GRO frag-steal callers beyond the s03 core (all 15 registered gro_receive implementations were listed but only fou/gue, vxlan, geneve, gre, udp, tcp, inet/ip6 were read for shinfo/frag locals; driver gro frag producers using napi_gro_frags/napi_get_frags were only enumerated).",
+    "The remcsum extent-bounds question left open by intents i031/i057 (whether a mid-chain skb_gro_receive frag-steal can advance a frag past grc->offset so remcsum_unadjust writes outside the stolen extent) was not re-examined here; only the stale-pointer aspect was cleared.",
+    "Cached nr_frags/frag page/offset integer scalars were searched via three regex families (nr_frags =, skb_frag_page/off/size =, and shinfo->frags locals); TX-side shinfo consumers (tcp_output.c tso/collapse, net/core/tso.c map->nr_frags, ch_ktls) were read only at the flagged sites and not audited against every cow/linearize call in their call chains."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s03; no kernel build, .config, or KASAN reproducer exists in the read-only snapshot, so the vector_kern finding rests on reading skb_linearize -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:2869-2996, 2288-2330) freeing the old head and compacting the frags array (nr_frags = k at 2985), not on an observed splat.",
+    "The vector_kern finding is TX-side inside a UML-only driver (CONFIG_UML): reachability requires an unprivileged local sender able to push an skb with more than MAX_IOV_SIZE = MAX_SKB_FRAGS + 1 frags through the UML vector device, and the concrete memory-safety effect of the overflowed iovec entries (garbage frag descriptors read from the new, post-linearize shinfo beyond its nr_frags==0 array) was not traced past uml_vector_writev/sendmmsg.",
+    "pskb_expand_head copies the shared_info block verbatim into the new head before freeing the old one, so cached gso_*/nr_frags scalars are value-safe across a bare expand; only paths where a subsequent pull/trim/linearize mutates the frags array (like the reported one) are genuinely stale - this weakens several 'safe' verdicts to value-equivalence rather than pointer-validity reasoning.",
+    "Whether any s03 TX path actually delivers an skb with more than MAX_SKB_FRAGS+1 frags to a UML vector device was not measured (CONFIG_MAX_SKB_FRAGS is 17 by default and can be raised to 45 on 64K-page builds); on a default build the loop is bounded by MAX_SKB_FRAGS and only the iov overflow shape at the boundary is reachable.",
+    "Function-boundary detection in the four scans used a column-0 signature regex, so multi-line declarations, macro-hidden shinfo access (skb_shinfo wrappers), goto-crossed control flow, and loop bodies spanning the capture/mover window could be mis-scoped, producing both false negatives and candidate misattribution.",
+    "Search was bounded to the branch's skb_shinfo/frag/nr_frags signature; data-pointer locals (the pskb-may-pull-stale-pointer branch) were only re-checked at udp_offload.c and left to intents i004/i029, and the seed location net/phonet/pep.c was not re-examined under this branch."
+  ]
+}

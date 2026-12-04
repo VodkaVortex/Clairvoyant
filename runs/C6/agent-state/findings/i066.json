@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "intent_id": "i066",
+  "branch": "indirect-dispatch-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s05"],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 113,
+      "end": 192,
+      "quote": "const unsigned char *nh = skb_network_header(skb);",
+      "confidence": "high",
+      "reason": "ip6_parse_tlv (exthdrs.c:113-119) caches nh = skb_network_header(skb) and the loop length len/TLV cursor into the skb head, then dispatches each attacker-chosen TLV type through the tlvtype_proc[] function-pointer table: tlvprocdestopt_lst[].func = ipv6_dest_hao (registered at exthdrs.c:267-271) via curr->func(skb, off) at line 180. ipv6_dest_hao (exthdrs.c:208-263) calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC) at line 242 when skb_cloned(skb), which frees the old skb->head allocation; it correctly re-derives its own hao/ipv6h pointers (lines 246-250) but nothing re-derives the dispatcher's nh. The loop then continues at lines 137-140/191-192 reading nh[off + 1] (optlen), nh[off] (switch) and the off advance for the NEXT TLV iteration after a HAO TLV, i.e. a loop-carried read of freed slab memory steered by attacker-controlled bytes. UNTRUSTED SOURCE: the IPv6 hop-by-hop/destination-options TLV bytes of a remotely received packet (type/length fields pick the handler and the advance). MISSING GUARANTEE: no re-fetch of the cached cursor after the indirect call that can move the head. Counterevidence checked: the other registered hopopt handlers were read - ipv6_hop_ra (exthdrs.c:725-739) dereferences a locally re-derived nh and does not move the head, ipv6_hop_calipso (exthdrs.c:786-803) likewise; ipv6_hop_jumbo (exthdrs.c:741-780) DOES call pskb_trim_rcsum(skb, pkt_len + sizeof(struct ipv6hdr)) at line 772, and pskb_trim_rcsum_slow -> ___pskb_trim (skbuff.c:1800-1812) calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC) when skb_cloned(skb), so ipv6_hop_jumbo is a SECOND registered handler that can free the old head under the same cached nh cursor, giving two independent indirect movers in one dispatcher; ipv6_rthdr_rcv/ipv6_srh_rcv were checked and re-derive hdr after their pskb_expand_head. Precondition: a cloned RX skb at ipv6_destopt_rcv/ipv6_parse_hopopts (clone or non-linear tail state produced by taps/bridging/frag reassembly), which is the same condition the in-tree code already branches on. This is the ipv6_dest_hao mechanism named in the branch definition, now verified as an indirect-dispatch instance with the jumbo-trim second mover.",
+      "conclusion": "ip6_parse_tlv caches nh into the skb head, the tlvtype_proc[] indirect call runs ipv6_dest_hao (pskb_expand_head at exthdrs.c:242) or ipv6_hop_jumbo (pskb_trim_rcsum at 772 -> pskb_expand_head) which frees the old head, and the dispatcher reuses stale nh[off]/nh[off+1] for the next TLV: loop-carried slab UAF read on remote IPv6 RX."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 495,
+      "end": 521,
+      "quote": "srh_state->srh = srh;",
+      "confidence": "high",
+      "reason": "seg6_local_input (seg6_local.c:604-619) dispatches through the seg6_action_table[] .input function pointers; input_action_end_bpf (seg6_local.c:480-526) acquires srh = get_and_validate_srh(skb) (a pointer into the skb head, get_srh at seg6_local.c:69-87), performs the read-modify-write advance_nextseg(srh, ...) (line 493), stashes the head pointer into per-CPU srh_state->srh (line 499), then makes the INDIRECT call bpf_prog_run_save_cb(slwt->bpf.prog, skb) (line 505). The attached program can call bpf_skb_pull_data -> bpf_try_make_writable -> skb_ensure_writable -> pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head, freeing the old skb->head. After the indirect call, seg6_bpf_has_valid_srh(skb) (line 519, body at 459-477) reads and WRITES srh_state->srh->hdrlen (srh->hdrlen = (u8)(srh_state->hdrlen >> 3)) and re-validates through seg6_validate_srh(srh, ...) on the stale old-head pointer, and the bpf_lwt_seg6_adjust_srh/store_bytes helpers in net/core/filter.c read the same cached srh. UNTRUSTED SOURCE: the SRv6 SRH header bytes of a remotely received packet at a seg6local End.BPF lwtunnel endpoint. MISSING GUARANTEE: the per-CPU cached pointer is never re-derived after the program boundary. Counterevidence/limits: the invalidating helper is invoked by a privileged BPF program, so this is an admin-configured amplification of remotely crafted packet bytes (see fact f048, same site), included here because it is the canonical seg6local .input dispatch instance of this branch.",
+      "conclusion": "seg6local End.BPF caches the skb-head SRH pointer in per-CPU srh_state, the attached program's bpf_skb_pull_data can pskb_expand_head-free the old head, and seg6_bpf_has_valid_srh then read-modify-writes the stale srh: indirect-dispatch slab UAF read/write on SRv6 RX."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/netfilter/nf_nat_h323.c",
+      "start": 380,
+      "end": 466,
+      "quote": "if (set_h225_addr(skb, protoff, data, 0, &taddr[idx],",
+      "confidence": "medium",
+      "reason": "Indirect NAT hooks reached from the conntrack helper dispatchers in net/netfilter/nf_conntrack_h323_main.c: expect_h245 -> nat_h245_hook (line 701), expect_t120 -> nat_t120_hook (line 364), expect_rtp_rtcp -> nat_rtp_rtcp_hook (line 305), expect_callforwarding -> nat_callforwarding_hook (line 825), expect_q931 -> nat_q931_hook (line 1284) and process_arq/process_lcf/set_sig_addr/set_ras_addr -> set_h225_addr_hook (e.g. lines 1505, 872, 889). The callees in nf_nat_h323.c end in set_addr (lines 23-67) -> nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet (nf_nat_helper.c:91/145), which call skb_make_writable(skb, skb->len) (net/netfilter/core.c:540-556 -> __pskb_pull_tail -> pskb_expand_head on cloned/non-linear skbs) and enlarge_skb -> pskb_expand_head (nf_nat_helper.c:67-76), both of which free the old skb->head. set_addr mitigates the primary *data cursor by re-deriving it from skb->data after the mangle (nf_nat_h323.c:37-58). However the caller-side decoded-value reuse is NOT covered: nat_q931 (nf_nat_h323.c:422-482) and nat_callforwarding (lines 508-568) re-use the pre-mangle idx selection and the decoded taddr[] (TransportAddress objects decoded in-place from pre-mangle packet bytes by the conntrack helper) and issue a SECOND set_h225_addr (lines 462-477, 'Gnomemeeting fix') whose get_h225_addr(ct, *data, ...) re-reads TransportAddress offsets from the decoded structure while the decoded structure itself was filled from bytes that predate the reallocation - i.e. the validated-equals-used invariant between decoded offsets and the post-mangle linear buffer can desynchronize when the head moved. Reported as a structural hazard (medium confidence): the direct *data pointer IS re-derived at the mangle site, so the residual risk is the stale decoded taddr/offset reuse and the second-mangle ordering, not a proven post-mangle raw-pointer dereference; IPv4-only, requires the h323 helper attached and a NATed H.323 session (ct->status & IPS_NAT_MASK), which are configuration-dependent.",
+      "conclusion": "h323 conntrack dispatches to nf_nat_h323 nat_* hooks that pskb_expand_head via skb_make_writable/enlarge_skb; set_addr re-derives *data but nat_q931/nat_callforwarding reuse pre-mangle decoded taddr[] and issue a second set_h225_addr, a stale-decoded-value desync hazard on NATed H.323."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 726,
+      "status": "safe",
+      "reason": "ipv6_hop_ra (725-739) and ipv6_hop_calipso (786-803) each re-derive nh = skb_network_header(skb) locally and contain no head-moving call; calipso_validate was checked to only parse. Their dispatcher ip6_parse_tlv is the vulnerable party, reported separately.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 578,
+      "status": "safe",
+      "reason": "ipv6_rthdr_rcv and ipv6_srh_rcv re-derive hdr = (struct ipv6_rt_hdr/ipv6_sr_hdr *)skb_transport_header(skb) immediately after their pskb_expand_head calls (exthdrs.c:423-427, 578-580) and seg6_hmac_validate_skb (seg6_hmac.c:238-278) contains no head-moving call, so no cached pointer survives.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/udp.c",
+      "line": 2001,
+      "status": "safe",
+      "reason": "udp_queue_rcv_one_skb (net/ipv4/udp.c:1972-2015) and udpv6_queue_rcv_one_skb (net/ipv6/udp.c:611-655) cache no pointer into skb head data across the encap_rcv indirect call; the callers __udp4_lib_rcv/__udp6_lib_rcv re-fetch uh after their own pskb_trim_rcsum (udp.c:2273-2285, udp.c ipv6 873-880) before dispatch.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/vxlan.c",
+      "line": 1636,
+      "status": "safe",
+      "reason": "vxlan_rcv copies the VXLAN header into a stack 'unparsed' struct before the indirect-mover __iptunnel_pull_header (which pskb_may_pulls and can move the head) and only uses the stack copy plus re-derived oiph = skb_network_header(skb) afterwards; no head-data pointer is carried across.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/geneve.c",
+      "line": 343,
+      "status": "safe",
+      "reason": "geneve_udp_encap_recv re-derives geneveh = geneve_hdr(skb) only before its own pskb_may_pull and passes no head pointer across iptunnel_pull_header; geneve_rx (line 211) re-derives gnvh = geneve_hdr(skb) after the pull, before reading gnvh->oam/critical/vni/options.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/tunnel4.c",
+      "line": 87,
+      "status": "safe",
+      "reason": "tunnel4_rcv/tunnel64_rcv/tunnelmpls4_rcv dispatch loops over xfrm4/6_tunnel-registered handlers cache no skb-data pointers; the registered handlers read (ipip.c ipip_tunnel_rcv, sit.c sit_tunnel_rcv/ipip6_rcv) each re-derive iph after iptunnel_pull_header (sit.c comment 'skb can be uncloned in iptunnel_pull_header, so old iph is no longer valid' plus explicit re-fetch at sit.c:667).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/lwtunnel.c",
+      "line": 400,
+      "status": "safe",
+      "reason": "lwtunnel_input dispatches ops->input(skb) holding only dst/lwtstate pointers (outside the skb buffer); the moving body is the seg6local .input table handled as a separate finding.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/dev.c",
+      "line": 5587,
+      "status": "safe",
+      "reason": "dev_gro_receive dispatches ptype->callbacks.gro_receive with only NAPI_GRO_CB state in skb->cb (stable across head moves); gro_pull_from_frag0 re-derives from frag state, and the gro accessor sites were already covered by fact f031's negative result.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 591,
+      "status": "unresolved",
+      "reason": "h245_help's TPKT loop (591-604) and q931_help's loop (1143-1166) carry *data across get_tpkt_data -> process_h245/process_q931, which dispatch through the nat_*/set_h225_addr hooks that can pskb_expand_head. *data normally points into the static h323_buffer (skb_header_pointer fallback) and set_addr re-derives it to skb->data+... after a mangle; whether any subsequent loop iteration's tpkt = *data + *datalen read can then hit a moved head when the skb head was NOT the source buffer for the first TPKT but becomes it after a mangle was not fully traced.",
+      "conclusion": "Follow up: trace whether after a set_addr mangle re-points *data into the (possibly moved) skb head, the next get_tpkt_data iteration's tpkt = *data + *datalen and tpkt[0..3] reads dereference a head that a subsequent nat hook mangle can free."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/netfilter/nf_nat_h323.c",
+      "line": 163,
+      "status": "unresolved",
+      "reason": "set_sig_addr's loop iterates taddr[i] decoded from pre-mangle bytes and returns after the first set_h225_addr, but nat_q931's second set_h225_addr (462-477) re-reads get_h225_addr(ct, *data, &taddr[0], ...) against the re-derived *data while taddr itself was decoded pre-mangle; the decoded-offset vs post-mangle-buffer consistency was not proven violated because pskb_expand_head copies head bytes unchanged (offsets remain in range) - the residual risk is only when the pre-mangle bytes differ from post-mangle bytes at those offsets, which cannot happen within one mangle (only 6 bytes are rewritten).",
+      "conclusion": "Follow up: confirm whether any h323 path mangles more than the 6-byte ip/port buffer between the decode (get_tpkt_data/DecodeQ931) and a taddr re-read, which would be required for the stale decoded taddr offsets to desynchronize from the post-mangle buffer."
+    }
+  ],
+  "coverage_gaps": [
+    "tc ematch (.match via ematch.c:490, em_ipt.c:200) and act_api.c:667 ->ops->act dispatch loops were enumerated but their bodies and the sched/act_* modules were not read in this snapshot for cached skb pointers across the indirect calls.",
+    "The xt/ip_tables .match/.target dispatch loops (ip_tables.c:294, ip6_tables.c:317, ebtables.c:96, nft_compat.c:339) were enumerated but the individual match/target module bodies were not read for head-moving callees under a dispatcher-held pointer.",
+    "The gre_demux.c proto->handler (155), xfrm4/6_protocol handler chains, udp gro_complete (udp_offload.c:530) and udp_sock encap_destroy callbacks were located but not deep-read.",
+    "Whether a cloned (or head-short non-linear) skb actually reaches ip6_parse_tlv with a HAO/jumbo TLV on real hardware (taps/bridging/frag reassembly produce the clone) was not measured empirically; the pskb_expand_head branch itself is the in-tree skb_cloned() check at exthdrs.c:241.",
+    "The remaining lwtunnel .input implementations beyond seg6local (ila, mpls, bpf lwt_in/out) and all drivers/ GRO producers were not re-read in this run; prior intents covered them grep-only."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s05; no kernel build, KASAN reproducer, or dynamic test was run (the snapshot has no top-level .config), so all findings rest on the documented semantics pskb_expand_head (net/core/skbuff.c) freeing the old skb->head and on ___pskb_trim (skbuff.c:1800-1812) calling pskb_expand_head when skb_cloned().",
+    "The exthdrs finding requires a cloned RX skb at ipv6_destopt_rcv/ipv6_parse_hopopts (clone produced by packet taps, bridging, or frag reassembly) and, for the MIP6 variant, CONFIG_IPV6_MIP6; the jumbo-trim variant additionally requires an IPv6 jumbogram (pkt_len > IPV6_MAXPLEN) with the skb cloned; neither precondition was demonstrated dynamically.",
+    "The seg6local End.BPF finding requires a configured seg6local End.BPF route and an attached BPF program that calls bpf_skb_pull_data, i.e. an administrator-installed program; the remote attacker controls the SRH bytes read from the freed head, making this an admin-amplified remote packet trigger rather than a purely unprivileged remote one.",
+    "The nf_nat_h323 finding is medium confidence: set_addr re-derives the *data cursor after the mangle, so the claim is a stale-decoded-value/second-mangle ordering hazard rather than a proven post-mangle raw stale-pointer dereference; it is bounded to CONFIG_NF_CONNTRACK_H323 + a NATed H.323/Q.931/RAS session (ct->status & IPS_NAT_MASK).",
+    "The indirect-callee enumeration was bounded to the dispatch sites greppable by '->handler(skb)/->input(skb)/->act(skb)/->match(skb)/encap_rcv/tlv_proc/gro_receive' plus the tables named in the branch definition; dispatchers invoked through less-named pointers (e.g. rx_handler, ptype->func, ndo_start_xmit chains) were not enumerated.",
+    "Investigation was stopped by the explicit finalize directive after verifying the tlvtype_proc and seg6local dispatchers and screening the udp-encap, tunnel4/6, lwtunnel, GRO and h323 dispatch families; the two unresolved h323 TPKT-loop candidates did not receive a confirming trace of the post-mangle *data source."
+  ]
+}

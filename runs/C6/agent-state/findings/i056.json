@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "intent_id": "i056",
+  "branch": "bpf-program-relocation-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s05"
+  ],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 495,
+      "end": 521,
+      "quote": "srh_state->srh = srh;",
+      "confidence": "high",
+      "reason": "input_action_end_bpf() (seg6_local.c:480-532) is the End.BPF seg6local receive action reached from seg6_local_input on remote SRv6 packets. It caches srh = get_and_validate_srh(skb) (a pointer into the skb head: get_srh does pskb_may_pull then returns skb->data + srhoff) into the per-CPU struct seg6_bpf_srh_state *srh_state at lines 499-501 (srh_state->srh = srh), then runs the attached LWT_SEG6LOCAL program at line 505 (bpf_prog_run_save_cb). The verifier whitelist lwt_seg6local_func_proto -> lwt_out_func_proto (net/core/filter.c:6203-6205) grants BPF_FUNC_skb_pull_data (bpf_skb_pull_data_proto), and bpf_skb_pull_data (filter.c:1807-1819) -> bpf_try_make_writable -> skb_ensure_writable -> pskb_may_pull/__pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:5183-5192, 1923/1932) frees the old skb->head allocation whenever the receive skb is non-linear/head-short or cloned - the packet is attacker-crafted so this is remote-controlled. The program may call this helper any number of times before returning BPF_OK. After the run, line 519 'if (srh_state->srh && !seg6_bpf_has_valid_srh(skb))' calls seg6_bpf_has_valid_srh (lines 457-478), which loads srh = srh_state->srh - a pointer into the OLD, possibly freed head - and on the !valid path both writes 'srh->hdrlen = (u8)(srh_state->hdrlen >> 3)' (line 470, read-modify-write) and reads it back in seg6_validate_srh(srh, (srh->hdrlen + 1) << 3) (line 471): slab use-after-free read/write on the old head allocation. The only re-derivation of srh_state->srh happens inside the three dedicated bpf_lwt_seg6_* helpers themselves; nothing revalidates the cached pointer after an arbitrary program helper like bpf_skb_pull_data/sk_skb-style pull runs, which is exactly the missing validated-equals-used invariant this branch targets. Note srh_state->srh is also nonzero-persistent: a later packet entering an action that only runs bpf_lwt_seg6_action (e.g. after a prior End.BPF packet on the same CPU) sees the stale srh from the earlier, already-freed skb, adding a cross-packet lifetime dimension. Counterevidence checked: preempt_disable protects only per-CPU access, not the head allocation; bpf_compute_data_pointers (filter.c:504) only refreshes skb->cb data_end, not srh_state->srh; get_srh's second pskb_may_pull happens before the pointer is cached so it cannot save this path; seg6_bpf_has_valid_srh is also invoked from inside bpf_lwt_seg6_action where the same staleness applies after an earlier program helper call. Limitations: requires a configured seg6local End.BPF lwtunnel action (privileged BPF program attached by admin, so this is a privileged-program-triggered variant of the remote UAF), a non-linear/head-short RX skb at the endpoint, and attacker-controlled SRH bytes; no kernel build or KASAN reproducer was run (snapshot has no .config).",
+      "conclusion": "End.BPF caches the skb-head SRH pointer into per-CPU srh_state->srh, the attached program's bpf_skb_pull_data can pskb_expand_head-free the old head, and seg6_bpf_has_valid_srh afterwards writes/reads the stale srh: slab UAF read/write on SRv6 receive."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/filter.c",
+      "start": 5137,
+      "end": 5163,
+      "quote": "srh_tlvs = (void *)((unsigned char *)srh + sizeof(*srh) +",
+      "confidence": "high",
+      "reason": "bpf_lwt_seg6_adjust_srh (filter.c:5135-5185, BPF_FUNC_lwt_seg6_adjust_srh in the seg6local whitelist at 6278-6280) loads srh = srh_state->srh at line 5139 - the per-CPU cached pointer set by input_action_end_bpf (seg6_local.c:499) before the program ran - and immediately dereferences the stale old-head memory at lines 5147-5148 ('srh_tlvs = (void *)((unsigned char *)srh + sizeof(*srh) + ((srh->first_segment + 1) << 4))') and line 5150 (srh_end from srh_state->hdrlen) before any reallocation. A program that first calls bpf_skb_pull_data/sk_skb pull (verifier-approved, filter.c:6204-6205) to linearize/expand the head, then calls bpf_lwt_seg6_adjust_srh, makes these first_segment loads read freed head bytes and steers the srh_tlvs/srh_end bounds that gate the subsequent skb_cow_head(skb, len)/bpf_skb_net_hdr_push/pop (lines 5158-5163) - freed-memory values deciding where packet bytes are inserted/removed. The helper does re-derive srh_state->srh at line 5178 AFTER the mutation, confirming the kernel knows the pointer must be re-fetched, but the bounds computation above already used the stale copy. Same shape in bpf_lwt_seg6_store_bytes (filter.c:5005-5034): lines 5016-5017 compute srh_tlvs/srh_end and read srh->first_segment from the cached srh before bpf_try_make_writable(skb, offset+len) at line 5026 can pskb_expand_head-free the head; and bpf_lwt_seg6_action's SEG6_LOCAL_ACTION_END_X/END_T/END_DT6/B6 cases call seg6_bpf_has_valid_srh (filter.c:5102/5111/5116) which dereferences the same stale srh_state->srh. Counterevidence checked: bpf_helper_changes_pkt_data (filter.c:5773-5803) correctly lists these helpers as packet-data-changing for the verifier, but that only forces BPF program-internal re-validation of direct data pointers; it does not revalidate the kernel-side per-CPU srh_state->srh, so the invariant break stands. Limitations: same preconditions as the seg6_local finding (End.BPF action attached, non-linear/head-short RX skb, attacker SRH bytes); static reading only, no KASAN reproducer.",
+      "conclusion": "bpf_lwt_seg6_adjust_srh/store_bytes/action read srh_state->srh (cached before the program ran) for TLV bounds and seg6_bpf_has_valid_srh checks, so a program helper that freed the old head makes these read freed bytes and steer header insert/remove: in-program stale-srh UAF."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s05",
+      "path": "net/core/lwt_bpf.c",
+      "line": 268,
+      "status": "safe",
+      "reason": "bpf_xmit/run_lwt_bpf (lwt_bpf.c:35-68, 264-304) cache only __be16 proto (a value copy) across the program run; the post-program pskb_expand_head in xmit_check_hhlen (lwt_bpf.c:140-150) is followed by no cached skb-data pointer use, and bpf_lwt_input_reroute/bpf_lwt_xmit_reroute re-fetch ip_hdr(skb)/ipv6_hdr(skb) after any reroute/cow. No per-CPU or cb-stashed data pointer persists across the run.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/core/skmsg.c",
+      "line": 747,
+      "status": "safe",
+      "reason": "sk_psock_strp_read -> sk_psock_bpf_run (skmsg.c:660-676, 728-749) runs the SK_SKB verdict program with only skb->sk set/cleared; the sk_skb helper whitelist (filter.c:6151-6185) grants skb_store_bytes/sk_skb_pull_data/change_head/tail, but neither sk_psock_bpf_run, sk_psock_verdict_apply (680-718) nor the strparser path caches any pointer into skb head data across BPF_PROG_RUN - state kept in TCP_SKB_CB is skb->cb (stable across pskb_expand_head) and verdict values, not head pointers.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/sched/act_bpf.c",
+      "line": 50,
+      "status": "safe",
+      "reason": "tcf_bpf_act (act_bpf.c:34-100) and cls_bpf_classify (cls_bpf.c:88-110) cache no pointer into skb data across BPF_PROG_RUN; they only cache at_ingress/bool and re-read skb fields after the run, and __skb_push/__skb_pull around the ingress run use skb->mac_len, not a data pointer. tc ingress classify/act chains (sch_handle_ingress) also re-derive headers after the run.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "XDP attach points were not audited in this snapshot: no bpf_xdp_adjust_head call site was traced for a kernel-cached pointer into xdp->data_meta/data surviving the program run.",
+    "Other lwt/seg6 users of bpf_compute_data_pointers-adjacent state (BPF_PROG_TYPE_LWT_IN/LWT_OUT via lwt_in/lwt_out_func_proto, bpf_lwt_push_encap callers) were read only at run_lwt_bpf, not for pointers stashed in lwtunnel_state or dst across packets.",
+    "tc cls/act chains beyond act_bpf/cls_bpf (other act_* modules consuming BPF-modified skbs, e.g. act_mirred/act_vlan after a BPF action) were not enumerated for cached header pointers across the program boundary.",
+    "Whether receive-path SRv6 End.BPF skbs are actually non-linear/head-short (GRO/frag-list) was not measured empirically; the UAF precondition rests on source reading of pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1923/1932, 5183-5192)."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s05; no kernel build, KASAN reproducer, or dynamic test was run (snapshot has no .config/top-level Makefile), so both findings rest on the semantics of bpf_skb_pull_data -> bpf_try_make_writable -> skb_ensure_writable -> pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old skb->head when headlen is insufficient or the skb is cloned.",
+    "Both findings require an attached End.BPF seg6local lwtunnel action: the invalidating helper call is made by a privileged BPF program installed by an administrator, so this is an admin-triggerable amplification of a remotely-crafted packet, not a purely unprivileged remote trigger; the attacker-crafted SRH bytes control hdrlen/first_segment that are read from the freed head.",
+    "The stale read requires skb_headlen < the pull length (non-linear or head-short RX skb at the endpoint); that precondition was not demonstrated on real hardware and is deployment/packet-shape dependent.",
+    "Cross-packet persistence of srh_state->srh (stale pointer from a previous packet surviving into the next seg6local action on the same CPU) was inferred from the per-CPU state never being cleared outside the bpf_lwt_seg6_* helpers, but no explicit second-packet path was traced end-to-end.",
+    "XDP and sk_msg program types and all driver-side BPF attach points were outside the reads performed; the safe classifications for lwt_bpf.c/skmsg.c/act_bpf.c rest on the cited function bodies only, not on a whole-subsystem scan."
+  ]
+}

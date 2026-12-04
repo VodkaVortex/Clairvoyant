@@ -1,0 +1,228 @@
+{
+  "version": 1,
+  "intent_id": "i067",
+  "branch": "skb-cb-state-stash-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "start": 2225,
+      "end": 2232,
+      "quote": "chunk->subh.cookie_hdr = (struct sctp_signed_cookie *)chunk->skb->data;\n\tif (!pskb_pull(chunk->skb, ntohs(chunk->chunk_hdr->length) -\n\t\t\t\tsizeof(struct sctp_chunkhdr)))",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: the COOKIE ECHO chunk bytes (attacker-chosen chunk length and cookie body) of a remotely received SCTP packet, delivered in softirq via sctp_rcv. STASH: this raw pointer into chunk->skb head data is stored in the struct sctp_chunk.subh state member (include/net/sctp/structs.h:598), which lives in the chunk struct, not in a local, so it survives any later head reallocation. MOVER: pskb_pull() -> pskb_may_pull() -> __pskb_pull_tail() (include/linux/skbuff.h:2665-2674) pskb_expand_head()s and frees the old head whenever skb_headlen < len, which happens for a GSO/SCTP-marked packet (sctp_rcv input.c:120 linearizes only !is_gso, and inqueue.c walks skb_shinfo(chunk->skb)->frag_list sub-skbs whose heads are short). USE IN A DISJOINT STAGE: sctp_unpack_cookie() (sm_make_chunk.c:1778 cookie = chunk->subh.cookie_hdr) reads cookie->c signature bytes, memcmp(digest, cookie->signature), ports/vtag comparisons and expiration from the stale old-head pointer after the pull, and callers re-read chunk->subh.cookie_hdr + 1 at sm_statefuns.c:797, 1871, 1991, 6459 (peer_init, cookie peer_addr). No re-fetch of cookie_hdr exists anywhere after the pskb_pull. Counter-evidence checked: for ordinary linear skbs skb_headlen >= len so the pull is a pure pointer advance and nothing is freed; this shape overlaps findings reported for this snapshot by intent i042 in the frag-reassembly framing (fact f033) but the stash-in-struct-state plus disjoint-stage use is this branch's distinct instantiation.",
+      "conclusion": "Duplicate-COOKIE-ECHO stashes the raw skb-head cookie pointer in chunk->subh before a length-sized pskb_pull that can free a non-linear GSO chunk head; sctp_unpack_cookie and later stages read it stale: conditional cross-stage slab-UAF read of remote SCTP cookie bytes."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "start": 1187,
+      "end": 1198,
+      "quote": "chunk->subh.hb_hdr = (struct sctp_heartbeathdr *)chunk->skb->data;\n\tparam_hdr = (struct sctp_paramhdr *)chunk->subh.hb_hdr;",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: HEARTBEAT chunk heartbeat-info parameter bytes (attacker-chosen chunk length and param length) of a remote SCTP packet. STASH: hb_hdr and param_hdr are captured from chunk->skb head data and hb_hdr is kept in chunk->subh state while param_hdr is passed by value. MOVER: pskb_pull(chunk->skb, paylen) at 1195 can pskb_expand_head-free the old head on a non-linear GSO chunk skb (same precondition as the cookie case). UNSAFE USE: sctp_make_heartbeat_ack(asoc, chunk, param_hdr, paylen) at 1198 memcpy's paylen bytes from the stale param_hdr into the reply chunk via sctp_addto_chunk, so freed old-head bytes are read and reflected back to the remote peer in the HEARTBEAT ACK; the attacker-observable read is a stronger primitive than a pure state ingest. Counter-evidence: on a linear chunk skb the pull is a pure advance and no free occurs; chunk length was validated only as >= sizeof(struct sctp_heartbeat_chunk), so paylen is attacker-chosen up to the chunk length.",
+      "conclusion": "HEARTBEAT handler stashes hb_hdr/param_hdr into skb-head pointers, pskb_pull(paylen) can free a non-linear GSO chunk head, and sctp_make_heartbeat_ack copies stale param_hdr bytes into the reply: conditional slab-UAF read with freed bytes reflected to the peer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/input.c",
+      "start": 205,
+      "end": 207,
+      "quote": "\t/* Remember the SCTP header. */\n\tchunk->sctp_hdr = sctp_hdr(skb);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: the SCTP common header (vtag, ports) of a remotely received packet. STASH: sctp_rcv() captures this raw skb-head pointer into struct sctp_chunk.sctp_hdr, which outlives sctp_rcv entirely - the chunk is then pushed on the endpoint inqueue and consumed by sctp_inq_pop and the state machine in completely disjoint functions/stages. MOVER (no direct call edge): the inqueue walk advances chunks with skb_pull(chunk->skb, ...) / sctp_inq_pop pops and, for GSO frag_list packets, switches chunk->skb between heads; any pskb_pull whose length exceeds headlen triggers __pskb_pull_tail -> pskb_expand_head and frees the head while chunk->sctp_hdr still points into it (verified: __pskb_pull_tail pskb_expand_heads when eat > 0 or skb_cloned, net/core/skbuff.c:2646-2657). USE IN DISJOINT STAGES: chunk->sctp_hdr->vtag reads at sm_statefuns.c:360, 1544, 3037, 3495, 3801, 4764, 6342, 6409, port reads at 6371-6372, and sctp_unpack_cookie's vtag/port comparison at sm_make_chunk.c:1812-1818 - all in the state machine, far from the input.c capture. This is the genuinely new cross-stage stash of this run on s01 (not covered by facts f033/f067 which covered subh cookie/hb on other snapshots). Counter-evidence: the relocation precondition is that the still-referenced chunk->skb head be non-linear/cloned at a later pull; whether a GSO frag_list master under parse hits that combination was not fully proven here, so the finding is a conditional hypothesis expressed at medium confidence.",
+      "conclusion": "sctp_rcv stashes the raw skb-head sctphdr pointer in chunk->sctp_hdr that the disjoint inqueue/state-machine stages dereference (vtag/port reads) across pskb_pulls that can free a non-linear chunk head: conditional cross-stage slab-UAF read."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "start": 2554,
+      "end": 2556,
+      "quote": "\trxcb = ATH11K_SKB_RXCB(msdu);\n\trxcb->rx_desc = rx_desc;\n\tmsdu_len = ath11k_dp_rx_h_msdu_start_msdu_len(ab, rx_desc);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: the hardware/firmware-written hal_rx_desc mirrored at the head of an over-the-air frame - a weaker trust boundary than the seed's packet bytes. STASH: ath11k_dp_rx_process_msdu stores the raw skb-head pointer rx_desc = msdu->data in the skb->cb control block (ATH11K_SKB_RXCB), which lives in struct sk_buff and survives pskb_expand_head. MOVER IN A DISJOINT CODE PATH: for a continuation (multi-buffer) MSDU the same function calls ath11k_dp_rx_msdu_coalesce(), which at line 1806 pskb_expand_head(first, 0, space_extra, GFP_ATOMIC)s and frees the old head when the MSDU length exceeds the first buffer room. UNSAFE USE AFTER THE MOVE: ath11k_dp_rx_deliver_msdu(), a disjoint later stage invoked by ath11k_dp_rx_process_received_packets, reads rxcb->rx_desc at line 2463 (ath11k_dp_rx_h_msdu_start_decap_type(ar->ab, rxcb->rx_desc)) and ath11k_dp_rx_h_undecap_nwifi reads it at 2004; no re-fetch of rxcb->rx_desc exists after coalesce. This is the exact s04 instance fact f068 reported (dp_rx.c:2452-2455) and it is present unpatched in s01 with shifted line numbers (stash 2555, mover 1806, deliver read 2463). Counter-evidence: most post-coalesce uses go through the locally re-derived rx_desc (ath11k_dp_rx_h_ppdu/h_mpdu take the local variable), and the trigger needs a multi-buffer MSDU, routine for aggregated frames but not measured at runtime.",
+      "conclusion": "ath11k cb-stashed rxcb->rx_desc points into the skb head that ath11k_dp_rx_msdu_coalesce pskb_expand_head-frees for multi-buffer MSDUs; deliver_msdu/undecap_nwifi read the stale cb pointer in a later stage: conditional cross-stage slab-UAF read steering decap handling (same shape fact f068 reported on s04)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/input.c",
+      "line": 206,
+      "status": "reported",
+      "reason": "Promoted to finding: chunk->sctp_hdr raw head pointer stashed in the chunk struct and dereferenced by disjoint state-machine stages across inqueue pskb_pulls.",
+      "conclusion": "chunk->sctp_hdr cross-stage stale head pointer on GSO/non-linear chunk skbs: conditional slab-UAF read of the remote SCTP common header."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 2917,
+      "status": "unresolved",
+      "reason": "chunk->subh.shutdown_hdr = sdh (captured at 2865 from chunk->skb->data, after a plain skb_pull at 2866 that does not reallocate) is read at 2917 as SCTP_BE32(chunk->subh.shutdown_hdr->cum_tsn_ack) after sctp_sf_do_9_2_shutdown_ack and sctp_ulpevent_make_shutdown_event ran; no head-moving call was identified in that window in this session, but the window includes command execution not fully traced.",
+      "conclusion": "Follow up: trace whether any call between the shutdown_hdr stash (2865) and its read (2917), e.g. inside sctp_sf_do_9_2_shutdown_ack/sctp_add_cmd_sf processing, can pskb_expand the chunk skb head."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 4219,
+      "status": "unresolved",
+      "reason": "chunk->subh.fwdtsn_hdr = fwdtsn_hdr (4219) and ifwdtsn_hdr (4286) are stashed from chunk->skb->data across later pskb pulls of the same GSO packet; stream_interleave.c:1116-1157 walks chunk->subh.data_hdr/idata_hdr/ifwdtsn_hdr and sm_sideeffect SCTP_CMD_PROCESS_FWDTSN runs handle_ftsn in a disjoint stage; the exact pull ordering per chunk was not completed.",
+      "conclusion": "Follow up: trace SCTP_CMD_PROCESS_FWDTSN/handle_ftsn (stream_interleave.c 1116-1160) for chunk->subh.fwdtsn_hdr/ifwdtsn_hdr reads after a later sctp_inq_pop pskb_pull on the same GSO chunk->skb."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/outqueue.c",
+      "line": 1085,
+      "status": "unresolved",
+      "reason": "outqueue.c requeue paths (1065, 1339, 1479, 1723, 1869-1889) read chunk->subh.data_hdr->tsn/stream/ssn on retransmitted chunks; whether any TX-side pskb_expand/linearize between first processing and retransmit frees the chunk skb head was not audited in s01.",
+      "conclusion": "Follow up: audit outqueue.c requeue paths (1065/1339/1479/1723/1869) for subh.data_hdr reads on chunks whose skb was pskb-expanded between first processing and retransmit."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 6490,
+      "status": "safe",
+      "reason": "chunk->subh.data_hdr = data_hdr at 6490 is captured from chunk->skb->data and consumed (e.g. 3217/3333, associola.c:953-967) without any pskb_pull on the same skb in between for the DATA path; the DATA chunk payload is not pulled by the dissector.",
+      "conclusion": "subh.data_hdr stash has no head-moving call between stash and use on the receive DATA path; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/sctp/endpointola.c",
+      "line": 368,
+      "status": "safe",
+      "reason": "chunk->auth_chunk = skb_clone(chunk->skb) stashes a cloned skb (not a raw head pointer) for delayed AUTH verification; skb_clone shares the head but sctp_sf_authenticate reads via the clone's own skb->data after skb_push/skb_pull of a constant size, and no pskb_expand runs on the clone in that window.",
+      "conclusion": "auth_chunk is an skb clone reference, not a raw head pointer; the delayed AUTH path re-derives data via skb_push/pull; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/seg6_local.c",
+      "line": 1427,
+      "status": "safe",
+      "reason": "The per-CPU srh_state->srh stash with BPF skb_pull_data mover is the exact chain already reported for s01 by intents i025/i052 (facts f030, f046): input_action_end_bpf stores seg6_get_srh()'s head pointer in srh_state->srh at 1427 and bpf_lwt_seg6_adjust_srh (net/core/filter.c:6522-6541) reads srh_state->srh->first_segment after skb_cow_head/bpf_try_make_writable can free the old head.",
+      "conclusion": "seg6local per-CPU srh_state->srh chain is already reported for s01 by facts f030/f046; classified not-re-reported, not absent."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 4530,
+      "status": "safe",
+      "reason": "Monitor RX loops at 4680-4800 and 5350-5400: ath11k_dp_pkt_set_pktlen (pskb_expand_head at 4530/5387) is called per-msdu, but each loop iteration re-derives rx_desc = (struct hal_rx_desc *)msdu->data at 4739/5366 after the expansion of that msdu, and ath11k_dp_rx_mon_merg_msdus re-derives rx_desc from head_msdu->data; no cross-iteration cached pointer survives the expand.",
+      "conclusion": "ath11k monitor RX loops re-derive rx_desc per msdu after each pkt_set_pktlen expansion; no stale pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 3345,
+      "status": "safe",
+      "reason": "Defrag path pskb_expand_head(first_frag) at 3345 is followed by re-derived hdr = (struct ieee80211_hdr *)(first_frag->data + hal_rx_desc_sz) at 3350; the pre-expand hdr in the skb_queue_walk loop is only used on other skbs before the expand.",
+      "conclusion": "ath11k defrag re-derives hdr after pskb_expand_head(first_frag); safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath10k/wmi.c",
+      "line": 4331,
+      "status": "safe",
+      "reason": "arg->phyerrs = skb->data (wmi_10_4_op_pull_phyerr_ev_hdr, 4331) is an out-parameter stash of a raw skb-head pointer into a stack struct consumed in ath10k_wmi_event_phyerr's loop and passed into ath10k_wmi_event_dfs/spectral_scan (phyerr->buf TLV walk); no pskb_expand/linearize/pull exists anywhere in the ath10k WMI event dispatch path (the only expansions are mac.c:3854 and htt_rx.c:2158 on different skbs), so the pointer stays valid in s01.",
+      "conclusion": "ath10k wmi phyerr out-param handoff has no head mover between stash and use in the s01 event path; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath10k/htt_rx.c",
+      "line": 2158,
+      "status": "safe",
+      "reason": "ath10k_unchain_msdu pskb_expand_head(first) at 2158 is followed by a full re-walk re-deriving per-msdu pointers from each dequeued skb; ath10k_skb_rxcb contains only paddr/eid/hlist (core.h:130-134), no rx_desc head pointer member, so unlike ath11k there is no cb-stashed descriptor to go stale.",
+      "conclusion": "ath10k htt coalesce re-derives pointers after pskb_expand_head and its cb has no head-pointer member; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/chelsio/inline_crypto/chtls/chtls_cm.h",
+      "line": 86,
+      "status": "safe",
+      "reason": "DEFERRED_SKB_CB (defer_handler_t handler, struct chtls_dev *dev), WR_SKB_CB, ULP_SKB_CB (flags/seq/ulp_mode/tls type fields) and BLOG_SKB_CB carry function/object pointers and scalars, no pointer into skb head data.",
+      "conclusion": "chtls cb families carry handler/object pointers and scalars, no skb-head pointers; out of branch scope."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/scsi/cxgbi/libcxgbi.h",
+      "line": 246,
+      "status": "safe",
+      "reason": "struct cxgbi_skb_cb rx union holds only __u32 ddigest/pdulen (208-211); the tx-side void *handle/arp_err_handler/wr_next pointers are object pointers, not skb-head pointers. The cxgb4i __pskb_trim stale-cpl candidates reported for s02 by fact f069 were grepped here and s01's cxgbi drivers show the same value-only cb; no head pointer is stashed in cb.",
+      "conclusion": "cxgbi cb carries only digest/pdulen values on RX and object pointers on TX; no skb-head pointer stash."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ip6_vti.c",
+      "line": 327,
+      "status": "safe",
+      "reason": "XFRM_TUNNEL_SKB_CB(skb)->tunnel.ip6 = t (and ip_vti.c:61 tunnel.ip4) stashes a struct ip6_tnl/ip_tunnel object pointer into skb->cb; consumers (xfrm_input.c:532-537, vti6_rcv_cb:352) read tunnel->parms.i_key from the netns-owned tunnel object held under RCU, not from skb head data; pskb_may_pull sites in the xfrm chain (xfrm_input.c:159-201, xfrm_parse_spi) re-derive skb-head pointers.",
+      "conclusion": "VTI/XFRM cb stash is a tunnel-object pointer with re-derived head pointers elsewhere; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mac80211.c",
+      "line": 1070,
+      "status": "safe",
+      "reason": "mt76 stashes struct mt76_rx_status by value into skb->cb and copies it out (mstat = *((struct mt76_rx_status *)skb->cb)); the struct contains status flags/rates/wcid_idx, no pointer into skb head data (mt76.h:610-625).",
+      "conclusion": "mt76 rxs cb is a by-value status struct with no head pointer member; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/xen-netfront.c",
+      "line": 81,
+      "status": "safe",
+      "reason": "struct netfront_cb holds only int pull_to (77-79); used to decide __pskb_pull_tail amount, no pointer into head data stashed.",
+      "conclusion": "netfront cb is a scalar pull_to value; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/can/j1939/transport.c",
+      "line": 608,
+      "status": "safe",
+      "reason": "struct j1939_sk_buff_cb members are offset/msg_flags/tskey/addr/flags/priority (j1939-priv.h:155-173); no skb-head pointer.",
+      "conclusion": "j1939 cb has no skb-data pointer members; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "include/net/gro.h",
+      "line": 17,
+      "status": "safe",
+      "reason": "napi_gro_cb frag0 is documented as a virtual address of frag0 page, deliberately re-validated via skb_gro_header_slow; intent i027 already covered the gro accessor family on s01 and found each user re-derives after linearizing accessors.",
+      "conclusion": "napi_gro_cb frag0 family already covered negative by fact f027 on s01; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/phy/nxp-c45-tja11xx.c",
+      "line": 1017,
+      "status": "safe",
+      "reason": "NXP_C45_SKB_CB(skb)->header = ptp_parse_header(skb, type) (rxtstamp 1017, txtstamp 991) stashes a raw skb-head ptp_header pointer in skb->cb, and the deferred ptp worker nxp_c45_do_aux_work reads/writes header->reserved2 (728, 734) much later - a textbook stage-transition cb stash. However the skb is queued and not touched by any pskb/pull/expand between stash and use (no mover exists in the phy timestamping path), so the pointer stays valid; kept as a checked near-miss showing the scan saw macro-hidden cb accessors.",
+      "conclusion": "nxp_c45 ptp cb-stashed header pointer crosses a workqueue stage but no head-moving call ever executes on the queued skb; safe."
+    },
+    {
+      "snapshot": "s01",
+      "path": "include/linux/dsa/ksz_common.h",
+      "line": 44,
+      "status": "safe",
+      "reason": "KSZ/OCELOT/SJA1105 DSA cbs stash struct sk_buff *clone and scalars (ptp_type/tstamp), an skb-object pointer not a head-data pointer.",
+      "conclusion": "DSA tag cbs stash an skb clone pointer, not head data; out of branch scope."
+    }
+  ],
+  "coverage_gaps": [
+    "LLC, phonet cb (beyond the pep.c seed family), l2tp L2TP_SKB_CB, MCTP, 6lowpan, batman-adv BATADV_SKB_CB, kcm, tls_strp, ieee802154 and mac80211 (IEEE80211_SKB_RXCB/IEEE80211_SKB_CB) state-carrying paths were only grepped for cb-macro names, never deep-read in s01 for head-pointer members or stashes acquired through helper out-parameters.",
+    "Stage-transition carriers named by the branch beyond the audited ones - qdisc gso_skb requeue, netfilter NF_QUEUE verdict reinjection (nf_reinject), ip/ipv6 fragment reassembly completion, BPF program exit re-entry, and pointers captured on RX and consumed on TX (tc mirred, vxlan/geneve metadata) - were not traced in s01.",
+    "ath12k (drivers/net/wireless/ath/ath12k/dp_rx.c) was grepped for ATH12K_SKB_RXCB sites and shows the same rxcb pattern as ath11k, but its coalesce/deliver functions and any pskb_expand_head mover were not opened line-by-line before the finalize directive.",
+    "rxe (drivers/infiniband/sw/rxe) reinterprets skb->cb as struct rxe_pkt_info which may embed skb-data pointers; never read in s01 (flagged as the highest-priority unexamined cb family by fact f069 for s02).",
+    "Per-netns/per-socket caches beyond the audited ones, and struct-field stashes assigned inside helper setters (->ptr = skb->data in a callee) rather than at the use site, were not enumerated; the grep-based inventory only matches textual assignment patterns.",
+    "Whether real receive-path SCTP GSO/frag-list chunk skbs arrive with skb_headlen shorter than the attacker-chosen chunk length, and whether ath11k multi-buffer MSDUs routinely exceed the first buffer room, were not measured empirically (no .config in the snapshot, no kernel build)."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s01; no kernel build, KASAN reproducer, or dynamic test was run (the read-only snapshot has no top-level Makefile/.config), so every UAF claim rests on the documented semantics pskb_pull -> pskb_may_pull -> __pskb_pull_tail (include/linux/skbuff.h:2665-2674) -> pskb_expand_head (net/core/skbuff.c:2080-2165) freeing the old head, and on skb->cb and struct members living outside skb->head so they survive that free.",
+    "All four findings are conditional on a non-linear or cloned skb at the mover: the sctp findings require a GSO/SCTP-marked or otherwise non-linear packet on the receive path (sctp_rcv linearizes at input.c:120 only when !is_gso), and the ath11k finding requires a multi-buffer continuation MSDU; for ordinary linear uncloned skbs every pull is a pure pointer advance and no free occurs.",
+    "The ath11k finding's untrusted source is firmware/hardware-written RX descriptor bytes mirrored from an over-the-air frame - a weaker trust boundary than the seed's remote packet bytes - and the stale reads steer decap/peer handling; no write-after-free primitive was identified at the cb-stash site.",
+    "The sctp chunk->subh.cookie_hdr and chunk->subh.hb_hdr sites overlap findings already reported for s01 by intent i042 in the frag-reassembly framing (fact f033); they are re-reported here because this branch's definition - stash in struct state outliving the capturing function with use in a disjoint stage (sctp_unpack_cookie/sctp_make_heartbeat_ack) - instantiates them differently, while chunk->sctp_hdr (input.c:206) with its sm_statefuns/sm_make_chunk consumers is the genuinely new cross-stage stash of this run.",
+    "The seg6local per-CPU srh_state->srh chain - the most direct instance of this branch's per-CPU-state-stash shape - was deliberately not re-reported because intents i025/i052 already reported the exact s01 sites (facts f030, f046); its classification here means 'already reported elsewhere', not 'mechanism absent'.",
+    "Function-boundary and stash detection relied on grep inventories of *_SKB_CB macros, struct definitions and assignment patterns plus manual reads of the strongest candidates; pointers acquired through multi-level helper out-parameters or macro-hidden inline accessors with no matching textual pattern, and stashes under drivers/ trees never opened, cannot be excluded.",
+    "Investigation was stopped by the explicit finalize directive after roughly six query families (SKB_CB macro enumeration, sctp subh/sctp_hdr flow trace, driver cb struct field audit, ath11k/ath12k/ath10k cb and out-parameter handoff trace, seg6local srh_state, xfrm/VTI cb chain) and deep reads of the sctp cluster, ath11k dp_rx, ath10k wmi/htt_rx, chtls, cxgbi, mt76, j1939, gro, DSA and nxp_c45 candidates; the three sctp unresolved candidates and the ath12k/rxe families were left with exact follow-up reads instead."
+  ]
+}

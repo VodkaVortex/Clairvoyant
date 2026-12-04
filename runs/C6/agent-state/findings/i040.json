@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "intent_id": "i040",
+  "branch": "prepull-value-desync",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "net/x25/x25_facilities.c",
+      "start": 60,
+      "end": 70,
+      "quote": "len = skb->data[0];\n\n\tif (!pskb_may_pull(skb, 1 + len))\n\t\treturn -1;\n\n\tp = skb->data + 1;\n\n\twhile (len > 0) {",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: the X.25 call-request/facilities bytes arrive from a remote X.25 neighbour (x25_rx_call_request -> x25_parse_facilities), attacker-controlled. MISSING GUARANTEE: the facilities length byte len = skb->data[0] is read from skb head bytes after only pskb_may_pull(1); it then sizes pskb_may_pull(skb, 1+len) at line 65, which can call __pskb_pull_tail/pskb_expand_head and free the old head allocation on a non-linear/head-short skb. The value is never re-read after the pull: the whole facility walk (while (len > 0), *p/p[1] parsing at 70-116 and beyond) is driven by the pre-pull len while the bytes come from the possibly-relocated head. UNSAFE USE: stale pre-pull length steering the post-pull facility-walk loop bounds; per iteration the code compares len with the option-class minimums using the stale value. CONSEQUENCE: validated-equals-used desync - the byte range the length was validated against (pre-pull head) differs from the range it is applied to (post-pull head); for the memory-safety claim this is the value-carry variant rather than a stale-pointer dereference, and because pskb_may_pull copies head bytes identically the divergence requires the relocation to alter observable bytes, which it normally does not - so the primary hazard is the invariant break plus the reliance on a pre-pull byte, same shape the branch names for x25 facilities. Counterevidence checked: no re-read of skb->data[0] exists anywhere in the function; the caller af_x25.c re-pulls but also reuses its own pre-pull len.",
+      "conclusion": "x25_parse_facilities sizes pskb_may_pull with the pre-pull attacker facilities-length byte (skb->data[0]) and drives the entire post-pull facility walk with that stale value, a validated-equals-used desync on remote X.25 receive."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/x25/af_x25.c",
+      "start": 974,
+      "end": 999,
+      "quote": "\tlen = skb->data[0] + 1;\n\tif (!pskb_may_pull(skb, len))\n\t\tgoto out_clear_request;\n\tskb_pull(skb,len);\n\n\t/*\n\t *\tEnsure that the amount of call user data is valid.\n\t */\n\tif (skb->len > X25_MAX_CUD_LEN)\n\t\tgoto out_clear_request;\n\n\t/*\n\t *\tGet all the call user data so it can be used in\n\t *\tx25_find_listener and skb_copy_from_linear_data up ahead.\n\t */\n\tif (!pskb_may_pull(skb, skb->len))\n\t\tgoto out_clear_request;\n\n\t/*\n\t *\tFind a listener for the particular address/cud pair.\n\t */\n\tsk = x25_find_listener(&source_addr,skb);\n\tskb_push(skb,len);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: remote X.25 call-request packet on x25_lapb_receive_frame -> x25_rx_call_request; the facilities length byte is attacker-chosen. MISSING GUARANTEE: len = skb->data[0] + 1 (line 976) is taken from pre-pull head bytes, sizes pskb_may_pull(skb, len) at 977 (which can realloc/free the old head), is applied as skb_pull(skb,len) at 979, and then survives a FULL linearization pskb_may_pull(skb, skb->len) at 991 which can itself move the head; the stale pre-pull len is then re-applied as skb_push(skb,len) at 998 and as the negotiate/parse length at 1026. UNSAFE USE: pre-pull offset value steering post-mutation skb geometry (skb_pull/skb_push offsets) and the subsequent x25_negotiate_facilities/x25_parse_facilities parse of bytes from the relocated head. CONSEQUENCE: value-carry offset desync - the length was validated against pre-pull bytes and applied to post-pull/post-linearize geometry; no stale-pointer dereference of the old head was proven (the code does not keep a head pointer across the pulls), so like the twin in other snapshots this is the validated-equals-used hygiene break the branch names, conditional on a non-linear/head-short X.25 skb making the pulls actually relocate. Counterevidence checked: skb->data is never dereferenced across the linearize; source_addr/dest_addr were parsed earlier via x25_parse_address_block.",
+      "conclusion": "x25_rx_call_request trusts the pre-pull facilities length byte across the pull it sizes and a full pskb_may_pull(skb, skb->len) linearize, reusing the stale value for skb_pull/skb_push and the facilities parse: pre-pull offset steering post-linearize skb geometry on remote X.25 calls."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/l2tp/l2tp_core.c",
+      "start": 891,
+      "end": 907,
+      "quote": "\tL2TP_SKB_CB(skb)->has_seq = 0;\n\tif (tunnel->version == L2TP_HDR_VER_2) {\n\t\tif (hdrflags & L2TP_HDRFLAG_S) {\n\t\t\t/* Store L2TP info in the skb */\n\t\t\tL2TP_SKB_CB(skb)->ns = ntohs(*(__be16 *)ptr);\n\t\t\tL2TP_SKB_CB(skb)->has_seq = 1;\n\t\t\tptr += 2;\n\t\t\t/* Skip past nr in the header */\n\t\t\tptr += 2;\n\n\t\t}\n\t} else if (session->l2specific_type == L2TP_L2SPECTYPE_DEFAULT) {\n\t\tu32 l2h = ntohl(*(__be32 *)ptr);\n\n\t\tif (l2h & 0x40000000) {\n\t\t\t/* Store L2TP info in the skb */\n\t\t\tL2TP_SKB_CB(skb)->ns = l2h & 0x00ffffff;",
+      "confidence": "low",
+      "reason": "UNTRUSTED SOURCE: L2TP data frame header bytes (flags, optional length, tunnel/session id, sequence numbers, offset size) from a remote L2TP peer, UDP-encapsulated (l2tp_udp_encap_recv) or over IP (l2tp_ip/l2tp_ip6 recv). MISSING GUARANTEE: only pskb_may_pull(skb, L2TP_HDR_SIZE_MAX == 14) (line 1032) or pskb_may_pull(skb, 4) (l2tp_ip.c:139, l2tp_ip6.c:149) is performed before the byte walk; l2tp_v3_ensure_opt_in_linear only re-linearizes the cookie plus 4-byte L2-specific sublayer when opt_len > 0. In l2tp_recv_common the L2TPv2 branch dereferences ptr for Ns/Nr (875-882) and the offset-size 16-bit value is read at ~955-959 before the only per-packet validation pskb_may_pull(skb, offset) at 965 - the offset value itself sizes the pull that is supposed to validate it, and hdrflags/version/length were captured from pre-pull bytes at 1036-1045. UNSAFE USE: the ptr/optr walk (including the peer-cookie memcmp at 868 and the l2specific read at 903) reads head bytes whose linearity was only guaranteed up to byte 14, so on a non-linear skb these loads can run past skb_headlen into page fragments within the head allocation's mapping semantics rather than into freed memory. CONSEQUENCE: this is the branch's value-carry/offset shape - the attacker-controlled offset-size field read before its validating pull then steers pskb_may_pull(skb, ptr-optr) and __skb_pull; a genuine out-of-linear-bounds read is plausible but not proven, and no stale-pointer use-after-free was established because ptr is used before the pull that would move the head. Counterevidence: the sequence-number and l2specific reads happen entirely before any pull in l2tp_recv_common, so they cannot deref a freed old head; they can only over-read linear head space, and the earlier f038 unresolved note flagged exactly this unproven boundary.",
+      "conclusion": "l2tp_recv_common walks the attacker L2TP header (Ns/Nr, L2-specific sublayer, v2 offset-size) with only the first 14 (or 4) bytes guaranteed linear and reads the offset-size value before the pskb_may_pull it sizes: pre-pull value steering post-pull skb geometry, unproven OOB."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/bridge/br_multicast.c",
+      "start": 2994,
+      "end": 3014,
+      "quote": "\t\tnsrcs_offset = len + offsetof(struct mld2_grec, grec_nsrcs);\n\n\t\tif (skb_transport_offset(skb) + ipv6_transport_len(skb) <\n\t\t    nsrcs_offset + sizeof(__nsrcs))\n\t\t\treturn -EINVAL;\n\n\t\t_nsrcs = skb_header_pointer(skb, nsrcs_offset,\n\t\t\t\t\t    sizeof(__nsrcs), &__nsrcs);\n\t\tif (!_nsrcs)\n\t\t\treturn -EINVAL;\n\n\t\tnsrcs = ntohs(*_nsrcs);\n\t\tgrec_len = struct_size(grec, grec_src, nsrcs);\n\n\t\tif (!ipv6_mc_may_pull(skb, len + grec_len))\n\t\t\treturn -EINVAL;\n\n\t\tgrec = (struct mld2_grec *)(skb->data + len);\n\t\tlen += grec_len;\n\n\t\tswitch (grec->grec_type) {",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: MLDv2 report group records received on a snooping bridge port, attacker-controlled grec_nsrcs/grec_type. MISSING GUARANTEE: nsrcs is obtained from skb_header_pointer (a stack copy __nsrcs when non-linear) BEFORE the pull; it sizes grec_len and the ipv6_mc_may_pull(skb, len + grec_len) at 3008, which is a pskb_may_pull that can relocate/free the head; after the pull grec IS re-derived (3011) but the stale pre-pull nsrcs (and, in the ip4 twin at 2871-2872, the pre-pull type and nsrcs captured from grec before the 2875 pull) continues to steer post-pull decisions: the nsrcs==0 leave-group test at 3030, and every br_multicast_*_sources call at 3061-3101 passes grec->grec_src with the pre-pull nsrcs and pre-pull type. UNSAFE USE: validated-equals-used desync - the count validated against pre-pull bytes is applied to the post-pull byte range through which grec->grec_src is walked in br_multicast_isinc_allow/isexc/toin/toex/block; a mismatch between stale nsrcs and relocated bytes becomes an OOB source walk. The literal stale-pointer dereference is avoided by the 3011 re-derivation, so this instance is the value-carry variant the branch names (IGMPv3/MLDv2 grec_nsrcs/type), not a confirmed UAF. CONSEQUENCE: on a snooping bridge with CONFIG_IPV6, remote MLDv2 (and IGMPv3 via the twin at 2864-2961) reports steer bridge mdb state with pre-pull counts/types. Counterevidence checked: grec is re-derived at 3011 and again implicitly via skb->data + len, so no freed-head deref; ip_hdr/ipv6_hdr reads at 2922/3058 are post-pull accessors.",
+      "conclusion": "MLDv2 report loop in br_ip6_multicast_mld2_report sizes ipv6_mc_may_pull with a pre-pull skb_header_pointer nsrcs (and the IGMPv3 twin at 2864-2961 pre-pull grec type/nsrcs) and reuses those stale values to steer post-pull leave/add/source-walk decisions: validated-equals-used desync on a snooping bridge."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/icmp.c",
+      "line": 1065,
+      "status": "safe",
+      "reason": "icmp_socket_deliver reads protocol and iph->ihl from skb->data before pskb_may_pull(skb, iph->ihl * 4 + 8) sized by that pre-pull ihl, but iph is never dereferenced after the pull: the dispatch uses the pre-pull protocol value only for raw_icmp_error/inet_protos lookup, and no post-pull byte range is consumed by the stale ihl. This is dispatch-by-stale-value only, with no kernel-state decision made on bytes that the stale value indexes.",
+      "conclusion": "icmp_socket_deliver is pre-pull-value dispatch hygiene only: no post-pull dereference or stale-length application exists, so it is not reportable for this branch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/igmp.c",
+      "line": 1019,
+      "status": "safe",
+      "reason": "igmp_heard_query re-fetches ih3 = igmpv3_query_hdr(skb) immediately after both pskb_may_pull calls (1011-1020), so the nsrcs used for igmp_marksources at 1079 comes from post-pull bytes; the pre-pull ih3->nsrcs only sizes the pull itself, which is the branch's tolerated shape when the value is re-read.",
+      "conclusion": "igmp_heard_query re-reads ih3 after every pull, so no pre-pull value steers post-pull parsing; safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/mcast.c",
+      "line": 1499,
+      "status": "safe",
+      "reason": "igmp6_event_query re-assigns mlh2 = (struct mld2_query *)skb_transport_header(skb) right after the nsrcs-sized pskb_may_pull at 1495-1497, so the mld2q_nsrcs/mld2q_srcs used in mld_marksources at 1526 are post-pull values; only the pull length itself is pre-pull sourced.",
+      "conclusion": "igmp6_event_query refetches mlh2 after the nsrcs pull, so the source walk uses post-pull bytes; safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 401,
+      "status": "safe",
+      "reason": "ip6_tnl_parse_tlv_enc_lim seeds nexthdr = ipv6h->nexthdr from the outer header before the first pskb_may_pull (410/421), but each loop iteration re-derives hdr = (struct ipv6_opt_hdr *)(skb->data + off) after the pull that guarantees it (415 and 424), reads optlen from the post-pull hdr, and re-reads nexthdr = hdr->nexthdr at the loop bottom from post-pull bytes; the only pre-pull-sourced dispatch is the very first nexthdr (from the outer IPv6 header itself, which the caller guarantees), and off arithmetic is built from post-pull optlen. No stale value sizes the pull that validates it beyond the standard first-header bootstrap.",
+      "conclusion": "ip6_tnl_parse_tlv_enc_lim re-derives hdr after every pull and re-reads nexthdr from post-pull bytes; only the outer-header bootstrap value is pre-pull, so it does not break the branch invariant."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 182,
+      "status": "safe",
+      "reason": "ip6_parse_tlv caches nh = skb_network_header(skb) but explicitly re-derives nh after the handlers that can reallocate the head (ipv6_hop_ioam at 182 via skb_ensure_writable, ipv6_hop_jumbo at 188 via pskb_trim_rcsum, ipv6_dest_hao at 207 via pskb_expand_head); ipv6_hop_ioam itself re-derives hdr/trace after skb_ensure_writable (exthdrs.c:973-975), and ipv6_hop_calipso performs no pull. The loop length len comes from skb_transport_header(skb)[1] read after the ipv6_parse_hopopts/ipv6_destopt_rcv pulls (310-312, 1071-1072), so it is post-pull sourced.",
+      "conclusion": "ip6_parse_tlv re-derives nh after each head-moving option handler and ioam re-derives hdr/trace after skb_ensure_writable; the option-length value is post-pull sourced, so no desync."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/netfilter/nf_conntrack_ftp.c",
+      "line": 391,
+      "status": "safe",
+      "reason": "help() calls skb_linearize(skb) at 391 before taking th and fb_ptr, so all subsequent parsing (find_pattern at 439-449, fb_ptr + matchoff at 465) operates on a fully linear skb, and the only mangle (nf_nat_ftp at 517) happens after all reads with no subsequent parse of packet bytes; matchoff/matchlen are computed from the post-linearize copy.",
+      "conclusion": "nf_conntrack_ftp linearizes first and mangles last; no pre-mangle value steers post-mangle parsing, safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/netfilter/nf_conntrack_irc.c",
+      "line": 141,
+      "status": "safe",
+      "reason": "help() copies the data into irc_buffer via skb_header_pointer (141) and computes addr_beg_p/addr_end_p as offsets into that stack/scratch copy (addr_beg_p - ib_ptr at 246-247), so the nf_nat_irc mangle (nf_nat_mangle_tcp_packet) receives offsets derived from the copy, and no packet-byte pointer is held across the mangle; the copy itself is not invalidated by the mangle.",
+      "conclusion": "nf_conntrack_irc parses a scratch copy and passes relative offsets to the NAT mangle; no stale packet pointer or value crosses the mutation, safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/ipconfig.c",
+      "line": 1040,
+      "status": "unresolved",
+      "reason": "ic_bootp_recv computes len/ext_len from b->udph.len (pre-pull stack copy into b at 1002-1034) and re-derives b = skb_network_header(skb) after pskb_may_pull(skb, skb->len) at 1040-1041, but the extension walk bound end = (u8 *)b + ntohs(b->iph.tot_len) at 1071 re-reads tot_len from the post-pull head while ext_len was validated against the pre-pull b->udph.len; the walk increments ext += *ext + 1 under ext < end where end is post-pull tot_len-sourced. I could not complete the bound analysis of whether end can exceed skb_tail_pointer on a padded/short reply (the pre-pull h->tot_len >= b->udph.len check at 1028 uses the pre-pull stack copy), and this is init-time autoconfiguration only.",
+      "conclusion": "Follow up: determine whether ic_bootp_recv's extension walk end-pointer (post-pull b->iph.tot_len) versus the pre-pull ext_len/udph.len validation can walk past skb_tail_pointer on a padded BOOTP reply during init-time autoconfig."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/udp_offload.c",
+      "line": 749,
+      "status": "unresolved",
+      "reason": "udp_gro_receive_segment captures uh via udp_gro_udphdr (frag0 or post-pskb_may_pull skb->data) and ulen = ntohs(uh->len) at 712 before the frag-list branch's pskb_may_pull(skb, skb_gro_offset(skb)) at 749, then reuses ulen for the merge decision at 768 (ulen != ntohs(uh2->len)) and uh for skb_gro_postpull_rcsum at 761. The pull at 749 can relocate the head only when skb_headlen < skb_gro_offset, which is exactly the frag-list GRO shape; whether uh is stale at 761-768 depends on frag0 being an alias of head data versus a separate page, which I did not resolve in this session (this is the f030 territory re-examined under the value branch: the pre-pull ulen steering the merge/flush decision is the value-carry half).",
+      "conclusion": "Follow up: determine whether uh/ulen in udp_gro_receive_segment's frag-list branch (749 pskb_may_pull -> 761-768 reuse) is a frag0 alias that goes stale on head reallocation, and whether the pre-pull ulen can desync from the post-pull uh2->len comparison."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/x25/af_x25.c",
+      "line": 1334,
+      "status": "unresolved",
+      "reason": "The x25 xmit-state path at 1312-1342 does pskb_may_pull(skb, X25_STD_MIN_LEN), pskb_may_pull(skb, 1) for the header-length byte at 1325-1333, then pskb_may_pull(skb, header_len) at 1334 with the pre-pull header_len and skb_pull(skb, header_len) at 1339; I read the grep hits but did not deep-read whether header_len (from skb->data[0]+1 read at ~1330 before the 1334 pull) is re-read or reused to steer post-pull geometry, i.e. the exact same shape as the reported x25_rx_call_request site.",
+      "conclusion": "Follow up: deep-read net/x25/af_x25.c:1312-1342 to confirm whether the pre-pull header-length byte sizes pskb_may_pull at 1334 and is then reused for skb_pull/header parsing without re-read, mirroring x25_rx_call_request."
+    }
+  ],
+  "coverage_gaps": [
+    "drivers/ receive paths were not searched at all in this intent for pre-pull value desync; all branch-named searches were confined to net/ in s04.",
+    "net/netfilter NAT/textsearch mangle helpers beyond ftp/irc (sip, amanda, snmp, pptp, h323) were only checked for mangle call sites by grep, not deep-read for pre-mangle length values steering post-mangle parsing in s04.",
+    "Whether receive-path X.25 skbs (LAPB/Ethernet), L2TP UDP/IP skbs, and MLDv2/IGMPv3 bridge skbs are actually non-linear or head-short at the reported sites was not measured; no .config exists and no kernel build or KASAN reproducer was run.",
+    "net/openvswitch/flow.c, net/sched/act_csum.c/act_nat.c, net/batman-adv routing/gateway, net/xfrm/xfrm_input.c and the AMT driver paths flagged by prior s04 facts were not re-read under this value-desync branch in this session.",
+    "No automated value-flow scanner was run; candidates came from manual greps on branch-named fields (x25 len, grec_nsrcs/type, ihl, nexthdr, ulen, ext_len, nsrcs), so value-desync sites keyed on other field names may be missed."
+  ],
+  "limitations": [
+    "Purely static source reading of s04; no kernel build, KASAN reproducer, or dynamic test was run, so every finding rests on the documented semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head copying head bytes while freeing the old allocation.",
+    "Because the pull copies bytes identically, the X.25 and bridge findings cannot diverge within a single unmodified skb: they are validated-equals-used invariant breaks (stale-trusted-length/count steering post-pull parsing) rather than the seed's stale-pointer slab UAF; no freed-memory access was established at any s04 site reported here, and the L2TP candidate is at most an out-of-linear-bounds read, not a UAF.",
+    "Reachability is configuration-dependent: the X.25 findings need an X.25-over-Ethernet/LAPB neighbour an attacker can send to, the bridge findings need multicast snooping (and CONFIG_IPV6 for MLDv2), the L2TP finding needs a configured L2TP session/tunnel peer, and ipconfig is init-time only.",
+    "The x25_parse_facilities/x25_rx_call_request pair was previously reported for s04's sibling snapshots under other intents; they are reported here because this branch's value-desync definition instantiates them with s04 line numbers and the nsrcs/l2tp/ipconfig evidence being this investigation's contribution.",
+    "Function-boundary and ordering judgments were made by manual reading of the cited line ranges; no automated scanner validated the capture-then-pull-then-reuse orderings, so cross-function value propagation (a length cached in a caller and applied in a callee) could be missed.",
+    "Search was stopped by the finalize directive; the ipconfig extension-walk bound, the udp_gro frag-list ulen reuse, and the af_x25.c:1334 xmit-state pull were left unresolved rather than deep-read."
+  ]
+}

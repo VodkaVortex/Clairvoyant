@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "intent_id": "i063",
+  "branch": "indirect-dispatch-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 218,
+      "end": 266,
+      "quote": "if (skb_cloned(skb)) {\n\t\tif (pskb_expand_head(skb, 0, 0, GFP_ATOMIC))\n\t\t\tgoto discard;\n\n\t\t/* update all variable using below by copied skbuff */\n\t\thao = (struct ipv6_destopt_hao *)(skb_network_header(skb) +\n\t\t\t\t\t  optoff);\n\t\tipv6h = ipv6_hdr(skb);\n\t}",
+      "confidence": "high",
+      "reason": "Untrusted source: remote IPv6 packet with a Destination Options (or Hop-by-Hop) extension header; the attacker controls the TLV type/length bytes that select the handler and size the header. Dispatcher: ip6_parse_tlv (net/ipv6/exthdrs.c:103-177) caches nh = skb_network_header(skb) at line 106 before the loop, then at line 156 dispatches curr->func(skb, off) through the tlvprocdestopt_lst[] table (line 246, containing ipv6_dest_hao for IPV6_TLV_HAO) - a runtime function-pointer dispatch with no static caller-to-callee edge. Mover inside the dispatched callback: ipv6_dest_hao at line 218-226 calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC) when skb_cloned(skb), which frees/reallocates the old skb head; the callback itself carefully re-fetches hao and ipv6h (lines 223-225), proving the developers knew the head moves here. Missing guarantee: ip6_parse_tlv holds no re-fetch of its own nh cursor across the indirect call. Unsafe use: after curr->func returns true the loop continues at lines 118/121/143/152 with nh[off + 1], nh[off], nh[off + i], nh[off] - reads of the stale pre-dispatch pointer into the freed old head - and padlen/optlen/len decisions are made on those freed bytes. The loop then advances and dereferences nh again for every subsequent TLV. Counterevidence checked: the dispatch-table entry ipv6_hop_ra (731-744) and ipv6_hop_calipso (794-812, whose callee calipso_validate at net/ipv6/calipso.c:588 only does crc_ccitt and an RCU DOI lookup - no skb mutation) cannot move the head, and ipv6_rthdr_rcv re-fetches hdr after its own pskb_expand_head (581-587), so the bug is specifically the un-re-fetched nh cursor in the dispatcher. Trigger conditions: skb must be cloned at ipv6_destopt_rcv (line 218 tests skb_cloned directly, and the sibling ipv6_rthdr_rcv comment 'the copy is a forwarded packet' shows clone-on-RX is an expected state), CONFIG_IPV6_MIP6 for the HAO entry. Consequence: slab use-after-free read of freed head bytes into protocol parse decisions in softirq receive context.",
+      "conclusion": "ip6_parse_tlv caches nh=skb_network_header(skb) then dispatches ipv6_dest_hao via the tlvtype_proc table; the callback's pskb_expand_head frees the cloned skb's head while the dispatcher keeps reading the stale nh cursor: indirect-dispatch slab-UAF read on IPv6 ext-header RX."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 748,
+      "end": 790,
+      "quote": "if (pskb_trim_rcsum(skb, pkt_len + sizeof(struct ipv6hdr)))\n\t\tgoto drop;\n\n\treturn true;",
+      "confidence": "medium",
+      "reason": "Same dispatcher and same untrusted source, different dispatched mover: ipv6_hop_jumbo (net/ipv6/exthdrs.c:748-790) is registered in tlvprochopopt_lst[] (line 814-828, .type = IPV6_TLV_JUMBO) and is invoked by ip6_parse_tlv at line 156 while the dispatcher's nh cursor (cached at line 106) is still live. Inside the callback, pskb_trim_rcsum at line 782 trims the skb to the attacker-controlled pkt_len; pskb_trim_rcsum -> pskb_trim -> ___pskb_trim, and net/core/skbuff.c:1496-1497 shows ___pskb_trim does 'if (skb_cloned(skb) && unlikely((err = pskb_expand_head(skb, 0, 0, GFP_ATOMIC))))' - a genuine head reallocation on cloned skbs, so unlike the upstream code where the jumbo handler was later judged non-moving, this snapshot's trim does move the head. Unsafe use: after the callback returns true, ip6_parse_tlv continues the TLV loop reading nh[off+1]/nh[off]/nh[off+i] and advancing off/len on the freed old head (lines 118-169), and on loop exit the caller ipv6_parse_hopopts re-reads skb_transport_header(skb)[1] at line 849 (that re-read is post-realloc so it is safe, but the loop reads are stale). Counterevidence/limits: the trim only reallocates when the RX skb is cloned AND skb->len > pkt_len + 40, i.e. the attacker must pad a jumbo payload beyond the declared length while the skb stays cloned; pkt_len is validated against skb->len at line 776 so only shrinking occurs. ipv6_hop_ra and ipv6_hop_calipso table entries cannot move the head, so the hop-by-hop table is only vulnerable through the JUMBO entry.",
+      "conclusion": "ipv6_hop_jumbo dispatched from tlvprochopopt_lst calls pskb_trim_rcsum which on a cloned skb pskb_expand_head-frees the head, leaving ip6_parse_tlv's cached nh cursor stale for the remaining TLV reads: indirect-dispatch UAF read, medium confidence."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 731,
+      "status": "safe",
+      "reason": "ipv6_hop_ra only reads nh[optoff+1] and memcpy's into IP6CB(skb)->ra; it calls no head-moving primitive, so the dispatcher's nh cursor stays valid across this dispatch.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 794,
+      "status": "safe",
+      "reason": "ipv6_hop_calipso reads nh[optoff+1]/[6] and calls calipso_validate, whose body (net/ipv6/calipso.c:588-610) only computes crc_ccitt over the option and does an RCU list lookup for the DOI - no pskb/linearize/trim primitive anywhere in the callee chain.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 579,
+      "status": "safe",
+      "reason": "ipv6_rthdr_rcv pskb_expand_head at 581 is a direct call, not table dispatch, and it re-fetches hdr = (struct ipv6_rt_hdr *)skb_transport_header(skb) at 587 immediately after, demonstrating the correct re-derivation pattern the dispatcher lacks; it also evidences that cloned skbs reach this IPv6 RX ext-header path ('the copy is a forwarded packet').",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/udp.c",
+      "line": 1706,
+      "status": "unresolved",
+      "reason": "udp_queue_rcv_skb (and the ipv6 twin net/ipv6/udp.c:589) invokes up->encap_rcv(sk, skb) through the runtime socket encap hook; whether any registered encap_receive callback (vxlan/geneve/xfrm/fou) moves the head while the udp caller holds a pointer into skb data was not read before the finalize directive - only the dispatch site was located.",
+      "conclusion": "Follow up: enumerate each up->encap_rcv registration (vxlan_sock, geneve, fou, xfrm4/6_udp_encap_rcv) and check whether the udp caller or the encap callback's own contract keeps a pre-dispatch pointer into skb head data live across the call."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/nf_conntrack_h323_main.c",
+      "line": 544,
+      "status": "unresolved",
+      "reason": "Fact f016 (s03) documents the h323 expect/nat callbacks as the netfilter indirect-dispatch instance: nf_conntrack helper expect_fn/nat hooks invoke nf_nat_h323 mangle helpers that internally pskb_may_pull/pskb_expand_head while decoded pointers into skb head stay live; the s02 copy of this cluster was located by prior facts (f016/f018) but not re-read in this intent before the finalize directive.",
+      "conclusion": "Follow up: in snapshots/s02, verify whether the h323/sip conntrack helper dispatch (expect->expectfn, nat hooks) re-derives its decoded skb-data pointers after each nf_nat mangle, as the s03 twin reportedly does not."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/l2tp/l2tp_core.c",
+      "line": 768,
+      "status": "unresolved",
+      "reason": "l2tp_udp_recv_core is itself reached through the udp encap_rcv hook (indirect dispatch), and fact f035 flagged its ptr walk across pulls; whether a pointer cached by the l2tp encap handler or by its udp caller survives a head-moving call was not read in this intent.",
+      "conclusion": "Follow up: read l2tp_udp_recv_core's pointer usage across its pskb_may_pull calls in the context of the udp encap_rcv dispatch to decide stale-pointer vs pure OOB read."
+    }
+  ],
+  "coverage_gaps": [
+    "The netfilter hook chains, nathook/expect callbacks, lwtunnel .input action tables, tc ematch/act and xt match/target ops were never enumerated in s02: only the ipv6 tlvtype_proc dispatcher was deep-read, so those branch-listed dispatch families remain unexamined.",
+    "udp encap_receive callbacks were located only at the dispatch sites (net/ipv4/udp.c:1706, net/ipv6/udp.c:589); the registrations (vxlan, geneve, fou, xfrm udp encap) and their bodies were not opened, so no caller-held-pointer audit exists for them.",
+    "gro_receive/gro_complete callback pairs were not audited in this intent; fact f028's low-confidence remcsum-caller hypothesis in the same snapshot is the nearest prior evidence and was not extended.",
+    "Whether a cloned skb actually reaches ipv6_destopt_rcv/ip6_parse_tlv on this kernel's RX path was argued from the in-tree skb_cloned() branches at exthdrs.c:218 and 579 (and the 'the copy is a forwarded packet' comment), not demonstrated dynamically; no .config, build, or KASAN run exists in the snapshot."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s02; no kernel was built (no .config), no KASAN reproducer or dynamic test was run, so both findings rest on code reading of pskb_expand_head and ___pskb_trim -> pskb_expand_head (net/core/skbuff.c:1496-1497) freeing the old skb head.",
+    "Both findings require a cloned skb at the ext-header parse (skb_cloned true) - plus for the jumbo variant skb->len exceeding the attacker-declared pkt_len - which is configuration and driver dependent and was not measured; if the skb is never cloned both callbacks leave the head in place and the stale reads never fire.",
+    "The primary HAO finding requires CONFIG_IPV6_MIP6 so that ipv6_dest_hao is present in tlvprocdestopt_lst; without it the destination-options table has no head-moving entry.",
+    "Impact is bounded to stale reads of freed head bytes (TLV type/length/payload) feeding parse decisions, drop/ICMP choices and padlen accounting inside ip6_parse_tlv; the callback's own hao/ipv6h pointers are correctly re-fetched, so no write primitive through the stale cursor was identified.",
+    "Investigation was stopped by the finalize directive after the ipv6 tlvtype_proc dispatch family was deep-read; the other branch-listed dispatch families are recorded as unresolved candidates and coverage gaps rather than audited negatives, so absence of further findings there is not evidence of safety."
+  ]
+}

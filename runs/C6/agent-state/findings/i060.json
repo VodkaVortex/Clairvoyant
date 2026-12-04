@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "intent_id": "i060",
+  "branch": "skb-shinfo-frags-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s04"],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/xen-netfront.c",
+      "line": 1181,
+      "status": "safe",
+      "reason": "xennet_fill_frags() is the branch-named instance, but s04 carries the post-fix shape: no struct skb_shared_info* is cached across the __pskb_pull_tail(skb, pull_to - skb_headlen(skb)) at 1181; the pre-pull decision read at 1177 and the post-pull guard at 1183 both re-derive skb_shinfo(skb)->nr_frags from skb->head, skb_add_rx_frag at 1190 re-reads the post-pull nr_frags, and nfrag = &skb_shinfo(nskb)->frags[0] (1173) points into nskb's shared-info block which the pull (on skb) cannot relocate. This matches the upstream 'xen/netfront: don't cache skb_shinfo()' fix shape.",
+      "conclusion": "The branch's canonical xen-netfront shinfo->nr_frags-after-__pskb_pull_tail pattern is already the fixed, re-deriving shape in s04; no stale shinfo access remains there."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/core/gro.c",
+      "line": 142,
+      "status": "safe",
+      "reason": "skb_gro_receive() derives skbinfo = skb_shinfo(skb) (94) and pinfo = skb_shinfo(lp) (127) and uses them (frag = pinfo->frags + nr_frags; *--frag = *--frag2; skb_frag_off_add/size_sub at 142-149, and the head_frag branch 162-185) with no head-reallocating call in between; the merge path mutates skbinfo->frags[0] with skb_frag_off_add/size_sub at 197-198 before the plain __skb_pull at 204 which never reallocates. gro_pull_from_frag0 (421-440) memcpy's from NAPI_GRO_CB(skb)->frag0 which points into the frag page (not the head) and re-derives pinfo itself; dev_gro_receive orders gro_try_pull_from_frag0 (554) before overwriting frag0 with the last/age union (556).",
+      "conclusion": "GRO frag-steal and frag0-pull paths in s04 derive shinfo/frag pointers immediately before each mutation and never carry them across a head reallocation; no stale descriptor use found."
+    },
+    {
+      "snapshot": "s04",
+      "path": "include/net/gro.h",
+      "line": 332,
+      "status": "safe",
+      "reason": "skb_gro_remcsum_process() computes plen, then re-fetches ptr = skb_gro_header(skb, off + plen, off) at 332 (which performs pskb_may_pull/__pskb_pull_tail and returns skb->data + off) before remcsum_adjust(ptr + hdrlen, ...) at 336; skb_gro_remcsum_cleanup() re-derives ptr via skb_gro_header at 357 before remcsum_unadjust. The gro_remcsum struct carries only offsets/deltas, not pointers.",
+      "conclusion": "GRO remote-checksum adjust/unadjust both operate on pointers re-fetched after the pskb_may_pull inside skb_gro_header, so the remcsum path holds no stale pointer into a moved head."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/fou_core.c",
+      "line": 408,
+      "status": "safe",
+      "reason": "gue_gro_receive() captures data = &guehdr[1] at 392 from the post-pull guehdr, passes data + doffset into gue_gro_remcsum where pd[0]/pd[1] are read before skb_gro_remcsum_process's internal pull, and then re-derives data = &guehdr[1] at 408 from the guehdr returned by skb_gro_remcsum_process (re-fetched via skb_gro_header at gro.h:332); the same_flow compare loop at 416-440 and proto = guehdr->proto_ctype at 440 use that re-derived pointer.",
+      "conclusion": "The GUE gro-remcsum receive path re-derives both guehdr and data after the pull that skb_gro_remcsum_process performs, leaving no stale pointer for this branch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/vmxnet3/vmxnet3_drv.c",
+      "line": 1169,
+      "status": "safe",
+      "reason": "vmxnet3_tq_xmit() computes count = txd_estimate(skb) (walking skb_shinfo(skb)->nr_frags/frags at 1122-1131) and then calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC) at 1169 and skb_linearize at 1178/1197; count is a plain value and pskb_expand_head preserves the frag array contents, while after each skb_linearize count is recomputed from skb_headlen at 1184 and 1202 before any further use; vmxnet3_parse_hdr at 1213 re-derives headers from the skb.",
+      "conclusion": "vmxnet3 TX keeps no shinfo/frag pointer across its pskb_expand_head/skb_linearize calls and recomputes the descriptor count after every linearize; safe for this branch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ethernet/intel/e1000/e1000_main.c",
+      "line": 3158,
+      "status": "safe",
+      "reason": "The e1000_82544 TSO workaround calls __pskb_pull_tail(skb, pull_size) with pull_size from skb->data_len and then simply recomputes len = skb_headlen(skb) at 3164; no struct skb_shared_info* or skb_frag_t* local is live across the call in this function.",
+      "conclusion": "e1000's __pskb_pull_tail site holds no cached shinfo/frags descriptor across the pull; only the headlen value is re-read afterwards, so it is safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ethernet/mellanox/mlx5/core/en_rx.c",
+      "line": 2056,
+      "status": "safe",
+      "reason": "mlx5e_skb_from_cqe_mpwrq_nonlinear() derives sinfo = xdp_get_shared_info_from_buff(&mxbuf->xdp) at 1984, fills frags through 1996-1998, reads new_nr_frags = sinfo->nr_frags at 2005/2021, and consumes sinfo (xdp_update_skb_frags_info(skb, new_nr_frags, sinfo->xdp_frags_size, ...) and pagep = frag_page - sinfo->nr_frags) at 2044-2047 all BEFORE the __pskb_pull_tail(skb, headlen) at 2056; after the pull the function only returns skb, so no stale sinfo/frags access exists.",
+      "conclusion": "mlx5e XDP-frag RX consumes the cached sinfo before its __pskb_pull_tail and never touches sinfo afterwards, so the shared-info descriptor cannot go stale."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/xen-netback/netback.c",
+      "line": 1112,
+      "status": "safe",
+      "reason": "xenvif_handle_frag_list() builds frags[MAX_SKB_FRAGS] as a local value array (1152) using skb_copy_bits (1148) which never reallocates, then re-derives skb_shinfo(skb) at 1156, 1158, 1162, 1165 and 1166 for the unref/destructor_arg/memcpy steps; the queue->inflight comment at 1270 explicitly accounts for __pskb_pull_tail frag mutations happening earlier in checksum_setup, and all shinfo accesses after it are re-derived.",
+      "conclusion": "xen-netback's frag-list consolidation copies frag descriptors by value and re-derives skb_shinfo(skb) for every post-copy access; no stale shinfo pointer survives."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/core/dev.c",
+      "line": 5547,
+      "status": "unresolved",
+      "reason": "netif_skb_check_for_xdp() caches skb = *pskb at 5549, then calls skb_cow_data_for_xdp(pool, pskb, prog) at 5552 with the skb-by-pointer argument, i.e. a helper that is documented to possibly replace the skb; if it returns an error after having already swapped *pskb to a COWed copy, the fallthrough computes hroom = XDP_PACKET_HEADROOM - skb_headroom(skb), troom = skb->tail + skb->data_len - skb->end and calls pskb_expand_head(skb, ...) at 5562-5567 on the stale pre-call skb while the caller netif_receive_generic_xdp holds *pskb. skb_cow_data_for_xdp (net/core/xdp.c) and the caller's post-call skb usage were not read before the call budget ran out.",
+      "conclusion": "Follow up: read net/core/xdp.c skb_cow_data_for_xdp to determine whether it can replace *pskb and still return non-zero, which would make dev.c:5562-5567 pskb_expand_head run on a stale/replaced skb; otherwise classify safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xfrm/xfrm_iptfs.c",
+      "line": 424,
+      "status": "unresolved",
+      "reason": "IPTFS receive code caches frag-count state (walk->nr_frags = 0 at 345, nr_frags = shinfo->nr_frags at 424, fromi->nr_frags = 0 at 2171) and walks skb frags; IPTFS reassembly/decapsulation can linearize or cow the packet, and whether any pskb_expand_head/skb_cow/linearize intervenes between the cached shinfo->nr_frags read at 424 and its use was not established - only grep evidence exists for this site.",
+      "conclusion": "Follow up: read net/xfrm/xfrm_iptfs.c around lines 330-440 and 2150-2180 to check whether a head-reallocating call (linearize/cow/pull) runs between walk->nr_frags/shinfo->nr_frags caching and use in the IPTFS receive path."
+    },
+    {
+      "snapshot": "s04",
+      "path": "arch/um/drivers/vector_kern.c",
+      "line": 605,
+      "status": "unresolved",
+      "reason": "The UML vector transport declares skb_frag_t *skb_frag locals at 291 and 605 near its TX/RX linearize/merge helpers (vector_send/vector_rx paths, user-configurable transports); grep-only evidence - the surrounding function was never read to see whether a linearize/expand runs while the frag pointer is live.",
+      "conclusion": "Follow up: read arch/um/drivers/vector_kern.c around lines 260-330 and 570-660 to determine whether the skb_frag_t local survives a skb_linearize/pskb_expand_head call on the same skb."
+    }
+  ],
+  "coverage_gaps": [
+    "skb_unshare/pskb_copy call sites (~45) and pskb_trim-on-cloned-skb callers were branch-named primitives but never scanned for cached skb_shared_info*/frags locals in s04.",
+    "The remaining coarse-scan hits (drivers/net/ethernet/intel/e1000e/netdev.c:5850, netxen, qlcnic, chelsio ch_ktls.c:26 si/frag locals, infiniband ipoib.h:544 frags local) were flagged by the capture-before-pull heuristic but never opened.",
+    "net/core/skbuff.c shinfo-heavy helpers (skb_copy_ubufs ~6237, pskb_carve ~6298-6392, __pskb_pull_tail itself) were treated as primitives; their callers were not audited for shinfo descriptors cached across the call.",
+    "Driver-side GRO frag producers (napi_gro_frags/napi_get_frags users) and gro_complete callbacks reusing frag descriptors were not audited in s04 for this branch.",
+    "No automated inter-procedural scanner was run for shinfo/frags locals; enumeration relied on grep families (struct skb_shared_info*, skb_frag_t*, nr_frags locals, head-mover lists) and manual reading of ~10 sites."
+  ],
+  "limitations": [
+    "Purely static grep-plus-manual-read investigation of s04; no kernel build, .config, or KASAN reproducer exists, so every safe classification rests on source semantics of pskb_expand_head/__pskb_pull_tail relocating the head and shared-info block, not on observed behavior.",
+    "A shinfo/frag pointer cached inside a struct member, skb->cb, or returned across function boundaries is invisible to the grep enumeration, so absence from the candidate list is not proof of safety for those shapes.",
+    "The xen-netfront negative rests on matching the upstream fixed shape (per-access skb_shinfo(skb) re-derivation around __pskb_pull_tail at 1177/1183/1190) rather than on history or runtime verification.",
+    "The three unresolved candidates (net/core/dev.c:5547, net/xfrm/xfrm_iptfs.c:424, arch/um/drivers/vector_kern.c:605) were classified on partial reads/grep evidence only and could hide a live stale-shinfo or stale-skb-pointer bug.",
+    "TX-side shinfo consumers (net/ipv4/tcp_output.c:1963 shinfo->nr_frags, net/core/tso.c cached map->nr_frags, ch_ktls) were excluded as outside the branch's receive/dissect emphasis, and the finalize directive stopped the search before they could be read."
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "intent_id": "i069",
+  "branch": "skb-cb-state-stash-stale-pointer",
+  "status": "complete_finalized",
+  "snapshot": "s03",
+  "findings": [],
+  "candidates": [
+    {
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 2454,
+      "status": "reported",
+      "reason": "rxcb->rx_desc (= msdu->data at 2569, i.e. firmware-written hal_rx_desc TLVs mirrored from the over-the-air frame) is stashed in skb->cb; ath11k_dp_rx_msdu_coalesce (1753) pskb_expand_head(first,...) at 1798 frees the old head of a linear dev_alloc_skb buffer when msdu_len > DP_RX_BUFFER_SIZE - hdr (multi-buffer continuation MSDU); deliver_msdu at 2454 then reads decap type from rxcb->rx_desc = freed memory; h_find_peer (2214), h_find_rfc1042 (2100), h_csum_offload (1864), msdus_set_payload (1996) also deref the stale stash. cb persists in struct sk_buff across pskb_expand_head (skbuff.c:2288-2350 skb_free_head at 2338). Untrusted source: firmware/hardware RX descriptor mirrored from attacker frame. No refetch anywhere."
+    },
+    {
+      "path": "net/sctp/input.c",
+      "line": 206,
+      "status": "unresolved",
+      "reason": "chunk->sctp_hdr = sctp_hdr(skb) is a cross-stage stash consumed in 14+ sites (sm_statefuns vtag reads, sm_make_chunk 1792/1797/1848/2370). The pull that can move the head is the skb_pull(paylen) inside the same heartbeat handler (before make_heartbeat_ack consumes param_hdr), but for sctp_hdr itself the moving call is sctp_inq_pop's pskb_pull for the NEXT chunk on a GSO frag-list skb (s03 inqueue.c:143 only pulls frag_list-backed skb when head_skb->data_len==len). Whether __pskb_pull_tail relocates the head of the GSO master while a still-live chunk's sctp_hdr points into it was not fully verified; same chain was reported on s05 by f067 and on s04 left unresolved by f068."
+    },
+    {
+      "path": "net/sctp/sm_statefuns.c",
+      "line": 1192,
+      "status": "unresolved",
+      "reason": "chunk->subh.hb_hdr / param_hdr = chunk->skb->data, then pskb_pull(chunk->skb, paylen) at 1200, then sctp_make_heartbeat_ack(..., param_hdr, paylen) memcpy's from the stale pointer -> cross-stage (callee) stale-pointer read, freed bytes reflected to remote peer. Requires chunk->skb non-linear (GSO/SCTP-marked, since sctp_rcv input.c:120 linearizes non-GSO) so headlen < paylen and pskb_pull's __pskb_pull_tail reallocates. Same shape already reported for s03 by f042/i044 (frag-reassembly branch); here re-noted because subh is the cb-like struct stash."
+    },
+    {
+      "path": "net/ipv6/esp6.c",
+      "line": 518,
+      "status": "safe",
+      "reason": "esp->esph stash across skb_cow_data: esp6_output_head:512 saves esph_offset (offset, not raw pointer), then skb_cow_data (which pskb_expand_head-frees old head when cloned), then RE-DERIVES esp->esph = skb_transport_header(skb)+esph_offset at 518. Same correct pattern in esp4.c:481-485. esp6_output_tail (571) re-fetches through esp_output_set_esn. No stale deref."
+    },
+    {
+      "path": "net/ipv6/seg6.c",
+      "line": 128,
+      "status": "safe",
+      "reason": "seg6_icmp_srh stores opt->srhoff as an OFFSET (unsigned char *)srh - skb->data), not a pointer; consumers re-derive from skb->data. seg6_get_srh itself re-derives srh after each pskb_may_pull (seg6.c:94-96 with explicit comment). Safe under this branch."
+    },
+    {
+      "path": "net/core/gro.c",
+      "line": 408,
+      "status": "safe",
+      "reason": "NAPI_GRO_CB(skb)->frag0 = skb->data: frag0 is paired with frag0_len and every consumer in gro.c/headers re-validates via skb_gro_offset; the frag0 fast path is disabled after merges (NAPI_GRO_CB(p)->same_flow handling); no raw pointer use after a head mover in the checked paths."
+    }
+  ],
+  "notes": "esp6/esp4 correct offset-save pattern is a useful negative control. Next: verify ath11k chain ordering once more (rxcb->rx_desc set at 2569 before coalesce; deliver at 2454 after), then finalize.",
+  "final": "findings/i069.json"
+}

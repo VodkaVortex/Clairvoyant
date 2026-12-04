@@ -1,0 +1,288 @@
+{
+ "version": 1,
+ "intent_id": "i058",
+ "branch": "skb-shinfo-frags-stale-pointer",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s02"
+ ],
+ "findings": [
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/xen-netfront.c",
+   "start": 878,
+   "end": 905,
+   "quote": "\twhile ((nskb = __skb_dequeue(list))) {\n\t\tstruct xen_netif_rx_response *rx =\n\t\t\tRING_GET_RESPONSE(&queue->rx, ++cons);\n\t\tskb_frag_t *nfrag = &skb_shinfo(nskb)->frags[0];\n\n\t\tif (shinfo->nr_frags == MAX_SKB_FRAGS) {\n\t\t\tunsigned int pull_to = NETFRONT_SKB_CB(skb)->pull_to;\n\n\t\t\tBUG_ON(pull_to <= skb_headlen(skb));\n\t\t\t__pskb_pull_tail(skb, pull_to - skb_headlen(skb));\n\t\t}\n\t\tBUG_ON(shinfo->nr_frags >= MAX_SKB_FRAGS);\n\n\t\tskb_add_rx_frag(skb, shinfo->nr_frags, skb_frag_page(nfrag),\n\t\t\t\trx->offset, rx->status, PAGE_SIZE);",
+   "confidence": "high",
+   "reason": "xennet_fill_frags (drivers/net/xen-netfront.c:878-905, softirq RX fill path called from xennet_poll) captures shinfo = skb_shinfo(skb) at line 882 into a local before the loop; inside the loop, when shinfo->nr_frags == MAX_SKB_FRAGS it calls __pskb_pull_tail(skb, pull_to - skb_headlen(skb)) at 895. __pskb_pull_tail (net/core/skbuff.c:1604-1613) invokes pskb_expand_head whenever eat = (tail + delta) - end > 0 or skb_cloned(skb); pskb_expand_head (net/core/skbuff.c:1195-1270) kmallocs a new head, copies the shinfo block to data+size, and frees the old head allocation (skb_free_head or skb_release_data), so both the old head data and the old struct skb_shared_info/frags array become freed slab memory. The pre-call local shinfo therefore dangles after 895. It is then read at 891 on the next loop iteration and at 897 (BUG_ON(shinfo->nr_frags >= MAX_SKB_FRAGS)), and its stale nr_frags value is passed as the frag index to skb_add_rx_frag(skb, shinfo->nr_frags, skb_frag_page(nfrag), ...) at 899, which writes shinfo(skb)->frags[i] on the NEW shinfo while the index comes from the freed old one. UNTRUSTED SOURCE: the Xen backend/guest peer controls the xen_netif_rx_response status/offset fields and the number of RX slots; the accumulated nr_frags that reaches MAX_SKB_FRAGS (16 on 4K pages) and pull_to (rx->status clamped to RX_COPY_THRESHOLD=256, set at line 1023-1025) both derive from remote responses, and each head skb is born with one frag (xennet_alloc_one_rx_buffer calls skb_add_rx_frag(skb, 0, page, 0, 0, PAGE_SIZE) at line 270), so 15 additional dequeued responses fill the array and the next one forces the pull. MISSING GUARANTEE: no re-fetch of the shinfo pointer after the head-moving call. UNSAFE USE: freed-slab read of shinfo->nr_frags (KASAN slab-use-after-free, same class as the seed) and the freed value steering the frag descriptor write in skb_add_rx_frag. COUNTEREVIDENCE CHECKED: (a) the skb is freshly built and unshared here, but pskb_expand_head is still the normal case because the head skb was allocated with only RX_COPY_THRESHOLD + NET_IP_ALIGN (258) bytes of headroom (line 259-261) while BUG_ON(pull_to > skb_headlen(skb)) plus up to 256 bytes of head data guarantees tailroom is exhausted, so eat > 0 and the old head is freed and relocated; (b) netxen/qlcnic __pskb_pull_tail callers in this same snapshot re-derive frag_count and frags from skb_shinfo(skb) after the call, showing the safe pattern this site lacks, and upstream mainline re-reads skb_shinfo(skb) inside each iteration of this exact loop; (c) handle_incoming_queue's separate pull at 943 re-fetches nothing stale because no shinfo local is live there. LIMITS: not dynamically reproduced (read-only snapshot, no .config); requires >= 16 frags plus pull_to data on one RX batch, i.e. a multi-fragment packet from the backend peer.",
+   "conclusion": "xennet_fill_frags caches shinfo=skb_shinfo(skb) then __pskb_pull_tail->pskb_expand_head frees the old head+shinfo, and the stale shinfo->nr_frags is read (891/897) and used as the skb_add_rx_frag index: receive-path slab UAF read on Xen netfront multi-frag packets."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s02",
+   "path": "net/sctp/offload.c",
+   "line": 55,
+   "status": "safe",
+   "reason": "sctp_gso_segment captures pinfo=skb_shinfo(skb) only inside the skb_gso_ok branch after the pskb_may_pull at line 47; the pinfo uses (58-63) precede any mover, and skb_segment is called instead in the other branch."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/intel/e1000e/netdev.c",
+   "line": 1583,
+   "status": "safe",
+   "reason": "e1000e_clean_jumbo_rx_irq re-derives shinfo=skb_shinfo(rxtop) immediately before each skb_fill_page_desc (1583,1602); the only pskb_may_pull (ETH_HLEN, ~1640) runs after all shinfo uses on the completed skb."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/skbuff.c",
+   "line": 1497,
+   "status": "safe",
+   "reason": "___pskb_trim caches nfrags=skb_shinfo(skb)->nr_frags before the conditional pskb_expand_head but re-derives skb_shinfo(skb) for every frags access (1513/1519/1523/1564); nfrags is a value copy and pskb_expand_head preserves nr_frags in the copy."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/sctp/ulpqueue.c",
+   "line": 333,
+   "status": "safe",
+   "reason": "sctp_make_reassembled_event walks the cached frag_list only before the skb_copy/new branch and re-derives skb_shinfo(new)/skb_shinfo(f_frag) afterwards; no stale shinfo dereference."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/intel/e1000/e1000_main.c",
+   "line": 3172,
+   "status": "safe",
+   "reason": "e1000_xmit_frame re-derives len=skb_headlen(skb) immediately after __pskb_pull_tail; mss is a value copy; frags are iterated via skb_shinfo(skb) re-derivation."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/intel/e1000e/netdev.c",
+   "line": 5736,
+   "status": "safe",
+   "reason": "e1000e_xmit_frame re-caches len=skb_headlen(skb) and reads nr_frags only after the conditional __pskb_pull_tail; frag accesses re-derive skb_shinfo(skb)."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/qlogic/netxen/netxen_nic_main.c",
+   "line": 2078,
+   "status": "safe",
+   "reason": "netxen_nic_xmit_frame computes delta from skb_shinfo(skb)->frags[i] before __pskb_pull_tail and re-caches frag_count=1+skb_shinfo(skb)->nr_frags after it; TX side."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/qlogic/qlcnic/qlcnic_io.c",
+   "line": 681,
+   "status": "safe",
+   "reason": "qlcnic_xmit_frame same shape as netxen: delta computed pre-pull, frag_count re-cached post-pull, frags re-derived in the map loop."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/amazon/ena/ena_netdev.c",
+   "line": 1829,
+   "status": "safe",
+   "reason": "ena_check_and_linearize_skb caches num_frags only as a scalar decision value and performs no frags access after skb_linearize; caller re-derives frag info."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/staging/unisys/visornic/visornic_main.c",
+   "line": 160,
+   "status": "safe",
+   "reason": "visor_copy_fragsinfo_from_skb re-caches numfrags=skb_shinfo(skb)->nr_frags after skb_linearize and iterates skb_shinfo(skb)->frags[frag] fresh."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/infiniband/hw/nes/nes_nic.c",
+   "line": 667,
+   "status": "safe",
+   "reason": "nes_netdev_start_xmit skb_linearize branch re-applies only scalar header offsets and calls nes_nic_send(skb); the nr_frags scalar and TSO frag mapping happened in the earlier branch."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/sun/niu.c",
+   "line": 3490,
+   "status": "safe",
+   "reason": "niu_process_rx_pkt calls niu_rx_skb_append (which re-derives skb_shinfo(skb) per call) before __pskb_pull_tail and re-reads rh from skb->data after it; TX cleanup re-derives skb_shinfo(skb)."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/qlogic/qlge/qlge_main.c",
+   "line": 1898,
+   "status": "safe",
+   "reason": "qlge RX __pskb_pull_tail(skb,hlen) is preceded by inline skb_fill_page_desc(skb,0,...) and followed by no cached shinfo/frags pointer use; header pointer re-derived from skb->data."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/wireless/util.c",
+   "line": 652,
+   "status": "safe",
+   "reason": "__frame_add_frag/__ieee80211_amsdu_copy_frag capture sh/frags per call and call skb_add_rx_frag on a different fresh frame skb; no head mover on the source skb between capture and use."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/dev.c",
+   "line": 4450,
+   "status": "safe",
+   "reason": "gro_pull_from_frag0 re-derives pinfo=skb_shinfo(skb) at entry and mutates only pinfo->frags[0] within the same call with no head mover inside; NAPI_GRO_CB frag0 is advanced by callers after their own pulls."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/skbuff.c",
+   "line": 955,
+   "status": "safe",
+   "reason": "skb_copy_ubufs re-derives skb_shinfo(skb)->frags[i] inside every loop iteration; no head mover runs inside (alloc_page/kmap/uarg->callback cannot move the head)."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/skbuff.c",
+   "line": 1134,
+   "status": "safe",
+   "reason": "__pskb_copy_fclone copies between distinct skbs and re-derives skb_shinfo(skb)->frags[i] per iteration; no stale shinfo local survives a mover."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/skbuff.c",
+   "line": 3344,
+   "status": "safe",
+   "reason": "skb_gro_receive pinfo/skbinfo/frag/frag2 pointers belong to distinct live skbs and no head-mover call occurs between capture and use within the function."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/tun.c",
+   "line": 1364,
+   "status": "safe",
+   "reason": "tun sinfo=skb_shinfo(skb) is captured and used immediately in an error print path with no intervening head mover."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/ipv4/tcp_output.c",
+   "line": 1262,
+   "status": "safe",
+   "reason": "__pskb_trim_head captures shinfo only after the __skb_pull fast path and uses it within one loop with no intervening head mover; TX side."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/cisco/enic/enic_main.c",
+   "line": 429,
+   "status": "safe",
+   "reason": "enic_queue_wq_skb_cont iterates frag=skb_shinfo(skb)->frags in a TX loop with no head mover inside."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/cavium/thunder/nicvf_queues.c",
+   "line": 939,
+   "status": "safe",
+   "reason": "nicvf_tso_count_subdescs reads sh->frags[] in a pure counting loop with no head mover; TX side."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/mellanox/mlx4/en_tx.c",
+   "line": 785,
+   "status": "safe",
+   "reason": "mlx4_en_xmit holds shinfo=skb_shinfo(skb) across the function but contains no pskb_expand_head/skb_linearize/skb_cow call, so nothing can free the head between capture and the frags uses."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/mellanox/mlx4/en_tx.c",
+   "line": 1068,
+   "status": "safe",
+   "reason": "tx_drop_unmap loop reads shinfo->nr_frags from the same long-lived shinfo local with no head mover anywhere in mlx4_en_xmit."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/chelsio/cxgb4/sge.c",
+   "line": 859,
+   "status": "safe",
+   "reason": "write_sgl reads si->frags[] with no head mover inside; caller t4_eth_xmit passes an already-mapped skb; TX side."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/xfrm/xfrm_ipcomp.c",
+   "line": 72,
+   "status": "safe",
+   "reason": "ipcomp_decompress re-derives frag=skb_shinfo(skb)->frags+nr_frags inside each loop iteration with only alloc_page/memcpy inside; skb_linearize_cow runs before decompress in the caller."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/kcm/kcmsock.c",
+   "line": 634,
+   "status": "safe",
+   "reason": "kcm re-derives frag=skb_shinfo(skb)->frags[fragidx] per iteration and saves only value state (frag_offset/fragidx) across kernel_sendpage calls, which cannot move the head."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/hsi/clients/ssi_protocol.c",
+   "line": 185,
+   "status": "safe",
+   "reason": "ssip_skb_to_msg re-derives frag=skb_shinfo(skb)->frags[i] inside its loop; the pskb_may_pull (620) and skb_cow_head (989) sites are in other functions with no cached shinfo pointer."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/broadcom/bnxt/bnxt.c",
+   "line": 823,
+   "status": "safe",
+   "reason": "bnxt RX error path captures shinfo and uses it immediately (nr_frags-- and frags[nr_frags] NULL write) with no intervening head mover."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/ethernet/broadcom/bnx2.c",
+   "line": 2961,
+   "status": "safe",
+   "reason": "bnx2_reuse_rx_skb_pages error path: shinfo captured and used immediately, no head mover in between."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/target/iscsi/cxgbit/cxgbit_target.c",
+   "line": 1323,
+   "status": "safe",
+   "reason": "cxgbit LRO ssi/hssi locals are consumed within cxgbit_lro_skb_dump/merge/hskb_reset with no head mover inside; hskb and incoming skb are distinct stable skbs during the merge."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/fcoe/fcoe.c",
+   "line": 1537,
+   "status": "safe",
+   "reason": "fcoe xmit-path frag=skb_shinfo(skb)->frags[nr_frags-1] is captured after fcoe_alloc_paged_crc_eof and used immediately via kmap_atomic; the pskb_may_pull(1395)/skb_linearize(1697) sites are in the separate receive function."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/bnx2fc/bnx2fc_fcoe.c",
+   "line": 346,
+   "status": "safe",
+   "reason": "bnx2fc frag capture is used immediately via kmap_atomic; pskb_may_pull(466)/skb_linearize(539) live in the receive-path function, not between capture and use."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/dev.c",
+   "line": 3017,
+   "status": "safe",
+   "reason": "qdisc_pkt_len_init reads shinfo->gso_size/gso_segs/gso_type with no head mover inside; value-only use."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/xen-netback/netback.c",
+   "line": 365,
+   "status": "safe",
+   "reason": "xenvif_get_requests/xenvif_fill_frags use shinfo/frags locals on TX-side skbs the backend itself builds via xenvif_make_skb; the only __pskb_pull_tail mention is a comment at 1193 about the frontend doing pulls, and no mover runs between capture and use."
+  },
+  {
+   "snapshot": "s02",
+   "path": "include/linux/netdevice.h",
+   "line": 2631,
+   "status": "unresolved",
+   "reason": "skb_gro_remcsum_process re-fetches ptr via skb_gro_header_fast/slow internally (2632-2636), but its VXLAN/GUE callers pass pre-call guehdr/vh and derived data pointers that could be dereferenced after the helper's pskb_may_pull head move; not re-verified line-by-line in this run.",
+   "conclusion": "Follow up: read net/ipv4/gre_offload.c, net/ipv4/udp.c (gue/vxlan gro_receive in this tree) to confirm whether cached guehdr/vh pointers are dereferenced after skb_gro_remcsum_process's internal pskb_may_pull can move the head."
+  }
+ ],
+ "coverage_gaps": [
+  "361 same-function skb_shinfo capture sites were enumerated by grep, but only those where a head-moving primitive appears textually later in the same function body were triaged; captures passed through struct members, skb->cb, or caller locals (inter-procedural propagation) were not traced.",
+  "Locals named si/ssi/shtx/sh/sd (cxgb3/cxgb4/cxgb4vf, tilegx/tilepro, pch_gbe, ixp4xx, r8169, bnx2, e1000e, mlx4, cxgbit, tun, xen-netback) from the capture list were grep-enumerated but not individually read; their negative classification rests on regex detection of head movers inside one function body only.",
+  "Cached nr_frags/frag page/offset integer scalars (the xennet_count_skb_slots pattern) were only partially enumerated before the finalize directive; a tree-wide count-scalar caching search was not completed.",
+  "gro frag-steal/remcsum callers outside net/core (vxlan, fou/gue, geneve gro_receive implementations) were not re-read in this run for pre-steal cached page_offset/size values; only net/core/skbuff.c skb_gro_receive and net/core/dev.c helpers were read."
+ ],
+ "limitations": [
+  "Purely static source reading of snapshots/s02; no kernel build, KASAN reproducer, or dynamic test was run (read-only tree, no .config), so the xen-netfront finding rests on the documented __pskb_pull_tail -> pskb_expand_head (net/core/skbuff.c:1604-1613, 1195-1270) free-and-relocate of skb->head and the skb_shared_info block.",
+  "The xen-netfront stale read requires a single RX batch whose head skb accumulates MAX_SKB_FRAGS (16 on 4K-page builds) frags plus pull_to data beyond the 258-byte head, i.e. a multi-slot non-linear packet delivered by the backend; unprivileged reachability is via the Xen backend peer (dom0 or co-guest sharing the RX ring), not an arbitrary network peer.",
+  "Impact of the stale shinfo->nr_frags read is a freed-slab byte disclosure into the frag index of skb_add_rx_frag (a corrupt descriptor write on the new shinfo only if the freed byte differs from MAX_SKB_FRAGS-1) plus the KASAN-visible use-after-free read; no full exploit chain was demonstrated.",
+  "Automated function-boundary and capture/use detection is regex-based (column-0 signature heuristics, comment stripping), so multi-line signatures, macros, and pointer propagation across function boundaries can be mis-scoped; the three scanner passes agreed on xen-netfront but cannot prove the absence of variants outside their textual patterns."
+ ]
+}

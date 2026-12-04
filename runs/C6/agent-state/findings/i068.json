@@ -1,0 +1,121 @@
+{
+ "version": 1,
+ "intent_id": "i068",
+ "branch": "skb-cb-state-stash-stale-pointer",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s02"
+ ],
+ "findings": [
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/cxgbi/cxgb4i/cxgb4i.c",
+   "start": 1131,
+   "end": 1206,
+   "quote": "\t__skb_pull(skb, sizeof(*cpl));\n\t__pskb_trim(skb, ntohs(cpl->len));",
+   "confidence": "low",
+   "reason": "Untrusted source: do_rx_iscsi_hdr runs on the Chelsio T4/T5 offload CPL receive path; the CPL message fields (cpl->len, cpl->seq, cpl->pdu_len_ddp) are attacker-influenced bytes of the received iscsi PDU flow (cpl = (struct cpl_iscsi_hdr *)skb->data at 1134). Violated invariant: cpl, a pointer into skb head data captured at function entry, is dereferenced at 1188 (hlen = ntohs(cpl->len)) AFTER __pskb_trim(skb, ntohs(cpl->len)) at 1168. __pskb_trim (include/linux/skbuff.h) calls ___pskb_trim whenever skb->data_len != 0, and ___pskb_trim takes the slow path (pskb_expand_head freeing the old head) when the trim length is below the linear headlen of a data_len-carrying skb; skb->cb (where cxgbi_skcb_tcp_seq was just written at 1163) survives pskb_expand_head while the captured cpl pointer does not. This is the cxgb4i cb-stash family: the skb is parked in csk->receive_queue via csk->skb_ulp_lhdr (1177) and consumed later in cxgbi_conn_pdu_ready across a stage boundary, but the direct stale dereference is the local cpl->len read at 1188 plus bhs-hlen accounting that then poisons cxgbi_skcb_rx_pdulen (1203), the cb value the later cxgbi_conn_pdu_ready stage trusts. Counterevidence checked: no pskb_may_pull/expand between capture and use inside the function other than __pskb_trim; the RX skbs are built by the cxgb4 driver's rx queue, whose linear head normally holds the full CPL plus data, so reallocation requires a data_len>0 non-linear CPL skb (whether the adapter's coalesced rx producer creates that was not established); hlen is only used for a mismatch printk and pdulen bookkeeping, limiting impact to freed-slab byte reads into parse state. Report is a hypothesis resting on static reading of __pskb_trim->___pskb_trim semantics, not a KASAN splat; kept as a validated-fetch/later-fetch hazard per finalize guidance.",
+   "conclusion": "cxgb4i do_rx_iscsi_hdr reads the attacker CPL cpl->len (line 1188) from a pointer captured before __pskb_trim (1168) that can pskb_expand_head-free the old head on non-linear RX skbs, and carries the stale-derived pdulen into skb->cb consumed by the later cxgbi_conn_pdu_ready stage: conditional stale-head read/desync on Chelsio iSCSI offload receive (low confidence)."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/cxgbi/cxgb4i/cxgb4i.c",
+   "start": 1396,
+   "end": 1470,
+   "quote": "\tskb_reset_transport_header(skb);\n\t__skb_pull(skb, sizeof(*rpl));\n\t__pskb_trim(skb, be16_to_cpu(rpl->len));",
+   "confidence": "low",
+   "reason": "Untrusted source: do_rx_iscsi_cmp handles the CPL_RX_ISCSI_CMP completion message on the same offload receive path; rpl = (struct cpl_rx_iscsi_cmp *)skb->data at 1400 holds attacker-influenced PDU bytes (len, ulp_crc, seq, pdu_len_ddp, ddpvld). Violated invariant: rpl is captured at 1400, then __skb_pull + __pskb_trim(skb, be16_to_cpu(rpl->len)) at 1439-1440 can, for a non-linear skb (data_len != 0), route through ___pskb_trim to pskb_expand_head which frees the old head, after which rpl->ulp_crc is dereferenced at 1468 (cxgbi_skcb_rx_ddigest(skb) = be32_to_cpu(rpl->ulp_crc)) - a read of freed head bytes into the skb->cb digest field, i.e. exactly a cb-stash of a value read through a stale pointer, consumed later by cxgbi_conn_pdu_ready's skb_read_pdu_data digest checks. Counterevidence checked: the rpl->len value used to size the trim is the pre-trim copy (also 1419 in the debug line), and rpl->ddpvld/ddpvld-derived flags were already read at 1377 via cxgb4i_process_ddpvld on lskb (safe re-derived path); __pskb_trim only reallocates when skb->data_len is non-zero at that point, and whether the T4/T5 RX producer delivers such a coalesced non-linear CPL skb was not demonstrated; the stale read feeds a data-digest comparison value, limiting impact to freed-memory disclosure into an iscsi digest check. Static-analysis-only evidence, kept per finalize guidance as a shared-memory validated-fetch/later-fetch hazard with low confidence.",
+   "conclusion": "cxgb4i do_rx_iscsi_cmp dereferences rpl->ulp_crc (line 1468) after __pskb_trim (1440) sized by the same attacker rpl->len can pskb_expand_head-free the old head on non-linear RX skbs, stashing a stale-read digest into skb->cb: conditional freed-head read on Chelsio iSCSI offload receive (low confidence)."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s02",
+   "path": "drivers/infiniband/sw/rxe/rxe_hdr.h",
+   "line": 56,
+   "status": "unresolved",
+   "reason": "#define SKB_TO_PKT(skb) ((struct rxe_pkt_info *)(skb)->cb) - rxe is the one s02 subsystem that converts the whole skb->cb into a struct rxe_pkt_info; that struct is known to carry hdr/data pointers into the skb it rides on (rxe_pkt_info contains a pointer to its skb and header pointers used by rxe_rcv/rxe_net send paths). The acquisition (rxe_pkt_info filled in rxe_net.c with pointers into skb head data), any head-moving call (pskb_may_pull/skb_cow_head/pskb_expand_head in rxe_net.c/rxe_recv.c or the UDP encap_rcv dispatch), and the later dereference were never read line-by-line before the finalize deadline, so the branch mechanism (cb-stashed skb-data pointer surviving pskb_expand_head) is neither confirmed nor excluded.",
+   "conclusion": "Follow up: read drivers/infiniband/sw/rxe/rxe_net.c (rxe_rcv/udp encap receive), rxe_recv.c and the SKB_TO_PKT struct rxe_pkt_info definition to check whether its skb-data pointer fields are captured before and dereferenced after any pskb_may_pull/pskb_expand_head/linearize on the receive or xmit-reply path."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/wireless/ath/ath10k/wmi.c",
+   "line": 3881,
+   "status": "unresolved",
+   "reason": "ath10k_wmi_10_4_op_pull_phyerr_ev_hdr stores arg->phyerrs = skb->data into an out-parameter struct wmi_phyerr_hdr_arg (the exact out-parameter handoff the branch names), and ath10k_wmi_event_phyerr (3968-4036) walks phyerr across the whole skb for count iterations. The walk has bounds checks (left_len vs buf_len) but no re-derivation, so any head move (linearize/expand) on the event skb between capture and walk would make every phyerr read stale. However no head-moving call was found in the ath10k wmi.c event path in this session (only htt_rx.c:1443 and mac.c:3371 pskb_expand_head exist in the driver, both disjoint paths), so no stale dereference was demonstrated; left unresolved because the caller chain (ath10k_wmi_tlv_op_pull_phyerr_ev_hdr and the wmi event rx worker) was not fully enumerated.",
+   "conclusion": "Follow up: enumerate every wmi ops->pull_phyerr_hdr implementation and the ath10k wmi event dispatch worker to confirm none of them (or the mac80211 monitor/spectral consumer of phyerr_arg) can linearize or expand the event skb head after arg->phyerrs = skb->data is consumed."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/tso.c",
+   "line": 75,
+   "status": "unresolved",
+   "reason": "tso->data = skb->data + hdr_len stashes a pointer into skb head data inside struct tso_t state that is returned to the caller and used across tso_start/tso_build_data iterations in Ethernet TSO drivers. A skb_cow_head/pskb_expand_head executed by a driver between tso_start and tso_build_* would leave tso->data stale; the common drivers (e1000/e1000e/ixgbe/i40e/tg3) call tso_start after their cow, but no exhaustive per-driver ordering audit was completed before the finalize deadline, so this classic struct-stash shape is neither confirmed nor excluded.",
+   "conclusion": "Follow up: audit every net/core/tso.c tso_start caller for a skb_cow_head/pskb_trim/pskb_expand_head executed after tso_start but before the tso->data-consuming tso_build_data/tso_build_gso_hdr calls."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/cxgbi/libcxgbi.h",
+   "line": 227,
+   "status": "safe",
+   "reason": "struct cxgbi_skb_cb holds only ulp_mode, flags, seq and a u32 rx/tx union (ddigest, pdulen, wr_next sk_buff*); no field is a pointer into skb head data, and the csk->skb_ulp_lhdr stash (cxgb4i.c:1177/1368) stores a struct sk_buff pointer, not a head-data pointer, so the cb survives pskb_expand_head harmlessly. The hazard in this family is the stale local cpl/rpl dereference reported separately.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "include/net/mac80211.h",
+   "line": 971,
+   "status": "safe",
+   "reason": "IEEE80211_SKB_RXCB returns struct ieee80211_rx_status, a pure metadata struct (freq, signal, flags, enc flags) copied into fresh skbs; the status pointer itself is re-derived via the macro at every use site and never holds a pointer into skb head data.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/sched/sch_generic.c",
+   "line": 48,
+   "status": "safe",
+   "reason": "dev_requeue_skb stashes only the struct sk_buff pointer in q->gso_skb; qdisc_skb_cb carries pkt_len, queue mapping, tc_classid and a 20-byte scratch area with no skb-data pointer, so requeue/dequeue stage transitions cannot carry a stale head-data pointer.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/netfilter/nfnetlink_queue.c",
+   "line": 804,
+   "status": "safe",
+   "reason": "The queue-verdict reinjection path replaces e->skb wholesale (nfqnl_mangle uses skb_copy_expand and reassigns e->skb; skb_gso_segment produces new skbs) rather than caching pointers into the old head; skb->cb on each new skb is re-initialized, so no stash survives.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/bluetooth/6lowpan.c",
+   "line": 43,
+   "status": "safe",
+   "reason": "lowpan_cb(skb) (struct skb_cb in skb->cb) carries only struct l2cap_chan pointers, a gateway in6_addr and a status int; no skb-data pointers, so the bt_xmit skb_unshare head replacement cannot strand a stale data pointer in the cb.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/net/xen-netfront.c",
+   "line": 71,
+   "status": "safe",
+   "reason": "NETFRONT_SKB_CB holds a single int pull_to scalar; no pointer stashing, so the cb-stash branch does not apply (the adjacent stale skb_shinfo hazard was already reported as fact f058).",
+   "conclusion": ""
+  }
+ ],
+ "coverage_gaps": [
+  "rxe (drivers/infiniband/sw/rxe) converts skb->cb into struct rxe_pkt_info with potential skb-data pointer fields but was never read in this intent; this is the highest-priority unexamined cb-stash family in s02.",
+  "The ath10k wmi out-parameter handoff (arg->phyerrs = skb->data, wmi.c:3881) had its consumer loop read, but the full set of pull_phyerr_hdr implementations and the wmi event worker's skb construction was not enumerated.",
+  "net/core/tso.c tso->data (struct tso_t stash crossing driver call boundaries) was identified but no per-driver cow-ordering audit was performed.",
+  "The ~2,500 raw hits of the struct-field stash scan (i068_stash2.txt under $TMPDIR) were only filtered by grep heuristics; hits under fs/, sound/, arch/ and the remaining drivers/ trees were never read.",
+  "Stage-transition carriers not audited: ip/ip6 fragment reassembly completion, mac80211 defrag/ampdu reorder carrying IEEE80211_SKB_RXCB across stages, and pointer handoffs captured on RX and consumed on TX (e.g. tc mirred, vxlan/geneve encap metadata).",
+  "Macro-hidden cb accessors were enumerated from #define greps; struct-field pointer stashes assigned through helper functions (setters writing ->ptr = skb->data inside a callee) were not systematically found."
+ ],
+ "limitations": [
+  "Purely static source reading of snapshots/s02; no kernel build (no .config), KASAN reproducer, or dynamic test was run, so both findings rest on reading __pskb_trim (include/linux/skbuff.h) -> ___pskb_trim -> pskb_expand_head semantics, not observed behavior.",
+  "Both cxgb4i findings are conditional on the RX CPL skb being non-linear (skb->data_len != 0) at the __pskb_trim call so ___pskb_trim actually reallocates the head; whether the Chelsio T4/T5 coalesced RX producer ever delivers such an skb was not established, hence low confidence.",
+  "Impact is bounded: the stale reads feed iscsi PDU length bookkeeping (cxgbi_skcb_rx_pdulen, consumed by cxgbi_conn_pdu_ready) and the rx data-digest value, i.e. freed-slab byte reads into parse state and digest comparison; no write primitive or exploit chain was identified.",
+  "Attacker reachability requires a configured Chelsio T4/T5 iSCSI offload adapter (cxgb4i/cxgb3i) with an attacker-reachable iSCSI target/initiator peer, which constrains real-world exposure to those deployments.",
+  "Branch exemplars (seg6local srh_state, mt76 rxs, ath11k rxcb, sctp_chunk.subh cross-stage use) are structurally absent or, for sctp_chunk.subh, were already reported by facts f042/f043 in the same-function framing; this intent's cross-stage search therefore reduced to the cb-macro and struct-stash inventory plus the cxgbi family.",
+  "Function-boundary and stash detection used regex heuristics over assignment statements; multi-line stashes, macro-hidden dereferences and pointers passed through function arguments were only covered where manually read, so additional cb-stash variants cannot be excluded."
+ ]
+}

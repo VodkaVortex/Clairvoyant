@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "intent_id": "i051",
+  "branch": "nonlinear-driver-rx-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s05"],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ppp/ppp_generic.c",
+      "start": 2817,
+      "end": 2862,
+      "quote": "dp = skb->data + 2;",
+      "confidence": "medium",
+      "reason": "ppp_ccp_peek() (drivers/net/ppp/ppp_generic.c) runs in softirq PPP receive context (called from ppp_receive_nonmp_frame on an inbound CCP ConfAck). It captures dp = skb->data + 2 into the skb head at line 2817 after only pskb_may_pull(skb, CCP_HDRLEN + 2), then in the CCP_CONFACK branch reads the attacker-controlled 16-bit len = CCP_LENGTH(dp) at 2850 and calls pskb_may_pull(skb, len + 2) at 2851 with that value; __pskb_pull_tail->pskb_expand_head frees the old head when skb_headlen(skb) < len+2 (non-linear or head-short receive skb). dp is never re-fetched: dp += CCP_HDRLEN (2853) and the stale dp is dereferenced at 2855 (CCP_OPT_LENGTH(dp)) and passed as the option buffer to decomp_init (2861) / comp_init (2870), which parse the freed old-head bytes. Untrusted source: the remote peer's CCP ConfAck length/options bytes. Counterevidence checked: no re-fetch of dp after the pull; the first pull at 2815 is before the capture so it cannot invalidate dp; for a fully linear/head-long skb both pulls are no-ops and the read is harmless, so the UAF is conditional on a non-linear or head-short receive skb; which PPP channel discipline (async/sync/pppoe/pptp) delivers such frames was not traced.",
+      "conclusion": "ppp_ccp_peek caches dp=skb->data+2 in the skb head, an attacker-length pskb_may_pull(skb,len+2) can free the old head, then stale dp is read (CCP_OPT_LENGTH) and fed to decomp_init/comp_init: conditional receive-path slab-UAF read on remote PPP CCP ConfAck frames."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/scsi/fcoe/fcoe.c",
+      "start": 1363,
+      "end": 1385,
+      "quote": "eh = eth_hdr(skb);",
+      "confidence": "medium",
+      "reason": "fcoe_rcv() is the FCoE packet_type handler executed in NET_RX_SOFTIRQ on remotely received Ethernet frames. It captures eh = eth_hdr(skb) at 1363 (after skb_share_check), then the length/linearization check at 1376-1377 runs pskb_may_pull(skb, FCOE_HEADER_LEN); on an skb whose linear head is shorter than FCOE_HEADER_LEN this pull goes through __pskb_pull_tail->pskb_expand_head and frees the old head. The stale eh is then dereferenced at 1383 (ntoh24(&eh->h_dest[3]) compared against the freshly re-derived fh = skb_transport_header(skb) value), so freed old-head bytes are read into the d_id mismatch filter decision. Untrusted source: attacker-crafted FCoE frame bytes arriving on an FCoE-enabled interface. Counterevidence checked: the pull length is the constant FCOE_HEADER_LEN (attacker controls frame shape/GRO aggregation, not the pull size); fh is re-derived after the pull, only eh is stale; on a linear uncloned skb pskb_may_pull is a no-op; fcoe_recv_frame (1677, 1713) re-derives hp after skb_linearize so the queued-work path is clean.",
+      "conclusion": "fcoe_rcv caches eh=eth_hdr(skb) before pskb_may_pull(skb,FCOE_HEADER_LEN) which can free the old head of a head-short/non-linear RX skb, then stale &eh->h_dest[3] is read at 1383: conditional receive-path slab-UAF read of remote FCoE frame bytes."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/scsi/qedf/qedf_main.c",
+      "start": 2315,
+      "end": 2338,
+      "quote": "if (skb_is_nonlinear(skb))\n\t\tskb_linearize(skb);\n\tmac = eth_hdr(skb)->h_source;\n\tdest_mac = eth_hdr(skb)->h_dest;",
+      "confidence": "medium",
+      "reason": "qedf_recv_frame() (deferred via qedf_ll2_rx -> qedf_ll2_process_skb work on the LL2 receive path of remote FCoE frames) captures mac = eth_hdr(skb)->h_source and dest_mac = eth_hdr(skb)->h_dest into the skb head at 2317-2318, after the explicit skb_linearize at 2315-2316 (so the linearize itself is ordered correctly). It then computes fr_len from skb->len and calls pskb_trim(skb, fr_len) at 2336; ___pskb_trim (net/core/skbuff.c:1798) calls pskb_expand_head(skb,0,0,GFP_ATOMIC) whenever skb_cloned(skb) is true, freeing the old head while mac/dest_mac still point into it. The stale pointers are dereferenced afterwards: ntoh24(&dest_mac[3]) at 2372 in the d_id match filter and ether_addr_equal(mac, qedf->ctlr.dest_addr) at 2380, plus QEDF_INFO %pM prints. Untrusted source: attacker FCoE frame bytes on the qedf LL2 receive path. Counterevidence checked: pskb_trim reallocates only when the skb is cloned (or tailroom-constrained head), so on the ordinary uncloned LL2 skb the trim just drops bytes and the reads stay valid - the clone precondition was not proven in this snapshot; bnx2fc_recv_frame (bnx2fc_fcoe.c:535-560) has the identical shape; fh is re-derived via fc_frame_header_get(fp) after the trim.",
+      "conclusion": "qedf_recv_frame caches mac/dest_mac=eth_hdr(skb) before pskb_trim(skb,fr_len), which pskb_expand_head-frees the head only when the LL2 RX skb is cloned, then stale mac/dest_mac are read at 2372/2380: conditional receive-path slab-UAF read on remote FCoE frames."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s05",
+      "path": "drivers/scsi/cxgbi/cxgb4i/cxgb4i.c",
+      "line": 1297,
+      "status": "unresolved",
+      "reason": "do_rx_iscsi_hdr/do_rx_iscsi_cmp read cpl/rpl fields (cpl->len, rpl->len/ulp_crc/ddpvld) before __pskb_trim(skb, ntohs(cpl->len)) and never dereference cpl/rpl afterwards; but whether the HW CPL skb can be skb_cloned (making __pskb_trim pskb_expand_head-free the head) and whether any other handler in cxgb4i.c/cxgb3i.c dereferences a CPL pointer across the trim was not fully exhausted.",
+      "conclusion": "Follow up: sweep all cxgb4i/cxgb3i CPL handlers for a cpl/rpl pointer dereferenced after __pskb_trim on a cloned, head-short CPL skb (only do_rx_iscsi_hdr/do_rx_iscsi_cmp/do_rx_data_ddp were read here)."
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/wireless/ath/ath9k/recv.c",
+      "line": 1173,
+      "status": "safe",
+      "reason": "pskb_expand_head(hdr_skb,0,space,GFP_ATOMIC) is followed by skb_copy_from_linear_data into skb_put(hdr_skb,...) and a re-derived hdr=(struct ieee80211_hdr *)skb->data; rxs lives in IEEE80211_SKB_RXCB (skb->cb, preserved across pskb_expand_head); no pointer into the old head survives.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/usb/cdc_ncm.c",
+      "line": 1503,
+      "status": "safe",
+      "reason": "cdc_ncm.c and cdc_mbim.c contain no pskb_may_pull/linearize/trim/cow primitive anywhere; NDP/DPE pointers are derived from the linear skb->data of usbnet rx_complete-built skbs, so no head relocation can occur under them in this snapshot.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ipvlan/ipvlan_core.c",
+      "line": 144,
+      "status": "safe",
+      "reason": "ipvlan_get_L3_hdr re-fetches ip6h = ipv6_hdr(skb) after each of the nested pskb_may_pull calls (188, 196) before dereferencing icmph; arph/ip4h are derived only after their pulls; no pre-pull pointer survives.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/gtp.c",
+      "line": 253,
+      "status": "safe",
+      "reason": "gtp1u_udp_encap_recv re-fetches gtp1 = (struct gtp1_header *)(skb->data + sizeof(struct udphdr)) after the second pskb_may_pull (253-256); gtp_check_ms_ipv4 derives iph after its pull; gtp0/gtp1r handlers derive their pointers post-pull only.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/xen-netfront.c",
+      "line": 906,
+      "status": "safe",
+      "reason": "xennet_fill_frags/handle_incoming_queue call __pskb_pull_tail(skb, pull_to - skb_headlen(skb)) but carry no pointer into skb head data across it; pull_to comes from NETFRONT_SKB_CB(skb)->pull_to (skb->cb, stable) and every skb_shinfo()/skb->data use after the pull is re-derived; eth_type_trans runs after the pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/wireless/ath/ath10k/htt_rx.c",
+      "line": 1919,
+      "status": "safe",
+      "reason": "ath10k_unchain_msdu pskb_expand_head(first,0,space) is followed by copying from the other skbs' linear data into skb_put(first,...); rxd was read from first->data before the dequeue loop and is not dereferenced after the expand in this function.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/wireless/intel/iwlwifi/dvm/tx.c",
+      "line": 302,
+      "status": "safe",
+      "reason": "iwlagn_tx_skb re-fetches hdr = (struct ieee80211_hdr *)skb->data inside the same if-block right after pskb_expand_head(skb,0,noa_data->length); TX-side so not the remote receive pattern anyway.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/wireless/intersil/hostap/hostap_80211_tx.c",
+      "line": 353,
+      "status": "safe",
+      "reason": "hostap_tx_encrypt derives hdr = (struct ieee80211_hdr *)skb->data only after skb_unshare+pskb_expand_head; the earlier hdr use is inside the countermeasures branch before the unshare; TX-side.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/bonding/bond_3ad.c",
+      "line": 2655,
+      "status": "safe",
+      "reason": "bond_3ad_lacpdu_recv uses skb_header_pointer(skb,0,sizeof(_lacpdu),&_lacpdu) with a stack fallback, and bond_handle_frame re-fetches eth_hdr(skb) after skb_cow_head at 1208; bond_flow_dissect re-derives ip_hdr/ipv6_hdr after each pskb_may_pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/sfc/ptp.c",
+      "line": 1597,
+      "status": "safe",
+      "reason": "efx_ptp_rx (the PTP channel receive_skb on the frag-backed sfc RX path) derives data = skb->data only after pskb_may_pull(PTP_Vx_MIN_LENGTH) and performs all match_data/version/sequence reads from that post-pull pointer with no further head-moving call in between.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s05",
+      "path": "drivers/net/ethernet/qualcomm/emac/emac-mac.c",
+      "line": 1255,
+      "status": "safe",
+      "reason": "emac_tso_csum (TX path) re-derives ip_hdr(skb)/tcp_hdr(skb) at each use after the pskb_expand_head/pskb_trim pair; no cached pointer into the head survives.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "The 29 napi_gro_frags/napi_get_frags producer loops (ena, bnad, cxgb3/4/4vf, gemini, benet, e1000, mlx4, myri10ge, sfc/falcon, netxen, qlcnic, bnx2x, nfp) were enumerated but only sfc and benet were opened; the rest were never read for pointers cached into frags before the gro call.",
+    "The remaining ~180 of 237 pull/linearize/trim primitive lines under drivers/ in s05 (134 files) were classified only by the automated acquisition-before-primitive scan (18 hits) plus targeted reads; drivers/staging, most Intel/Mellanox/Broadcom NIC TX cow_head sites and mtk_eth_soc/gianfar/enetc/rocker were never deep-read.",
+    "Wireless firmware-event parsers beyond ath9k/ath10k/wil6210/iwlwifi-dvm/hostap/brcmfmac/mt76x02/mt7925 checks (wcn36xx, ath5k, ath6kl, carl9170, ar5523, rtw88/89 absent here, libertas rx) were only grep-enumerated, and no mt76/ath11k/ath12k skb_linearize sites exist in this snapshot, so the s03 mt7925_mcu_rx_event variant has no analogue here to find.",
+    "skb->cb-stashed pointers (NETFRONT_SKB_CB, IEEE80211_SKB_RXCB, IPVL_SKB_CB) were assumed stable across pskb_expand_head from the skbuff.c copy semantics rather than verified per-site, and macro-hidden pointer dereferences were not enumerated.",
+    "Whether receive-path skbs for PPP CCP, FCoE and qedf LL2 are actually non-linear/head-short (resp. cloned for the pskb_trim sites) was not measured empirically; no .config exists in the snapshot to build a KASAN reproducer."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s05: no kernel build, KASAN reproducer, or dynamic test was run (the read-only snapshot has no .config/top-level Makefile), so all three findings rest on reading pskb_may_pull/__pskb_pull_tail/pskb_expand_head (net/core/skbuff.c:1798 ___pskb_trim, __pskb_pull_tail->pskb_expand_head) freeing the old skb->head, not on observed memory behavior.",
+    "The ppp_ccp_peek and fcoe_rcv findings require a non-linear or head-short receive skb so the pull actually reallocates; which PPP channel discipline or FCoE/GRO aggregation produces that state was not traced, so both are conditional hypotheses.",
+    "The qedf finding requires the LL2 RX skb to be skb_cloned (or headroom/tailroom constrained) at pskb_trim; the qed LL2 producer path was not read to establish cloning, and pskb_trim on an uncloned skb never reallocates the head.",
+    "The automated scanner is regex-based (column-0 function detection, single-line acquisition matches), so pointers carried across function boundaries, through struct members, or captured in macros can be missed; absence from the 18-hit list is not proof of safety.",
+    "The ppp_ccp_peek site was previously reported on other snapshots (f020 s04, f041 s03, f047 s01, f055 s02) and the fcoe_rcv site on s02 (f055) and s01 (f012); this run re-reports them because the s05 line numbers (2817-2862, 1363-1385) are the direct evidence in this snapshot and the qedf trim site is the s05-specific addition mirroring f041's s03 finding.",
+    "The cxgbi candidate was closed as unresolved rather than safe because only four of the CPL handlers were read before the finalize instruction; the remaining handlers in cxgb4i.c/cxgb3i.c were not checked."
+  ]
+}

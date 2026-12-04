@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "intent_id": "i070",
+  "branch": "skb-cb-state-stash-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "start": 2544,
+      "end": 2573,
+      "quote": "rxcb->rx_desc = rx_desc;",
+      "confidence": "medium",
+      "reason": "Untrusted source: the hal_rx_desc written by the WiSoC into msdu->data mirrors the over-the-air 802.11 frame (msdu_len, l3pad, decap type, mpdu-start addr2, channel/rate), and msdu_len is what drives the head relocation. Missing guarantee: ath11k_dp_rx_process_msdu stashes the head pointer twice - local rx_desc (from line 2530 'rx_desc = (struct hal_rx_desc *)msdu->data;') and the skb->cb state ATH11K_SKB_RXCB(msdu)->rx_desc at line 2546 - then line 2566 calls ath11k_dp_rx_msdu_coalesce, whose line 1798 'pskb_expand_head(first, 0, space_extra, GFP_ATOMIC)' runs whenever space_extra = msdu_len - (buf_first_len + skb_tailroom(first)) > 0 (any multi-buffer MSDU), unconditionally allocating a new head and freeing the old one; skb->cb lives in struct sk_buff so the stash silently survives. Unsafe use: after the coalesce returns, the stale local is passed to ath11k_dp_rx_h_ppdu/h_mpdu at 2572-2573 (channel/freq/rate/enctype/attention/peer-id reads from freed head) and inside h_undecap first_hdr = ath11k_dp_rx_h_80211_hdr(ar->ab, rx_desc) is memcpy'd via skb_push into the delivered frame (undecap_nwifi/undecap_eth, lines 2004-2010/2147-2151), disclosing freed-memory bytes; ath11k_dp_rx_h_find_rfc1042 (2099-2100) and ath11k_dp_rx_h_find_peer (2214) read the same freed head. Counterevidence checked: the defrag path re-derives hdr from first_frag->data after its pskb_expand_head (3362) and the monitor loop re-derives rx_desc per iteration (4748), so those are safe; the coalesce path itself re-reads rxcb per dequeued skb. No refetch of rxcb->rx_desc exists anywhere after line 2546.",
+      "conclusion": "ath11k RX stashes a head pointer in ATH11K_SKB_RXCB(msdu)->rx_desc, pskb_expand_head in ath11k_dp_rx_msdu_coalesce frees the old head, and the stale cb/local pointer is read to build rx_status, peer lookup, and the delivered 802.11 header: conditional softirq slab-UAF read with freed-byte disclosure."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "start": 2452,
+      "end": 2455,
+      "quote": "decap = ath11k_dp_rx_h_msdu_start_decap_type(ar->ab, rxcb->rx_desc);",
+      "confidence": "medium",
+      "reason": "This is the pure cb-state-stash use with no local variable and no direct call edge to the mover: ath11k_dp_rx_deliver_msdu is invoked from ath11k_dp_rx_process_received_packets (line 2601) in a disjoint processing stage after ath11k_dp_rx_process_msdu already ran the coalesce pskb_expand_head (1798) that freed the head ATH11K_SKB_RXCB(msdu)->rx_desc points into; the decap-type byte read from freed memory then steers whether the RX_FLAG_8023 fast path is taken. Counterevidence checked: nothing in the deliver path re-derives the descriptor (only ATH11K_SKB_RXCB scalar flags is_mcbc/is_eapol are used alongside), and the same cb pointer is also read by ath11k_dp_rx_h_find_peer at line 2214 for peer lookup by address from the freed head. Precondition: a multi-buffer (continuation) MSDU whose firmware-reported msdu_len exceeds the first buffer's room, which is the routine path for large/aggregated frames.",
+      "conclusion": "ath11k_dp_rx_deliver_msdu reads the skb->cb-stashed rx_desc in a later stage after ath11k_dp_rx_msdu_coalesce's pskb_expand_head freed the old head: cb-stash stale-pointer UAF read steering decap/peer handling, no refetch exists."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/sctp/input.c",
+      "line": 206,
+      "status": "unresolved",
+      "reason": "chunk->sctp_hdr = sctp_hdr(skb) stashes a pointer into the packet skb's head into struct sctp_chunk state that outlives sctp_rcv; it is dereferenced in later processing stages (chunk->sctp_hdr->vtag at sm_statefuns.c:362/1547/3056 and sctp_vtag_verify at include/net/sctp/sm.h:384, plus auth.sctp_hdr handoff at 659) with no refetch, and the state machine's pskb_pull calls (sm_statefuns.c:750/1198/2235) can pskb_expand_head-free a non-linear chunk->skb head because inqueue.c keeps parsing pdiscard chunks whose chunk_end exceeded the linear tail. However, for non-GSO skbs sctp_rcv pre-linearizes (input.c:110-113), and for GSO skbs inq_pop switches chunk->skb to the frag_list skb while sctp_hdr stays in the master/cover-letter head; the stale read therefore requires a pdiscard chunk in a GSO master whose linear region still holds chunks (data_len != len) and whose pull runs __pskb_pull_tail against the master, which I could not verify within the call budget.",
+      "conclusion": "Follow up: read __pskb_pull_tail in net/core/skbuff.c to confirm it expands (rather than rejects) a frag_list-backed uncloned GSO master, which would make the cross-chunk chunk->sctp_hdr->vtag reads in sm_statefuns.c stale-head UAF reads."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/ath/ath10k/core.h",
+      "line": 123,
+      "status": "unresolved",
+      "reason": "struct ath10k_skb_cb was read only through line 129 (paddr, flags, eid, msdu_id, airtime_est, struct ieee80211_vif *vif); the member list was cut off, and ath10k htt_rx.c (its RX descriptor handling, previously flagged in f050/f061) was not opened in this session, so a skb-head pointer member or an htt rx_desc stash analogous to ath11k's ATH11K_SKB_RXCB cannot be excluded.",
+      "conclusion": "Follow up: dump the full struct ath10k_skb_cb member list below core.h:129 and grep drivers/net/wireless/ath/ath10k/htt_rx.c for a cb-stashed descriptor pointer used after any skb_linearize/pskb_expand_head."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/ah4.c",
+      "line": 239,
+      "status": "safe",
+      "reason": "AH_SKB_CB(skb)->tmp (ah4.c:23 struct ah_skb_cb) stores an ah_alloc_tmp() kmalloc scratch buffer, not a pointer into skb head data; it is dereferenced only in the async completion callbacks (ah_output_done:127, ah_input_done:243) and freed with kfree, and ah_input re-derives ah = skb->data and iph = ip_hdr(skb) after its pskb_may_pull/pskb_may_pull/skb_unclone/skb_cow_data sequence (lines 290-303). The same shape holds for ESP_SKB_CB(skb)->tmp.",
+      "conclusion": "ah4/esp4 cb stash is a kmalloc scratch pointer with correct post-pull re-derivation; classified safe."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/mediatek/mt76/mt76.h",
+      "line": 730,
+      "status": "safe",
+      "reason": "struct mt76_rx_status (stashed at (struct mt76_rx_status *)skb->cb across mac80211.c/agg-rx.c stages) contains only a struct mt76_wcid *wcid device-object pointer and scalar metadata (iv[], timestamps, tid, flags); it never holds a pointer into skb head data, so the mt7925_mcu_rx_event stale rxd bug of fact f061 is a local-variable shape, not a cb-stash shape.",
+      "conclusion": "mt76 rxs cb carries no skb-head pointer; classified safe for this branch."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 3353,
+      "status": "safe",
+      "reason": "ath11k_dp_rx_h_defrag calls pskb_expand_head(first_frag,...) at 3353 but re-derives hdr = (struct ieee80211_hdr *)(first_frag->data + hal_rx_desc_sz) at 3362 and ath11k_dp_rx_h_defrag_reo_reinject re-derives rx_desc = (struct hal_rx_desc *)defrag_skb->data at 3386 after the expansion; the monitor RX loop similarly re-derives rx_desc = (struct hal_rx_desc *)msdu->data at the top of each iteration (4748) before ath11k_dp_pkt_set_pktlen's pskb_expand_head at 4539 can run.",
+      "conclusion": "ath11k defrag and monitor paths re-derive head pointers after every expansion; classified safe."
+    }
+  ],
+  "coverage_gaps": [
+    "__pskb_pull_tail's handling of frag_list-backed uncloned GSO skbs was never read, leaving the chunk->sctp_hdr cross-chunk stale-read question (net/sctp/input.c:206 -> sm_statefuns.c vtag reads) open.",
+    "cb accessor families never opened for skb-head pointer members: IUCV_SKB_CB, VIRTIO_VSOCK_SKB_CB, chtls ULP_SKB_CB/BLOG_SKB_CB/WR_SKB_CB, DSA KSZ/OCELOT/SJA1105 tag cbs, solos-pci SKB_CB, iosm IPC_CB, GENET/FM10K/IXGBE/WX/L2T driver cbs, and NEIGH_CB/QDISC_SKB_CB/IUCV were only listed, not audited.",
+    "Stage-transition stashes named by the branch (qdisc requeue, netfilter queue verdict reinjection, reassembly completion, pointer captured on RX and consumed on TX) were not audited at all in this session; only the seg6 per-CPU srh_state chain (already reported by facts f030/f047) was known-covered.",
+    "Non-cb struct stashes beyond sctp_chunk.subh/sctp_hdr, ath11k rxcb, mt76 rxs, and ath10k cb (e.g. per-netns/per-socket caches, out-parameter **skb handoffs, l2tp/batman-adv/x25/mrp/llc/phonet cb consumers) were enumerated by definition shape only, with no member-by-member pointer audit.",
+    "No kernel build, .config, or KASAN reproducer exists for s04, so the multi-buffer-MSDU precondition for the ath11k finding and the GSO-master precondition for the sctp candidate were argued from source, not measured."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s04: the ath11k finding rests on the documented pskb_expand_head free-and-realloc of skb->head while skb->cb persists inside struct sk_buff, not on an observed KASAN report.",
+    "The ath11k untrusted source is the hardware/firmware-written RX descriptor mirrored from an over-the-air frame - a weaker trust boundary than the seed's remote packet bytes - and the relocation needs a multi-buffer (continuation) MSDU with msdu_len above the first buffer's room, which is routine for aggregated frames but was not demonstrated at runtime.",
+    "The sctp sctp_hdr candidate is unverified in the one link that matters (whether __pskb_pull_tail expands a frag_list-backed GSO master head under a still-parsed pdiscard chunk), so it stays unresolved rather than reported; the adjacent subh/cookie pskb_pull shapes were already reported for s04 by facts f033/f045 and were not re-reported.",
+    "Search was stopped by the finalize directive after roughly six query families (cb macro enumeration, cb-struct dumps, struct-member header-accessor assignment greps, sctp chain, ath11k/mt76/ath10k driver cb audit) plus targeted deep reads; cb stashes reached only through deeper indirection or non-cb per-CPU caches other than the seg6 case were not enumerated, so absence of further candidates is not proven."
+  ]
+}

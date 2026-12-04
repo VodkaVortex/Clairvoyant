@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "intent_id": "i054",
+  "branch": "bpf-program-relocation-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s03"],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "net/ipv6/seg6_local.c",
+      "start": 1414,
+      "end": 1468,
+      "quote": "if (srh_state->srh && !seg6_bpf_has_valid_srh(skb))",
+      "confidence": "medium",
+      "reason": "Untrusted source: remotely received SRv6 packet whose attacker-crafted SRH (hdrlen/first_segment/segments_left) reaches an End.BPF seg6local endpoint. input_action_end_bpf caches srh = get_and_validate_srh(skb) (1421, a pointer into skb head data) into per-CPU srh_state->srh (1436), then runs the attached LWT_SEG6LOCAL program via bpf_prog_run_save_cb (1442). lwt_seg6local_func_proto (filter.c:8881-8897) falls through to lwt_out_func_proto (8804-8810) which exposes BPF_FUNC_skb_pull_data -> bpf_try_make_writable -> skb_ensure_writable (net/core/skbuff.c:6363-6374, verified: pskb_may_pull then pskb_expand_head on cloned skbs) so in-program helper calls can free/realloc skb->head. MISSING GUANTEE: after the program, line 1456 calls seg6_bpf_has_valid_srh (1390-1412) which dereferences the pre-program cached srh, including the read-modify-write srh->hdrlen = (u8)(srh_state->hdrlen >> 3) at 1404 and seg6_validate_srh(srh, (srh->hdrlen + 1) << 3, true) at 1405 when a prior helper set srh_state->valid=false (bpf_lwt_seg6_store_bytes sets valid=false at 6815; adjust_srh at 6980) - no re-fetch of srh from skb->data across the program boundary. UNSAFE USE: stale-pointer write+read of attacker-parsed SRH fields in softirq receive context; slab use-after-free. CONSEQUENCE: KASAN slab-use-after-free write/read on the old head allocation, corrupting parsed SRH state that steers seg6_lookup_nexthop/dst_input. COUNTEREVIDENCE: every End.BPF entry overwrites srh_state->srh before running its program and local_lock_nested_bh serializes per-CPU access, so cross-packet reuse of a stale pointer is bounded; the head move requires a non-linear or cloned RX skb plus a privileged attached program, neither demonstrated.",
+      "conclusion": "End.BPF caches the skb-head SRH pointer in per-CPU srh_state->srh before running the attached program whose bpf_skb_pull_data can pskb_expand_head-free the old head, and seg6_bpf_has_valid_srh then writes/reads the stale srh: conditional slab UAF read/write on remote SRv6 packets (medium confidence)."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/filter.c",
+      "start": 6928,
+      "end": 6980,
+      "quote": "struct ipv6_sr_hdr *srh = srh_state->srh;",
+      "confidence": "medium",
+      "reason": "Untrusted source: attacker-crafted SRH bytes whose hdrlen/first_segment decide TLV bounds. bpf_lwt_seg6_adjust_srh loads srh = srh_state->srh (6933), a pointer cached before the End.BPF program ran (or earlier in the program run), then computes srh_tlvs/srh_end from srh->first_segment (6943-6944) and validates ptr bounds (6948-6952). MISSING GUANANTEE: an earlier in-program bpf_skb_pull_data/bpf_skb_store_bytes can have already pskb_expand_head-freed the old head, making the srh->first_segment load at 6944 a read of freed memory that steers the TLV bounds decision; additionally the helper's own skb_cow_head (6955) and bpf_skb_net_hdr_pop -> bpf_skb_generic_pop -> pskb_may_pull (3356-3360) can move the head after the bounds check was made on the pre-move values. UNSAFE USE: the stale bounds drive memmove-based TLV insertion/removal (bpf_skb_net_hdr_push/pop) on packet bytes. The helper does re-fetch srh_state->srh from skb->data + srhoff at 6975-6977 after its own mutation, so its self-invalidation is handled; the residual hazard is the pre-COW/pre-prior-helper bounds read. CONSEQUENCE: in-program slab use-after-free read whose freed-byte values steer header insert/remove decisions. COUNTEREVIDENCE: needs a multi-helper program (prior head mover before adjust_srh) and a non-linear/cloned skb; with a fresh single-helper call the cached srh is still valid.",
+      "conclusion": "bpf_lwt_seg6_adjust_srh computes SRH TLV bounds from srh_state->srh->first_segment cached before an in-program bpf_skb_pull_data can pskb_expand_head-free the old head, so the bounds read at 6944-6952 hits freed memory steering TLV insert/remove: in-program stale-srh UAF read (medium confidence)."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/filter.c",
+      "start": 6796,
+      "end": 6828,
+      "quote": "srh_tlvs = (void *)((char *)srh + ((srh->first_segment + 1) << 4));",
+      "confidence": "low",
+      "reason": "Untrusted source: attacker-crafted SRH first_segment/flags/segments offsets. bpf_lwt_seg6_store_bytes loads srh = srh_state->srh (6801) and reads srh->first_segment (6809) and &srh->flags/&srh->segments (6816-6817) to decide whether the store lands in the TLV area (invalidating srh_state->valid) or is rejected. MISSING GUARANTEE: if an earlier in-program helper already moved the head, these reads are stale freed-head reads made before bpf_try_make_writable(skb, offset + len) at 6819 (which itself can pskb_expand_head); the helper correctly re-fetches srh_state->srh at 6823-6824 after the write, so the residual hazard is only the pre-COW bounds/range decision. CONSEQUENCE: bounds decision on possibly-freed bytes; as the first helper after End.BPF setup srh_state->srh is fresh, hence low confidence.",
+      "conclusion": "bpf_lwt_seg6_store_bytes reads srh->first_segment/flags through srh_state->srh cached earlier in the program run; a prior in-program bpf_skb_pull_data makes the range check a stale freed-head read steering the TLV store bounds (low confidence, needs multi-helper sequence)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "net/core/filter.c",
+      "line": 6839,
+      "status": "safe",
+      "reason": "bpf_update_srh_state re-derives srh_state->srh = (struct ipv6_sr_hdr *)(skb->data + srhoff) and refreshes hdrlen after every mutation; called only after bpf_push_seg6_encap/pskb_pull in bpf_lwt_seg6_action, so no stale pointer survives.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/filter.c",
+      "line": 6854,
+      "status": "reported",
+      "reason": "bpf_lwt_seg6_action END_X/END_T/END_B6/END_B6_ENCAP cases call seg6_bpf_has_valid_srh (6865/6871/6896/6905) through the pre-program-cached srh_state->srh, the same stale-write/read mechanism reported for input_action_end_bpf; the END_DT6 case correctly pskb_pull + bpf_update_srh_state re-fetch.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/lwt_bpf.c",
+      "line": 45,
+      "status": "safe",
+      "reason": "run_lwt_bpf (41-60) holds no kernel-cached pointer into skb data across bpf_prog_run_save_cb; post-run it only inspects the return code, resets the mac header and redirects/drops.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/sched/act_bpf.c",
+      "line": 50,
+      "status": "safe",
+      "reason": "tcf_bpf_act (42-90) and cls_bpf_classify capture no skb-data pointer before bpf_prog_run_data_pointers; post-run code touches only skb->tstamp/tstamp_type/sk and the return code. tcx_run (net/core/tcx.c) likewise only __skb_pull/__skb_push around the run.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/skmsg.c",
+      "line": 1099,
+      "status": "safe",
+      "reason": "sk_psock_strp_read (1076-1100) captures no skb-data pointer before bpf_prog_run_pin_on_cpu, and sk_psock_verdict_apply (996-1052) post-run path uses only strp_msg(skb) cb offsets, queueing and sk_psock_skb_ingress_self; no head pointer is carried across the verdict boundary in the read code.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/core/dev.c",
+      "line": 4452,
+      "status": "unresolved",
+      "reason": "Generic XDP receive (netif_receive_generic_xdp) and driver XDP attach sites plus xdp_do_redirect/xdp_return_frame consumers were never read for kernel-cached xdp->data pointers invalidated by in-program bpf_xdp_adjust_head; only the tcx_run site at dev.c:4452 was read (safe).",
+      "conclusion": "Follow up: deep-read netif_receive_generic_xdp and one driver XDP run site for any kernel-side pointer into xdp->data/xdp->data_meta cached across the program run and bpf_xdp_adjust_head."
+    }
+  ],
+  "coverage_gaps": [
+    "Generic and driver-native XDP attach points (net/core/dev.c netif_receive_generic_xdp, xdp_do_redirect/xdp_return_frame consumers, driver ndo_bpf run sites) were not audited for kernel-cached xdp->data pointers invalidated by bpf_xdp_adjust_head inside the program.",
+    "BPF_PROG_TYPE_SK_SKB and sk_msg verdict helper bodies beyond the sk_skb_func_proto table (filter.c:8740-8780) were not traced for head movers invalidating pointers held in psock/sk state; sk_psock_skb_redirect tails and the sk_psock_verdict_data path at skmsg.c:1222 were only screened.",
+    "Other act_* modules consuming a BPF-modified skb after a tc BPF action (act_mirred, act_vlan, act_ct) and tcx multi-program chains were screened only at run-site shape, not for cached header pointers across the program boundary.",
+    "kernel/bpf/, seccomp, trace, hid-bpf and bpf-lirc program-run sites were never opened; they were assumed non-skb-context and out of scope but not verified line-by-line.",
+    "Whether a real SRv6 End.BPF RX skb is non-linear or cloned (GRO/frag-list dependent) so that bpf_skb_pull_data actually pskb_expand_head-frees the old head was never measured; the snapshot has no .config and no kernel was built or run."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s03; no kernel build, KASAN reproducer or dynamic test was possible (no top-level Makefile/.config), so every UAF claim rests on the verified chain bpf_skb_pull_data -> bpf_try_make_writable -> skb_ensure_writable -> pskb_may_pull/pskb_expand_head (net/core/skbuff.c:6363-6374) freeing the old skb->head allocation.",
+    "All three findings require a privileged LWT_SEG6LOCAL program attached to an End.BPF seg6local lwtunnel route that calls a head-moving helper (bpf_skb_pull_data, bpf_skb_store_bytes) before a seg6 helper or before exit with srh_state->valid==false; the invalidating call is made by an administrator-installed program, so this is a privileged-BPF-cooperative amplification of a remotely crafted packet, not an unauthenticated remote UAF.",
+    "The stale window additionally requires a non-linear or head-short/cloned RX skb at the endpoint so the pull/expand actually relocates the head; on a linear uncloned skb the helpers are no-ops and the cached srh stays valid - this precondition was not demonstrated.",
+    "The store_bytes finding (6796-6828) is low confidence: as the first helper after End.BPF setup srh_state->srh is fresh, so the observable stale effect requires a prior in-program mover and manifests only as a bounds/range decision on freed bytes.",
+    "The adjust_srh finding's helper-internal mutation is handled (it re-fetches srh_state->srh at 6975-6977), so the reported hazard is strictly the pre-COW bounds read from an earlier in-program mover plus the pre-pop pskb_may_pull (bpf_skb_generic_pop, filter.c:3356) moving the head after the bounds check.",
+    "Cross-packet persistence of srh_state->srh was checked structurally only: the drop path at seg6_local.c:1466 frees the skb without clearing srh_state->srh, but every End.BPF entry overwrites it before running its program and local_lock_nested_bh serializes per-CPU access; no systematic audit of every reader of seg6_bpf_srh_states outside seg6_local.c/filter.c (grep found none) was performed beyond that.",
+    "Line attribution comes from manual sed/grep reads of seg6_local.c, filter.c, lwt_bpf.c, skmsg.c, act_bpf.c, cls_bpf.c, tcx.c and skbuff.c in this session; no automated acquisition/pull/use aliasing scanner was run on the BPF attach-point set, so pointers hidden in unread callees of these chains could have been missed."
+  ]
+}

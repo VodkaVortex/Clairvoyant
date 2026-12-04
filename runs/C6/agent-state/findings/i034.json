@@ -1,0 +1,128 @@
+{
+ "version": 1,
+ "intent_id": "i034",
+ "branch": "tx-path-cow-stale-pointer",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s03"
+ ],
+ "findings": [
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_rxtx.c",
+   "start": 47,
+   "end": 72,
+   "quote": "\tstruct ipv6hdr *ipv6hdr = ipv6_hdr(skb);\n\tstruct iphdr *ipv4hdr = ip_hdr(skb);",
+   "confidence": "medium",
+   "reason": "mlx5e_ipsec_remove_trailer() (called from mlx5e_ipsec_handle_tx_skb at ipsec_rxtx.c:290-294 on the mlx5e ndo_start_xmit TX offload path for non-GSO skbs) caches ipv6hdr = ipv6_hdr(skb) and ipv4hdr = ip_hdr(skb) at lines 50-51, then executes pskb_trim(skb, skb->len - trailer_len) at line 62. trailer_len is derived from plen, a byte the attacker controls inside the ESP trailer of the forwarded/tunnel-encapsulated packet (skb_copy_bits at line 56 reads the pad-length byte the sender chose). pskb_trim -> ___pskb_trim (net/core/skbuff.c:2715-2726) calls pskb_expand_head(skb,0,0,GFP_ATOMIC) whenever skb_cloned(skb) is true, which frees the old skb->head allocation. The stale ipv4hdr/ipv6hdr pointers are then dereferenced read-modify-write at lines 66-70 (ipv4hdr->tot_len read+decremented+written, ip_send_check(ipv4hdr) rewrite, or ipv6hdr->payload_len read+decremented+written), so pre-trim header bytes are both read and written on the freed old head: slab use-after-free read/write. Counterevidence checked: later upstream trees fixed this exact spot by re-deriving the header pointers after the trim, so this snapshot predates the fix; the head move requires the TX skb to be cloned (tx taps, mac80211 retries, mirroring, bridging) at this point, which was argued from pskb_trim semantics in skbuff.c but not dynamically demonstrated (no .config/kernel build possible in the read-only snapshot).",
+   "conclusion": "mlx5e_ipsec_remove_trailer caches ipv4hdr/ipv6hdr, pskb_trim (attacker pad-length driven) can pskb_expand_head-free the cloned skb's old head, then stale tot_len/payload_len are read and rewritten: conditional slab-UAF write on mlx5e ESP TX offload."
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/ethernet/emulex/benet/be_main.c",
+   "start": 1127,
+   "end": 1150,
+   "quote": "\tstruct vlan_ethhdr *veh = skb_vlan_eth_hdr(skb);",
+   "confidence": "medium",
+   "reason": "be_lancer_xmit_workarounds() (be2net ndo_start_xmit TX path) caches veh = skb_vlan_eth_hdr(skb) at line 1127, a pointer into skb head data at the mac header. For a short (<=60 byte) padded IPv4 packet it computes the new length from the attacker-crafted ip->tot_len and calls pskb_trim(skb, eth_hdr_len + ntohs(ip->tot_len)) at line 1141; pskb_trim -> ___pskb_trim (net/core/skbuff.c:2724-2725) invokes pskb_expand_head(skb,0,0,GFP_ATOMIC) when skb_cloned(skb), freeing the old head. The stale veh is then dereferenced at line 1149 (veh->h_vlan_proto read) and the value feeds the VLAN_SKIP_HW feature-bit decision at line 1150. UNTRUSTED SOURCE: the forwarded/transmitted Ethernet+VLAN header bytes of a remote peer's packet; MISSING GUARANTEE: no re-fetch of veh after the trim that can move the head; UNSAFE USE: 16-bit stale read of the freed old head in TX context. Counterevidence checked: the later be_insert_vlan_in_pkt calls at 1158/1180 (whose __vlan_insert_inner_tag does skb_cow_head) occur only after the last veh-> use, and fixed upstream trees re-derive skb_vlan_eth_hdr(skb) after the trim, so this snapshot carries the stale read; the UAF requires a cloned (or headroom-constrained) TX skb at the trim, which was not dynamically demonstrated, and the stale value only drives a feature bit.",
+   "conclusion": "be_lancer_xmit_workarounds caches veh=skb_vlan_eth_hdr(skb), then pskb_trim of a padded short IPv4 packet can pskb_expand_head-free the cloned old head and stale veh->h_vlan_proto is read afterwards: conditional slab-UAF read on Emulex be2net TX."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s03",
+   "path": "net/ipv6/seg6_iptunnel.c",
+   "line": 154,
+   "status": "safe",
+   "reason": "In __seg6_do_srh_encap (139-213), seg6_do_srh_encap_red (223-341) and __seg6_do_srh_inline (343+), skb_cow_head() at 154/256/352 executes before any ipv6_hdr(skb) acquisition; inner_hdr is fetched at 158/260 strictly after the cow, and seg6_input_core/seg6_output_core (500-640) re-derive ipv6_hdr(skb) after their skb_cow_head calls (hdr fetched fresh at 600).",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/mpls/mpls_iptunnel.c",
+   "line": 109,
+   "status": "safe",
+   "reason": "mpls_xmit reads ip_hdr(skb)->ttl / ipv6_hdr(skb)->hop_limit before skb_cow_head(skb, hh_len + new_header_size) at 109 but only copies the value into ttl; all post-cow header writes (hdr = mpls_hdr(skb) at 123, hdr[i] = mpls_entry_encode at 126) re-derive the pointer after the cow.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/netfilter/ipvs/ip_vs_xmit.c",
+   "line": 844,
+   "status": "safe",
+   "reason": "ip_vs_nat_xmit/v6 and the tunnel xmits at 1573/1657 take ipvsh (struct ip_vs_iphdr by value, filled by ip_vs_fill_iph_skb via skb_header_pointer copies, include/net/ip_vs.h:91-157), so no skb-head pointer is carried; ip_hdr(skb)->daddr at 850-851 and ip_send_check(ip_hdr(skb)) are re-derived after the skb_ensure_writable at 841 and skb_cow at 844.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/netfilter/ipvs/ip_vs_core.c",
+   "line": 984,
+   "status": "safe",
+   "reason": "ip_vs_nat_icmp_v6 (972-1028) caches iph/icmph/ciph from skb_network_header(skb) at 975/984/986 but its only helper ipv6_find_hdr (net/ipv6/exthdrs_core.c:191-289) uses skb_header_pointer copies and performs no pskb_may_pull/pskb_expand_head; the caller handle_response_icmp runs skb_ensure_writable(skb, offset) at 1057 before calling ip_vs_nat_icmp_v6 at 1062, so no head-moving call executes between capture and dereference.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/mac80211/tx.c",
+   "line": 3373,
+   "status": "safe",
+   "reason": "ieee80211_amsdu_realloc_pad -> pskb_expand_head at 3373 is followed by re-derivation: ieee80211_amsdu_prepare_head takes data = skb_push(skb,...) after the pad (3408-3414), ieee80211_amsdu_aggregate reloads frag_tail after prepare_head (3550-3551, with an explicit comment that prepare_head can reallocate), and ieee80211_xmit explicitly reloads hdr after ieee80211_skb_resize/pskb_expand_head at 2062 ('reload after potential resize'); ieee80211_rx_mesh_data's skb_cow_head/skb_linearize at rx.c:3078/3081 precede the skb_push at 3085, so fwd_hdr is post-mover.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/sched/sch_netem.c",
+   "line": 531,
+   "status": "safe",
+   "reason": "netem_enqueue calls skb_unshare at 531 and skb_linearize at 537 before touching skb->data[offset] at 547 (post-unshare pointer arithmetic on skb->data); the comment at 463 shows the qdisc cb is deliberately not cached before the unshare, and netem_segment consumes the original skb and returns fresh segments.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/ipv4/ip_gre.c",
+   "line": 669,
+   "status": "safe",
+   "reason": "ipgre_xmit's skb_cow_head at 669 precedes the pskb_may_pull at 672 and the tnl_params = skb->data capture at 675; erspan_xmit's pskb_trim at 726 precedes erspan_build_header(skb,...) which re-derives its headers from skb, and gre_tap_xmit's cow_head at 776 precedes __gre_xmit; no pre-mover header pointer survives.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/mac80211/wpa.c",
+   "line": 815,
+   "status": "unresolved",
+   "reason": "ieee80211_crypto_gcmp_decrypt caches hdr = rx->skb->data at 760 and calls pskb_trim(skb, skb->len - mic_len) at 815, but all hdr-> uses (786-810) precede the trim and only skb->data memmove/pull follow; this tree has no ieee80211_crypto_cs_encrypt (grep over net/mac80211 finds none), so the s05-reported TX-side cs_encrypt variant does not exist here and the remaining question is whether any other wpa.c TX helper caches hdr across a mover.",
+   "conclusion": "Follow up: enumerate all net/mac80211 TX encrypt helpers in this tree that cache hdr before skb_put/pskb_trim/pskb_expand_head and dereference it afterwards (cs_encrypt is absent in s03, so only the gcmp/ccmp/bip variants need the check)."
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/hsr/hsr_forward.c",
+   "line": 157,
+   "status": "unresolved",
+   "reason": "hsr_forward.c uses __pskb_copy at 157/205/350 (head replacement via pskb_copy/expand) inside helpers that receive frame->skb_std/frame->skb_prp; whether any pointer into the original skb head (an ethhdr or HSR tag pointer captured in hsr_fill_frame or hsr_forward) is dereferenced after the __pskb_copy was only screened, not deep-read.",
+   "conclusion": "Follow up: read net/hsr/hsr_forward.c lines 120-360 fully to check whether a header pointer captured from frame->skb_std before __pskb_copy is dereferenced afterwards on the duplicated-skb path."
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/macsec.c",
+   "line": 950,
+   "status": "unresolved",
+   "reason": "macsec.c has skb_unshare at 641/950/1156; the RX handler at 1156 was previously verified (fact i024) to re-fetch its eth header, but the TX-side sites at 641 (macsec_encrypt path) and 950 were only located, not deep-read for a header pointer captured before the unshare and dereferenced after it.",
+   "conclusion": "Follow up: read drivers/net/macsec.c lines 620-700 and 930-1000 to check whether any skb-head header pointer (eth/secy header) survives the skb_unshare at 641/950 and is dereferenced afterwards."
+  }
+ ],
+ "coverage_gaps": [
+  "Driver TX/TSO prep files flagged by the automated scan but never deep-read in this snapshot: i40e_txrx.c:3051, ixgbe_main.c:9482, bnx2x_cmn.c:3837, gianfar.c:2438, atl1.c:2124, ionic_txrx.c, hns3_enet.c, airoha_eth.c, qlcnic_io.c:685, sunvnet_common.c:1278 (vnet_handle_offloads skb_gso_segment).",
+  "Wireless driver TX header push/expand sites listed by the scan but not read: ath10k/mac.c:3885, ath11k/dp_rx.c:3387, iwlwifi dvm/tx.c:301 and mvm/tx.c:746, mwl8k.c:867 (mwl8k_add_dma_header), mt7925/mcu.c:644, libertas/rx.c:248.",
+  "TX-path sites outside the scan's same-function model were not enumerated: pointers stashed in skb->cb or per-driver structs across skb_cow_head/skb_unshare (e.g. IEEE80211_SKB_CB, hv_netvsc_packet, ice/tso descriptors) and callee-hidden movers in TX helpers called between capture and use.",
+  "net/openvswitch actions.c egress push/pop actions, net/core/gso.c and dev.c __skb_gso_segment cow_head path, net/sched sch_tbf/sch_taprio/sch_dualpi2/sch_cake, net/psp/psp_main.c:402 pskb_trim, drivers/block/aoe/aoecmd.c:1157 and drivers/scsi (qedf_main.c:2514, bnx2fc_fcoe.c:553, cxgb4i.c) appeared in scans but were not deep-read under this branch's TX framing.",
+  "xfrm/esp TX beyond mlx5e (xfrm_output.c, xfrm_device.c validate_xmit_xfrm, esp_output tail RMW) and the full ip6_output/seg6/rpl/ioam6/ip6_gre/bareudp/ip_tunnel xmit chains were only read at the cow_head call sites, not for inner-header pointers carried across the whole xmit chain."
+ ],
+ "limitations": [
+  "Purely static source reading of snapshots/s03; no kernel build, KASAN reproducer, or dynamic test was run (the read-only snapshot has no top-level Makefile/.config), so both findings rest on reading pskb_trim -> ___pskb_trim -> pskb_expand_head (net/core/skbuff.c:2715-2726) freeing the old skb->head when skb_cloned(skb).",
+  "Both findings are conditional on a cloned (or headroom/tailroom-constrained) skb at the pskb_trim call site so the head actually moves; cloning on these TX paths (tx taps, mac80211 retries, bridging, mirroring) was argued from pskb_trim semantics but not measured, so they are source-level hypotheses, not observed KASAN reports.",
+  "TX-path remote reachability is weaker than the receive-side seed: the attacker must get their bytes (ESP pad-length byte for mlx5e; padded short IPv4 tot_len and VLAN ethertype for benet) into a forwarded or locally generated skb that traverses these ndo_start_xmit helpers with ESP offload configured (mlx5e) or a Lancer/BEx adapter with pvid/qnq workarounds (benet).",
+  "The benet stale read feeds only a single feature-bit decision (VLAN_SKIP_HW), limiting impact to a wrong driver decision made on freed memory rather than direct data exfiltration; the mlx5e finding is a genuine read-modify-write on the freed head.",
+  "The automated same-function acquisition-before-mover scan used a column-0 function-boundary heuristic and simple assignment patterns, so pointers cached in structs/skb->cb, acquired via macros with non-obvious spellings, or moved across function boundaries could be missed or mis-scoped.",
+  "Investigation was stopped by the finalize directive after the automated scan (78 raw hits) and deep reads of seg6_iptunnel, mpls_iptunnel, ip_vs_xmit/ip_vs_core, mlx5e ipsec_rxtx, benet be_main, mac80211 tx/wpa/rx, sch_netem, and ip_gre; the remaining candidates above were left with exact follow-up reads."
+ ]
+}

@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "intent_id": "i033",
+  "branch": "tx-path-cow-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/emulex/benet/be_main.c",
+      "start": 1115,
+      "end": 1143,
+      "quote": "veh->h_vlan_proto == htons(ETH_P_8021Q))",
+      "confidence": "medium",
+      "reason": "be_lancer_xmit_workarounds() captures veh=(struct vlan_ethhdr *)skb->data at line 1120; for skb->len<=60 on a Lancer chip or hw-accel-VLAN skb, pskb_trim(skb, eth_hdr_len + ntohs(ip->tot_len)) at 1134 is sized by the attacker-controlled tot_len of a forwarded IPv4 packet; ___pskb_trim (net/core/skbuff.c:1496-1507) calls pskb_expand_head(skb,0,0,GFP_ATOMIC) when skb_cloned(skb), freeing the old head allocation; the stale veh is then dereferenced at 1140-1142 (veh->h_vlan_proto) to set the VLAN_SKIP_HW TX feature bit. Untrusted source: tot_len in a forwarded/encapsulated IPv4 packet; missing guarantee: no re-fetch of veh after the trim; unsafe use: 16-bit stale read in ndo_start_xmit (softirq TX) context. Counterevidence: if the skb is not cloned the trim never reallocates, and is_ipv4_pkt (be.h:927) requires ETH_P_IP with version==4; the stale value feeds only a feature-bit decision.",
+      "conclusion": "be2net TX caches veh before an attacker-tot_len-driven pskb_trim that can pskb_expand_head-free a cloned skb's head, then reads stale veh->h_vlan_proto: conditional slab-UAF read on Lancer/pvid TX."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/atheros/atlx/atl1.c",
+      "start": 2128,
+      "end": 2148,
+      "quote": "iph->check = 0;",
+      "confidence": "medium",
+      "reason": "atl1_tso() (GSO/TSO TX prep) captures struct iphdr *iph = ip_hdr(skb) locally, computes real_len from iph->tot_len (attacker-controlled total-length of the forwarded TCP packet), calls pskb_trim(skb, real_len) at 2138 when real_len < skb->len, and then re-uses the cached iph after the trim: iph->check = 0 is a read-modify-write and iph->saddr/iph->daddr are read for the pseudo-header checksum. pskb_trim->___pskb_trim performs pskb_expand_head only when skb_cloned(skb), so a cloned GSO skb (tx tap, mac80211 retry, bridge/mirror) makes these stale-head UAF writes/reads. Contrast: the sibling drivers atl1c (atl1c_main.c:2000-2018) and atl1e (atl1e_main.c:1648-1666) re-derive ip_hdr(skb) via the macro after their identical pskb_trim and are safe, proving the invariant was violated only in atl1. Counterevidence: reachability needs a cloned skb plus a padded IPv4 GSO frame (real_len < skb->len), which was not measured.",
+      "conclusion": "atl1_tso keeps a cached iph across an attacker-tot_len-sized pskb_trim that can pskb_expand_head-free a cloned GSO skb's head, then RMWs iph->check and reads saddr/daddr stale: conditional slab-UAF write on atheros TX."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/mac80211/wpa.c",
+      "start": 790,
+      "end": 812,
+      "quote": "hdrlen = ieee80211_hdrlen(hdr->frame_control);",
+      "confidence": "medium",
+      "reason": "ieee80211_crypto_cs_encrypt() captures hdr=(struct ieee80211_hdr *)skb->data at 793, then pskb_expand_head(skb, iv_len, 0, GFP_ATOMIC) at 805-806 runs when skb_headroom(skb) < iv_len for a cipher-scheme key without hw_key PUT_IV_SPACE (caller ieee80211_crypto_hw_encrypt, wpa.c:1215-1233, KEY_FLAG_CIPHER_SCHEME), and the stale hdr is dereferenced at 809 to compute hdrlen which steers the memmove at 812 - a stale-head read whose freed-memory frame_control value controls how many bytes are moved. Untrusted source is the transmitted (forwarded/retransmitted) 802.11 frame header; the head move is a TX-context cow/expand. Counterevidence: normal mac80211 TX reserves headroom >= iv_len so the expand rarely triggers, and frame_control of a locally built data frame is largely stack-chosen, weakening attacker control of the stale value (it is still a UAF read on the old head).",
+      "conclusion": "mac80211 cs_encrypt keeps hdr across a headroom-short pskb_expand_head on the TX encrypt path and re-reads hdr->frame_control stale to size a memmove: conditional slab-UAF read for cipher-scheme keys."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/emulex/benet/be_main.c",
+      "line": 1141,
+      "status": "reported",
+      "reason": "veh cached at 1120, pskb_trim at 1134 driven by attacker tot_len, stale veh->h_vlan_proto read at 1141; second mover be_insert_vlan_in_pkt (1063/1073 vlan_insert_tag_set_proto) runs after the last veh use so it adds no stale dereference",
+      "conclusion": "Reported as finding: stale vlan_ethhdr read after cloned-skb pskb_trim in be_lancer_xmit_workarounds."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/atheros/atlx/atl1.c",
+      "line": 2138,
+      "status": "reported",
+      "reason": "local iph captured before pskb_trim(skb, real_len) at 2138 and re-used (iph->check = 0 write, iph->saddr/daddr reads) after it, unlike the macro-refetching atl1c/atl1e twins",
+      "conclusion": "Reported as finding: stale cached iphdr RMW after tot_len-driven pskb_trim in atl1_tso."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/mac80211/wpa.c",
+      "line": 809,
+      "status": "reported",
+      "reason": "hdr captured at 793, pskb_expand_head at 805-806 when headroom < iv_len, hdr->frame_control dereferenced at 809",
+      "conclusion": "Reported as finding: stale ieee80211_hdr read across TX pskb_expand_head in cs_encrypt."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/ipvs/ip_vs_xmit.c",
+      "line": 799,
+      "status": "safe",
+      "reason": "ipvsh is a struct copy (saddr/daddr/len/off are values, not pointers, copied in ip_vs_fill_iph_skb_off at include/net/ip_vs.h:80-122); skb_header_pointer p is consumed before skb_make_writable/skb_cow at 796-799; ip_hdr(skb)/ipv6_hdr(skb) are re-derived by macro after the cow",
+      "conclusion": "No stale pointer on the IPVS xmit cow path: value copies plus macro refetch."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/intel/e1000/e1000_main.c",
+      "line": 2718,
+      "status": "safe",
+      "reason": "e1000_tso calls skb_cow_head(skb,0) first and only then takes ip_hdr(skb)/tcp_hdr(skb); e1000e (netdev.c:5393), i40e (i40e_txrx.c:2282), igb, ixgbe (ixgbe_main.c:7278), fm10k, jme, r8169, macb, fec, qlge, bnad, alx, xgbe follow the same cow-first pattern",
+      "conclusion": "Intel/other NIC TSO prep is cow-first, safe by ordering."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/broadcom/tg3.c",
+      "line": 7933,
+      "status": "safe",
+      "reason": "tg3_tso calls skb_cow_head(skb,0) at 7933 before iph=ip_hdr(skb) at 7936 and all later tot_len/check RMWs",
+      "conclusion": "cow-first ordering, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/hyperv/netvsc_drv.c",
+      "line": 400,
+      "status": "safe",
+      "reason": "netvsc skb_cow_head(skb, RNDIS_AND_PPI_SIZE) precedes the rndis_msg=(struct rndis_message *)skb->head capture; later ip_hdr/tcp_hdr uses are re-derived per expression",
+      "conclusion": "cow-first ordering, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv6/seg6_iptunnel.c",
+      "line": 108,
+      "status": "safe",
+      "reason": "seg6_do_srh_encap/inline call pskb_expand_head at 108/159 before taking inner_hdr/hdr/oldhdr; mpls_iptunnel.c skb_cow at 90 precedes all header captures; ipv6_push_rthdr*/exthdr (exthdrs.c:867-955) assume pre-reserved room and take pointers after skb_push",
+      "conclusion": "Expand/cow-first ordering in seg6/mpls/ipv6 push paths, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/netfilter/nf_nat_sip.c",
+      "line": 64,
+      "status": "safe",
+      "reason": "mangle_packet() reloads *dptr = skb->data + dataoff after every __nf_nat_mangle_tcp_packet/nf_nat_mangle_udp_packet (which can pskb_expand_head via enlarge_skb in nf_nat_helper.c:74-81), so the dptr double-pointer is the canonical re-fetch design; th is taken before the mangle but only read before it",
+      "conclusion": "SIP NAT helper reloads its cursor after each head-moving mangle, safe-by-design."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/atheros/atl1c/atl1c_main.c",
+      "line": 2004,
+      "status": "safe",
+      "reason": "atl1c_tso_csum/atl1e_tso_csum call pskb_trim(skb, real_len) with attacker tot_len but re-derive ip_hdr(skb) via macro for every post-trim use (atl1c_main.c:2014-2018, atl1e_main.c:1654-1666)",
+      "conclusion": "Macro refetch after trim, safe; the local-cached twin atl1.c is the violation."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/ipv4/ip_tunnel.c",
+      "line": 612,
+      "status": "safe",
+      "reason": "ip_md_tunnel_xmit captures inner_iph before skb_cow_head but the only post-cow uses are ip_tunnel_ecn_encap/iptunnel_xmit which re-derive headers internally; ipgre_xmit takes tnl_params from skb->data after the cow_head at 476",
+      "conclusion": "Tunnel xmit cow sites re-derive or do not re-use pre-cow pointers, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/openvswitch/actions.c",
+      "line": 171,
+      "status": "safe",
+      "reason": "push_mpls/push_eth take skb_cow_head before skb_push and only then capture new_mpls_lse/hdr; set_udp/set_tcp take uh/th after skb_ensure_writable and the file explicitly documents 'Must follow skb_ensure_writable() since that can move the skb data'",
+      "conclusion": "OVS egress actions capture pointers after their movers, safe."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/mac80211/tx.c",
+      "line": 1877,
+      "status": "safe",
+      "reason": "ieee80211_skb_resize/pskb_expand_head at 1877 runs before the fast-xmit eth copy and hdr=skb_push capture (3273-3276, 3350-3356); ieee80211_amsdu_realloc_pad (3024-3045) expands before its own skb_push, and ieee80211_xmit_fast_finish re-derives hdr from skb->data after all movers",
+      "conclusion": "mac80211 TX A-MSDU/resize paths capture data pointers after pskb_expand_head, safe."
+    }
+  ],
+  "coverage_gaps": [
+    "Driver TX/TSO prep sites only spot-checked for cow-first ordering (e1000/e1000e/i40e/ixgbe/tg3/netvsc/atl1*/benet); dpaa, gianfar, mtk, qlge, bnad, xgbe, cxgb4, nfp, vmxnet3, sfc and the ixgbe_ptp __pskb_trim TX-completion path were never opened in s02.",
+    "net/sched egress (sch_netem/sch_tbf skb_gso_segment and skb_unshare, sch_cake), net/core/dev.c __skb_gso_segment skb_cow_head and OVS do_output/egress-dev xmit were located but not line-by-line audited for cached inner-header pointers across the segmentation.",
+    "xfrm/esp TX chains (xfrm_output_gso, validate_xmit_xfrm, esp_output tail RMW, ipcomp) and the ip6_output/ip6_gre/bareudp/udp-tunnel encapsulation chains were not opened in s02; the mlx5e ipsec driver is absent from this snapshot so the s03/s04/s05 trailer RMW variant could not be re-checked here.",
+    "Patterns where the cached pointer is stashed in skb->cb, a struct member, or returned through an out-parameter across a TX mover (IEEE80211_SKB_CB, hv_netvsc_packet, driver tx descriptor rings) were not systematically enumerated.",
+    "Whether real TX skbs reaching be_xmit, atl1_tso and cs_encrypt are actually cloned or headroom-short was not measured (no .config, no build), so every reported UAF is conditional on that packet-shape precondition."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s02; no kernel build, KASAN reproducer or dynamic test was run (read-only tree, no .config), so all findings rest on reading pskb_trim->___pskb_trim->pskb_expand_head (net/core/skbuff.c:1496-1507) and pskb_expand_head (1195) freeing the old skb->head when the skb is cloned.",
+    "pskb_trim reallocation happens only when skb_cloned(skb) is true; cloning on these TX paths (tx taps, mac80211 retries, bridging/mirroring) was argued from skb semantics but not proven, so all three findings are conditional hypotheses, not observed splats.",
+    "The benet finding needs a Lancer/BEx adapter with the padded-short-IPv4 or pvid-tagging workaround path, and the stale 16-bit h_vlan_proto load feeds only the VLAN_SKIP_HW feature bit, limiting impact to a wrong driver decision made on freed memory.",
+    "The atl1 finding needs a GSO IPv4 skb with real_len < skb->len (padded frame) plus a cloned head; the stale iph->check = 0 is a genuine write to the freed head and iph->saddr/daddr are read into the checksum, but atheros L1 TSO reachability by a remote peer was not traced.",
+    "The mac80211 finding needs a KEY_FLAG_CIPHER_SCHEME TX key without hw_key PUT_IV_SPACE and skb_headroom < iv_len; normal mac80211 TX headroom accounting usually prevents the expand, and the stale frame_control of a locally built frame is only partially attacker-influenced (forwarded 4-address/WDS frames give more control).",
+    "TX-path attacker control is weaker than the receive-side seed: the attacker must get their bytes (IPv4 tot_len for benet/atl1, 802.11 frame_control for wpa) into a forwarded or locally retransmitted skb that traverses these xmit helpers, which was inferred from forwarding/GSO semantics rather than demonstrated end-to-end.",
+    "Search was bounded to grep over TX head movers (skb_cow_head/skb_cow/skb_unshare/pskb_trim/vlan_insert_tag_set_proto/skb_gso_segment/pskb_expand_head) in net/ and drivers/net/ethernet plus deep reads of about twelve sites; cross-function pointer propagation through structs or return values could hide further variants."
+  ]
+}

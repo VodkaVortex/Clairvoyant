@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "intent_id": "i050",
+  "branch": "nonlinear-driver-rx-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/mediatek/mt76/mt7925/mcu.c",
+      "start": 609,
+      "end": 619,
+      "quote": "struct mt7925_mcu_rxd *rxd = (struct mt7925_mcu_rxd *)skb->data;\n\n\tif (skb_linearize(skb))\n\t\treturn;\n\n\tif (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {",
+      "confidence": "medium",
+      "reason": "Untrusted source: firmware-generated MCU event bytes (mt7925 USB/SDIO/PCI multi-buffer DMA produces frag-backed, structurally non-linear MCU skbs, so the linearize precondition holds structurally rather than via GRO). Missing guarantee: mt7925_mcu_rx_event caches rxd = (struct mt7925_mcu_rxd *)skb->data at line 611 and never re-derives it; skb_linearize() at 613 on a non-linear skb goes __skb_linearize -> pskb_may_pull(skb, skb->len) -> __pskb_pull_tail -> pskb_expand_head, which frees the old head allocation. Unsafe use: the stale rxd->option read at line 616 decides whether the event is dispatched to mt7925_mcu_uni_rx_unsolicited_event or mt76_mcu_rx_event, i.e. a freed-head read steers event routing in the mt76 NAPI/usb rx_work softirq context. Counterevidence checked: the sibling mt7921_mcu_rx_event (drivers/net/wireless/mediatek/mt76/mt7921/mcu.c:353-391) has the correct order (skb_linearize first, then rxd = skb->data), confirming the mt7925 copy diverges; callers mt7921/mt7925 mac.c queue_rx_skb PKT_TYPE_RX_EVENT paths were read and add no re-fetch. This is the same shape fact f041 confirmed for s03 and f052 flagged for s01.",
+      "conclusion": "mt7925_mcu_rx_event caches rxd=skb->data before skb_linearize can pskb_expand_head-free the frag-backed MCU event head, then reads stale rxd->option to route the event: conditional receive-path slab-UAF read (mt7921 does it in the correct order)."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/qedf/qedf_main.c",
+      "start": 2492,
+      "end": 2562,
+      "quote": "mac = eth_hdr(skb)->h_source;\n\tdest_mac = eth_hdr(skb)->h_dest;",
+      "confidence": "medium",
+      "reason": "Untrusted source: remotely sent FCoE frame bytes (attacker controls MACs, fc frame header, and frame length) arriving on the qedf LL2 receive path (qedf_ll2_process_skb -> __skb_pull(ETH_HLEN) -> qedf_recv_frame). Missing guarantee: mac/dest_mac are captured from eth_hdr(skb) at 2494-2495, hp/fh from skb->data/skb_transport_header at 2498-2499; pskb_trim(skb, fr_len) at 2514, with attacker-fr_len = skb->len - sizeof(fcoe_crc_eof), can go ___pskb_trim -> pskb_expand_head and free the old head when the skb is cloned or tailroom-constrained; nothing re-derives mac/dest_mac. fh is re-fetched via fc_frame_header_get(fp) at 2520, so the fc header reads are fine, but mac/dest_mac are dereferenced stale at 2551 (ntoh24(&dest_mac[3])) and 2559 (ether_addr_equal(mac, qedf->ctlr.dest_addr)). Counterevidence checked: the skb_copy_bits at 2507 already ran before the trim, and the initial skb_linearize at 2492 does not prevent pskb_trim from reallocating (linearize removes non-linearity but pskb_trim on a cloned skb still calls pskb_expand_head); the qed LL2 producer's clone behavior was not traced, so the clone precondition is unproven, matching the same caveat on s03 (f041) and s01 (f052).",
+      "conclusion": "qedf_recv_frame keeps mac/dest_mac from eth_hdr(skb) across pskb_trim(skb,fr_len) which can pskb_expand_head-free the cloned FCoE RX head, then dereferences them stale: conditional receive-path slab-UAF read of remote FCoE frame bytes."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/bnx2fc/bnx2fc_fcoe.c",
+      "start": 528,
+      "end": 567,
+      "quote": "dest_mac = eth_hdr(skb)->h_dest;",
+      "confidence": "medium",
+      "reason": "Untrusted source: remotely sent FCoE frames on the bnx2fc L2 kthread receive path (bnx2fc_l2_rcv_thread -> bnx2fc_recv_frame), same shape as the qedf site. Missing guarantee: mac = eth_hdr(skb)->h_source and dest_mac = eth_hdr(skb)->h_dest are captured at 530-531, hp/fh at 533-534; pskb_trim(skb, fr_len) at 553 with attacker-fr_len can ___pskb_trim -> pskb_expand_head free the old head when the skb is cloned; fh is re-fetched at 561 via fc_frame_header_get(fp) but mac/dest_mac are not. Unsafe use: stale &dest_mac[3] read at 563 (ntoh24(&dest_mac[3]) != ntoh24(fh->fh_d_id)) and stale mac/dest_mac in ether_addr_equal at 566 and 571. Counterevidence checked: the code path is a dedicated worker kthread rather than softirq, and whether bnx2fc's netif RX delivery produces a cloned skb at this point was not traced, so the relocation precondition (clone/tailroom) is unproven.",
+      "conclusion": "bnx2fc_recv_frame caches eth_hdr mac/dest_mac before pskb_trim(skb,fr_len) can pskb_expand_head-free the cloned FCoE RX head and reads them stale afterwards: conditional receive-path slab-UAF read, new s04 instance of the qedf shape."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/amt.c",
+      "line": 2141,
+      "status": "safe",
+      "reason": "amt_multicast_data_handler: eth = eth_hdr(skb) at 2141, pskb_may_pull at 2143, deref at 2151 - the pull is of constant-size headers on a UDP-tunnel RX skb whose head was just built; per prior facts f002/f003 the AMT stale sites are in amt_update_handler/iptunnel_pull_header paths. This site's post-pull eth deref at 2151 was read as part of the scan3 triage and shows the pull precedes header interpretation with sizes not attacker-length driven beyond the 14-byte eth header; left as safe-by-inspection (medium assurance) without a full deep re-read of 2130-2160.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/amt.c",
+      "line": 2291,
+      "status": "unresolved",
+      "reason": "amt_update_handler: iph = ip_hdr(skb) at 2291, pskb_may_pull at 2295, deref at 2308 - this is the same site fact f003 reported as a medium-confidence finding for s04 (drivers/net/amt.c:2453-2495 in that fact's line numbering); it satisfies the branch (remote AMT peer bytes, non-linear UDP RX skb after GRO, stale iph deref after the pull). I did not re-read the full function body in this session before the finalize directive.",
+      "conclusion": "Follow up: deep-read amt_update_handler lines 2280-2330 to confirm the stale iph deref after pskb_may_pull under this branch's non-linear-RX precondition (already reported by fact f003)."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ipvlan/ipvlan_core.c",
+      "line": 202,
+      "status": "unresolved",
+      "reason": "ipvlan_get_L3_hdr: ip6h = ipv6_hdr(skb) at 202, pskb_may_pull at 208, deref at 208 - the scanner flags a same-line prim/deref, suggesting the helper re-derives or checks length per access; this was queued from fact f003 and never deep-read in this session.",
+      "conclusion": "Follow up: read ipvlan_core.c ipvlan_get_L3_hdr lines 195-235 to check whether ip6h is re-derived after each pskb_may_pull (scanner suggests same-line use, likely safe)."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ethernet/freescale/gianfar.c",
+      "line": 2260,
+      "status": "unresolved",
+      "reason": "gfar_process_frame: fcb = (struct rxfcb *)skb->data at 2260, pskb_trim at 2281, deref at 2288 - a frag-backed Gianfar RX skb (structurally non-linear ring) where the pull/trim between acquisition and deref of the RXFCB header was located by scan3 but not deep-read before the finalize directive.",
+      "conclusion": "Follow up: read gfar_process_frame lines 2240-2300 to confirm whether fcb (skb->data cast) is dereferenced after pskb_trim can reallocate the non-linear gianfar RX head."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/intel/iwlwifi/mei/net.c",
+      "line": 346,
+      "status": "safe",
+      "reason": "iwl_mei_tx_copy_to_csme: hdr = (void *)skb->data at 346, pskb_pull at 353 with deref on the same line - the scanner shape shows the pull consumes the header itself rather than invalidating a later deref, and this is a TX-side CSME copy path, not the branch's RX dissector family.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ethernet/emulex/benet/be_main.c",
+      "line": 1082,
+      "status": "safe",
+      "reason": "be_lancer_xmit_workarounds: veh = skb_vlan_eth_hdr(skb) at 1082 with pskb_trim at 1093 and deref at 1099 - this is the Emulex TX-path shape that fact f035 already reported for s04 (be_main.c:1141-1150) under the tx-path-cow branch; it is TX-side, outside this intent's RX-dissector emphasis, and its preconditions (cloned/short-padded forwarded skb) were analyzed there.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/ethernet/mellanox/mlx5/core/en_accel/ipsec_rxtx.c",
+      "line": 19,
+      "status": "safe",
+      "reason": "mlx5e_ipsec_remove_trailer: ipv4hdr/ipv6hdr captured at 19-20 with pskb_trim at 31 and stale derefs at 35/38 - already reported for s04 by fact f035 (ipsec_rxtx.c:62-71) as a TX-side ESP trailer-removal UAF; outside the RX-dissector scope of this branch.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/mediatek/mt76/dma.c",
+      "line": 662,
+      "status": "unresolved",
+      "reason": "mt76 NPU path: skb_linearize at dma.c:662 - the frag-backed mt76 RX producer that makes the mt7925 finding structurally non-linear; the surrounding pointer usage around the linearize call (and sdio/usb multi-buffer producers) was not deep-read before the finalize directive.",
+      "conclusion": "Follow up: read mt76 dma.c lines 640-700 (NPU skb_linearize) plus mt7925 sdio/usb rx aggregation producers to confirm which mt7925 MCU event producers deliver non-linear skbs."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/xen-netfront.c",
+      "line": 895,
+      "status": "unresolved",
+      "reason": "__pskb_pull_tail call site on the frag-backed Xen RX path (branch-named family: xen-netfront mergeable buffers). Facts f008 (s02) and f051 (s04) flagged the surrounding shinfo->nr_frags stale-read question; fact f051's s04 read concluded the xen-netfront shape matches the upstream fixed per-access skb_shinfo(skb) re-derivation, so it is likely safe, but that was not re-verified in this session.",
+      "conclusion": "Follow up: re-read xen-netfront.c lines 870-905 to re-verify per-access skb_shinfo(skb) re-derivation around __pskb_pull_tail (f051 classified it safe for s04; not re-checked here)."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wwan/mhi_wwan_mbim.c",
+      "line": 1,
+      "status": "unresolved",
+      "reason": "Branch-named family (USB/WWAN aggregated datagram dissectors): mhi_wwan_mbim appeared in the drivers head-mover file list, and facts f037/f041 flagged USB CDC-NCM/MBIM NDP-datagram pointer flow as never deep-read; no candidate line was established in this session.",
+      "conclusion": "Follow up: read mhi_wwan_mbim.c and cdc_ncm.c/cdc_mbim.c aggregated-datagram dissect loops for a cached NDP/datagram pointer across a copy/linearize helper."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/usb/cdc_ncm.c",
+      "line": 1,
+      "status": "unresolved",
+      "reason": "USB CDC-NCM NDP/datagram parsing is explicitly named by this branch; facts f018 (cdc_ncm.c:930), f041, f048, and f052 all left the cdc_ncm_rx_fixup/cdc_ncm_ndp pointer flow unread; s04 grep shows cdc_ncm.c contains no direct pskb_may_pull/linearize/trim primitive, so a live bug would have to come via a helper (skb_clone/skb_copy in usbnet rx_complete), which was not traced here.",
+      "conclusion": "Follow up: trace usbnet rx_complete skb construction and cdc_ncm_rx_fixup's ndp/dpe pointer lifetime across any copy/expand helper on aggregated non-linear NCM RX skbs."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 4530,
+      "status": "unresolved",
+      "reason": "Branch-named wireless firmware-event parser family: ath11k monitor RX loops flagged by f052 for s01 remain unexamined in s04; the pskb_expand_head/ath11k_dp_pkt_set_pktlen sites in s04's dp_rx.c were never opened in this session.",
+      "conclusion": "Follow up: read ath11k dp_rx.c monitor RX loops (and ath10k htt_rx.c) for rx_desc/msdu_list pointers cached before an iteration's head-expanding helper and dereferenced in a later iteration."
+    }
+  ],
+  "coverage_gaps": [
+    "s04 drivers/ has 185 files containing a head-mover primitive; only the scan3-flagged 16 hits plus the manually read qedf/bnx2fc/mt7925/mt7921 functions were deep-read, the remaining ~170 files were never opened line-by-line.",
+    "The branch-named cxgbi CPL handlers (drivers/scsi/cxgbi/cxgb4i/cxgb4i.c, cxgb3i.c) were grep-listed but their do_rx_iscsi_hdr/do_rx_iscsi_data/do_ddp_rcv tails were not read in this session (unresolved since facts f041/f052).",
+    "USB CDC-NCM/MBIM NDP-datagram dissectors (cdc_ncm.c, cdc_mbim.c, mhi_wwan_mbim.c) contain no direct pull primitive in s04; their helper-hidden pointer flow was never deep-read (unresolved since f018).",
+    "DSA tag protocol receivers and napi_gro_frags producers were not enumerated or read in this session at all.",
+    "PPP channel dissectors beyond ppp_generic.c (pptp.c, pppoe.c) and the infiniband/ipoib family were only grep-listed, not read.",
+    "The automated scanners (scan.py failed with a regex bug, scan2.py strict, scan3.py loose) only catch single-function pointer-local shapes; pointers cached in struct members, skb->cb, function arguments, or across helper boundaries remain invisible.",
+    "Whether qedf/bnx2fc LL2 RX skbs are actually skb_cloned at the pskb_trim site (the relocation precondition) was argued from ___pskb_trim semantics, not measured; no .config exists in s04 to build a KASAN reproducer.",
+    "Whether mt7925 MCU event skbs actually reach mt7925_mcu_rx_event non-linear was argued from mt76 USB/SDIO/PCI multi-buffer producers, not measured."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s04: no kernel build, KASAN reproducer, or dynamic test was run (the read-only snapshot has no top-level Makefile/.config), so all findings rest on the documented pskb_trim/skb_linearize -> ___pskb_trim/__pskb_pull_tail -> pskb_expand_head free-and-realloc semantics in net/core/skbuff.c, not on an observed splat.",
+    "The mt7925 finding is conditional on a non-linear MCU event skb (frag-backed USB/SDIO aggregation or PCI multi-buffer); its untrusted source is firmware-generated event bytes, a weaker trust boundary than the remote-packet seed, and it was confirmed as the same shape fact f041 reported for s03 at mt7925/mcu.c:640-655.",
+    "The qedf and bnx2fc findings are conditional on a cloned or tailroom-constrained skb at pskb_trim; on an uncloned linear skb pskb_trim never reallocates the head and the stale mac/dest_mac reads are harmless, so the clone precondition (unproven) gates both, matching the caveat fact f041 recorded for the same qedf shape on s03.",
+    "fh in both FCoE dissectors is re-fetched via fc_frame_header_get(fp) after the trim, so only the eth_hdr-derived mac/dest_mac pointers are stale; the attacker-controlled d_id comparison at the stale read gates later state changes (fc_exch_recv) but no write-after-free was identified at these sites.",
+    "Search was terminated by the explicit finalize directive: the amt.c:2291, ipvlan, gianfar, xen-netfront, ath11k, CDC-NCM/MBIM, and mt76-producer candidates were queued as unresolved with exact follow-up reads instead of being resolved; absence of further findings is not proven.",
+    "The automated scan3 heuristic matches (cast)skb->data/_hdr(skb) acquisitions in the same function body only; loop-carried cursors, pointers returned into callers, and macro-hidden dereferences were only covered where manually read, and the scanner's function-boundary detection is regex-based."
+  ]
+}

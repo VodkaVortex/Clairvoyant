@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "intent_id": "i062",
+  "branch": "indirect-dispatch-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 113,
+      "end": 212,
+      "quote": "const unsigned char *nh = skb_network_header(skb);",
+      "confidence": "medium",
+      "reason": "Untrusted source: attacker-crafted IPv6 hop-by-hop/destination option TLV bytes (type nh[off], length nh[off+1]) parsed on the receive path from ipv6_parse_hopopts (exthdrs.c:1050) and ipv6_destopt_rcv (exthdrs.c:322). ip6_parse_tlv caches nh = skb_network_header(skb) at line 118 and never re-derives it; the option handler is selected at runtime from the attacker option-type byte (switch at 171-205) and the dispatched ipv6_dest_hao (dispatch at 199) executes pskb_expand_head(skb, 0, 0, GFP_ATOMIC) at line 267 when skb_cloned(skb), freeing/relocating the old head - the handler re-derives only its own local hao/ipv6h pointers ('update all variable using below by copied skbuff'). After the handler returns true, the loop reuses the stale pre-dispatch nh at lines 135/145/149 and the loop-carried off/len at 212, so the next TLV type/length reads hit the freed old head: receive-path slab use-after-free read. Counterevidence checked: the mover is gated on skb_cloned (linear uncloned RX skbs are untouched); the other dispatched handlers (ipv6_hop_ra, ipv6_hop_calipso -> calipso_validate, ipv6_hop_ioam -> ioam6_fill_trace_data) contain no head-moving call; ip6_parse_tlv's own body has no pull of its own. Note: in this tree the TLV handlers are dispatched by a data-driven switch of direct calls (the historical tlvtype_proc[] table is gone), so static caller-to-callee edges exist, but the selection is still runtime-controlled by the untrusted option type byte.",
+      "conclusion": "ip6_parse_tlv caches nh into the skb head and the dispatched ipv6_dest_hao handler pskb_expand_head()s a cloned RX skb, so the loop-carried nh[off] TLV reads hit the freed old head: slab-UAF read on attacker IPv6 destination options."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "start": 962,
+      "end": 996,
+      "quote": "if (pskb_trim_rcsum(skb, pkt_len + sizeof(struct ipv6hdr)))",
+      "confidence": "medium",
+      "reason": "Second mover under the same cached cursor: ipv6_hop_jumbo is dispatched from ip6_parse_tlv's loop (case at 181-183) and trims the skb to the attacker-declared jumbo pkt_len. pskb_trim_rcsum (include/linux/skbuff.h:3849-3854) falls through to pskb_trim_rcsum_slow -> ___pskb_trim (net/core/skbuff.c:2515-2518) which calls pskb_expand_head(skb, 0, 0, GFP_ATOMIC) when skb_cloned(skb), freeing the old head. ipv6_hop_jumbo's own local nh (line 964) is not used after the trim, but the caller ip6_parse_tlv's pre-dispatch cursor nh (line 118) IS reused at 135/145/212 after the handler returns true, so a cloned jumbogram option skb makes those TLV reads stale-head use-after-free reads. Precondition: pkt_len <= skb->len - sizeof(ipv6hdr) so execution reaches the trim, pkt_len + 40 < skb->len so the trim is non-trivial, and the RX skb cloned (tap/bridge clone) so the head is actually reallocated. Counterevidence checked: the inline fast path is a no-op when len >= skb->len; when not cloned, ___pskb_trim only drops frags/frag_list without moving the head; ipv6_hop_jumbo re-checks nh[optoff+1] and ipv6_hdr(skb)->payload_len before the trim, all pre-mover reads.",
+      "conclusion": "ipv6_hop_jumbo's dispatched pskb_trim_rcsum can pskb_expand_head a cloned skb and free the head while caller ip6_parse_tlv keeps reading its pre-dispatch nh cursor: RX slab-UAF read via the jumbogram TLV."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 199,
+      "status": "reported",
+      "reason": "ipv6_dest_hao dispatched under ip6_parse_tlv's cached nh; its pskb_expand_head at 267 re-derives only its local hao/ipv6h pointers while the caller loop keeps the stale nh.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/exthdrs.c",
+      "line": 182,
+      "status": "reported",
+      "reason": "ipv6_hop_jumbo dispatched under the same cached nh; its pskb_trim_rcsum at 992 reaches pskb_expand_head on a cloned skb and the caller loop reuses nh afterwards.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/udp.c",
+      "line": 2113,
+      "status": "safe",
+      "reason": "udp_queue_rcv_one_skb's encap_rcv indirect dispatch (ret = encap_rcv(sk, skb), line 2113) caches only the encap_rcv function pointer and sock statistics; no pointer into skb head data is held across the indirect call in the read range 2074-2120.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/seg6_local.c",
+      "line": 1604,
+      "status": "safe",
+      "reason": "seg6_local_input_core dispatches desc->input(skb, slwt) (true function-pointer table dispatch from seg6_action_table) but caches only the lwtstate pointers and the value len = skb->len; the post-dispatch seg6_local_update_counters(slwt, len, rc) reuses only values, not skb-data pointers.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/seg6_local.c",
+      "line": 645,
+      "status": "safe",
+      "reason": "seg6_pop_srh explicitly re-derives srh after skb_ensure_writable (comment 'skb_ensure_writable() may change skb pointers; evaluate srh again'); the invariant the branch demands is upheld here, and the dx2/dx4/dx6 action bodies derive eth/iph after their pskb_may_pull.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/gtp.c",
+      "line": 608,
+      "status": "safe",
+      "reason": "gtp1u_udp_encap_recv re-derives gtp1 = (struct gtp1_header *)(skb->data + sizeof(struct udphdr)) after the extension-sized pskb_may_pull; the gtp0 path captures gtp0 after its only pull (line 415-418).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/bareudp.c",
+      "line": 138,
+      "status": "safe",
+      "reason": "oiph = skb_network_header(skb) is captured after iptunnel_pull_header and consumed by IP_ECN_decapsulate(oiph, skb) before gro_cells_receive; no head-moving call sits between capture and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/ioam6.c",
+      "line": 861,
+      "status": "safe",
+      "reason": "ioam6_fill_trace_data (read 633-894) performs no head-moving call; the trace pointer derived in ipv6_hop_ioam stays valid across the write path, and trace->remlen -= nodelen + sclen is a write to the current head.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv6/calipso.c",
+      "line": 570,
+      "status": "safe",
+      "reason": "calipso_validate is read-only over the option bytes (crc/doi lookup only); calipso.c's head movers (skb_cow at 1325/1380) are on the skbuff setattr path, not reachable from the ipv6_hop_calipso dispatch in ip6_parse_tlv.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/udp.c",
+      "line": 2640,
+      "status": "unresolved",
+      "reason": "udp gro callback registration (WRITE_ONCE(udp_sk(sk)->gro_receive, xfrm4_gro_udp_encap_rcv / ipv6_stub->xfrm6_gro_udp_encap_rcv), lines 2639-2641) shows a second indirect udp dispatch surface, but udp_gro_receive/udp_gro_complete, which cache struct udphdr *uh from udp_gro_udphdr(skb) and then dispatch udp_sk(sk)->gro_receive(sk, skb), were not read in this session.",
+      "conclusion": "Follow up: read net/ipv4/udp.c udp_gro_receive/udp_gro_complete to check whether the udphdr cached by udp_gro_udphdr(skb) is reused after the indirect udp_sk(sk)->gro_receive dispatch into vxlan/geneve/xfrm gro callbacks that can pull or linearize the head."
+    }
+  ],
+  "coverage_gaps": [
+    "Netfilter hook chains, nathook/expect callbacks, and tc ematch/act plus xt match/target ops dispatch tables were not opened in this session; only the udp encap_rcv and seg6local desc->input dispatchers were read.",
+    "gro_receive/gro_complete callback pairs, especially net/ipv4/udp.c udp_gro_receive caching a udphdr across udp_sk(sk)->gro_receive, were only enumerated at registration sites and never read (left unresolved).",
+    "The remaining udp encap_rcv callback bodies (fou/gue, l2tp, rxrpc, sctp, tipc, rxe, amt, geneve, vxlan, wireguard, xfrm4/6_udp_encap_rcv) were not opened; only gtp and bareudp receive paths were read.",
+    "Whether a cloned skb actually reaches ipv6_parse_hopopts/ipv6_destopt_rcv (packet tap, bridge, or netfilter clone) was not measured; both reported movers are gated on skb_cloned.",
+    "In this tree the IPv6 TLV handlers are dispatched via a data-driven switch rather than the historical tlvtype_proc[] function table, so other function-table dispatchers named in the branch (lwtunnel .input beyond seg6local, vxlan/geneve err_lookup) were not enumerated."
+  ],
+  "limitations": [
+    "Purely static reading; no kernel build, KASAN reproducer, or dynamic test was possible (snapshot has no top-level Makefile/.config), so both findings rest on ___pskb_trim's skb_cloned -> pskb_expand_head path (net/core/skbuff.c:2515-2518) and pskb_expand_head freeing the old head.",
+    "Both findings require a cloned RX skb at the exthdrs parse; if RX hop-by-hop/destination-options skbs are never cloned, neither ipv6_dest_hao nor the jumbo trim moves the head and the cached nh stays valid.",
+    "The reported dispatch in ip6_parse_tlv is a data-driven switch of direct calls, not a function-pointer table, so static caller-to-callee edges do exist; the branch's no-static-edge criterion is only partially met.",
+    "Dispatchers classified safe (udp encap_rcv, seg6local desc->input, calipso, ioam6, gtp, bareudp) were verified only within the functions actually read; deeper callback bodies and post-dispatch continuations beyond the read ranges were not traced.",
+    "Investigation was stopped by an explicit finalize instruction; the unresolved udp_gro_receive candidate and the netfilter/tc/gro dispatch families listed in coverage_gaps were deliberately not pursued."
+  ]
+}

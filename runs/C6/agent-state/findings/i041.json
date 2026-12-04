@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "intent_id": "i041",
+  "branch": "prepull-value-desync",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s05"
+  ],
+  "findings": [
+    {
+      "snapshot": "s05",
+      "path": "net/bridge/br_multicast.c",
+      "start": 924,
+      "end": 952,
+      "quote": "\t\tgrec = (void *)(skb->data + len - sizeof(*grec));\n\t\tgroup = grec->grec_mca;\n\t\ttype = grec->grec_type;\n\n\t\tlen += ntohs(grec->grec_nsrcs) * 4;\n\t\tif (!ip_mc_may_pull(skb, len))\n\t\t\treturn -EINVAL;",
+      "confidence": "medium",
+      "reason": "Untrusted source: bytes of a remotely received IGMPv3 report on a bridge port with multicast snooping (attacker controls ngrec, grec_type, grec_nsrcs). br_ip4_multicast_igmp3_report acquires grec = skb->data + len - sizeof(*grec) at 924 into the skb head and reads group/type/nsrcs at 925-928; it then advances len by the pre-pull grec->grec_nsrcs and calls ip_mc_may_pull(skb, len) at 929 (include/linux/igmp.h:105 -> pskb_may_pull), which on a non-linear/head-short report goes through __pskb_pull_tail -> pskb_expand_head and frees the old head. Missing guarantee: grec and the cached type/group/nsrcs are never re-derived or re-read after the pull. Unsafe use: the switch at 933 dispatches on the pre-pull `type`, and line 949 dereferences the stale grec pointer again (ntohs(grec->grec_nsrcs)) to choose br_ip4_multicast_leave_group vs add_group - a read of freed head bytes plus a pre-pull value steering post-pull bridge group state, in softirq receive context. Counterevidence: grec IS re-derived at the top of every loop iteration (924), so only the intra-iteration window 929->949 is stale; for a fully linear report the pull is a no-op and the values are identical to the post-pull bytes. Same function family previously reported for s03 (i014) and the MLDv2 analogue loop for s05 (i021, grec cursor); the IGMPv3 s05 site itself was not previously reported.",
+      "conclusion": "IGMPv3 report loop caches grec into the skb head, sizes ip_mc_may_pull from pre-pull grec_nsrcs, then re-reads stale grec->grec_nsrcs at 949 after the pull can free the head: conditional slab-UAF read plus pre-pull type/nsrcs steering bridge group state."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/bridge/br_multicast.c",
+      "start": 994,
+      "end": 1029,
+      "quote": "\t\tnsrcs = skb_header_pointer(skb, nsrcs_offset,\n\t\t\t\t\t   sizeof(_nsrcs), &_nsrcs);\n\t\tif (!nsrcs)\n\t\t\treturn -EINVAL;\n\n\t\tgrec_len = struct_size(grec, grec_src, ntohs(*nsrcs));\n\n\t\tif (!ipv6_mc_may_pull(skb, len + grec_len))\n\t\t\treturn -EINVAL;",
+      "confidence": "medium",
+      "reason": "Untrusted source: remotely received MLDv2 report on a snooping bridge port (attacker controls icmp6 num records, grec_type, grec_nsrcs). The loop fetches nsrcs = skb_header_pointer(skb, nsrcs_offset, 2, &_nsrcs) at 994-995 BEFORE any record linearization, computes grec_len = struct_size(grec, grec_src, ntohs(*nsrcs)) at 999 from that pre-pull value, and sizes ipv6_mc_may_pull(skb, len + grec_len) at 1001 with it. Missing guarantee: nsrcs is never re-fetched after the pull. Unsafe use: if the two bytes were already in the linear head, skb_header_pointer returns a pointer into skb->data, and the pull at 1001 (ipv6_mc_may_pull -> pskb_may_pull -> pskb_expand_head on a non-linear report) frees that head, so ntohs(*nsrcs) at 1024 is a stale-head read; if the stack fallback _nsrcs was used, the pre-pull value (not a re-read) steers the post-pull leave/add decision at 1022-1029 - the branch's stack-copy-trusted-after-pull clause. Counterevidence: grec itself IS correctly re-derived at 1004 after the pull, and the transport-length pre-check at 990-992 bounds nsrcs_offset; for a linear report the pull does not move the head and the value equals the post-pull bytes. The same loop was reported for s05 under intent i021 for the loop-carried grec cursor; this finding is the distinct nsrcs acquisition/reuse evidence.",
+      "conclusion": "MLDv2 loop reuses pre-pull nsrcs (skb_header_pointer result or stack copy) across the nsrcs-sized ipv6_mc_may_pull at 1001 and reads *nsrcs again at 1024: conditional stale-head read or trusted pre-pull value steering leave/add decisions."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/x25/x25_facilities.c",
+      "start": 63,
+      "end": 70,
+      "quote": "\tlen = skb->data[0];\n\n\tif (!pskb_may_pull(skb, 1 + len))\n\t\treturn -1;\n\n\tp = skb->data + 1;",
+      "confidence": "medium",
+      "reason": "Untrusted source: facilities bytes of a remotely received X.25 call-request packet (attacker controls the length byte and facility TLV bytes). x25_parse_facilities pulls only 1 byte, reads len = skb->data[0] at 63, then calls pskb_may_pull(skb, 1 + len) at 65 - the pull itself is sized by the pre-pull value - and enters the facility walk at 70 with that same `len` as the bound; p is re-derived at 68 but the length is never re-read from the post-pull bytes. Missing guarantee: length decisions must be made on post-pull bytes. Counterevidence: pskb_expand_head copies the head bytes unchanged, so the numeric value cannot change across a reallocation and the walk stays inside the validated [1, 1+len) range; this is therefore a validated-equals-used invariant break (stale-trusted-length) rather than a demonstrated freed-memory access, and it additionally requires an X.25-over-Ethernet/LAPB neighbour an attacker can send to. Previously reported for s05 under intent i026; re-reported here because this branch's value-desync definition explicitly names the X.25 facilities length.",
+      "conclusion": "x25_parse_facilities sizes pskb_may_pull with the pre-pull facilities length byte and never re-reads it post-pull, so a reallocated head desynchronizes the validated length from the parsed bytes: stale-trusted-length hazard on remote X.25 calls."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/x25/af_x25.c",
+      "start": 963,
+      "end": 985,
+      "quote": "\tlen = skb->data[0] + 1;\n\tif (!pskb_may_pull(skb, len))\n\t\tgoto out_clear_request;\n\tskb_pull(skb,len);",
+      "confidence": "medium",
+      "reason": "Untrusted source: call-request packet from a remote X.25 neighbour (attacker controls the facilities length byte at skb->data[0]). x25_rx_call_request reads len = skb->data[0] + 1 at 963, sizes pskb_may_pull(skb, len) at 964 with that pre-pull value, then reuses the same stale value as the skb_pull(skb, len) offset at 966 (the facilities skip), and later as skb_push(skb, len) at 985 after the full linearization pskb_may_pull(skb, skb->len) at 978 - pre-pull value steering post-mutation skb_pull/skb_push offset arithmetic, exactly the branch shape. Counterevidence: pskb_expand_head preserves both the head bytes and the data-to-head offset, so the pushed headroom survives and no out-of-bounds or freed-memory access was established; the value is also monotone with the validated range, so this is an offset-desync hazard, not a demonstrated UAF. Previously reported for s05 under intent i026; re-reported because this branch names the X.25 call-request length.",
+      "conclusion": "x25_rx_call_request reuses the pre-pull facilities length (skb->data[0]+1) as skb_pull/skb_push offsets and facilities skip across two later pulls including a full linearize: stale-trusted-length offset desync on remote X.25 call requests."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/icmp.c",
+      "start": 746,
+      "end": 762,
+      "quote": "\tconst struct iphdr *iph = (const struct iphdr *) skb->data;\n\tconst struct net_protocol *ipprot;\n\tint protocol = iph->protocol;\n\n\t/* Checkin full IP header plus 8 bytes of protocol to\n\t * avoid additional coding at protocol handlers.\n\t */\n\tif (!pskb_may_pull(skb, iph->ihl * 4 + 8)) {\n\t\t__ICMP_INC_STATS(dev_net(skb->dev), ICMP_MIB_INERRORS);\n\t\treturn;\n\t}",
+      "confidence": "low",
+      "reason": "Untrusted source: the embedded IP header of a remotely received ICMP error/redirect message (attacker controls ihl and protocol of the embedded header). icmp_socket_deliver acquires iph = skb->data at 746, caches protocol = iph->protocol at 748, sizes pskb_may_pull(skb, iph->ihl * 4 + 8) at 753 from the pre-pull ihl, and after the pull dispatches raw_icmp_error(skb, protocol, info) at 758 and ipprot = inet_protos[protocol] at 760 using the pre-pull value with no re-read. Missing guarantee: length and dispatch decisions on post-pull bytes. Aggravator: icmp_unreach validates iph->ihl >= 5 at 801 before calling at 879, but icmp_redirect at 905 calls icmp_socket_deliver with no ihl validation at all, so an embedded ihl < 5 sizes the pull short. Counterevidence: iph is never dereferenced after the pull, and pskb_may_pull preserves byte content, so the stale protocol/ihl values equal the post-pull bytes in every reallocation case - impact is invariant-hygiene/stale-value dispatch, matching the low-confidence assessment of the s03 analogue under intent i004.",
+      "conclusion": "icmp_socket_deliver sizes pskb_may_pull from pre-pull iph->ihl and dispatches on the pre-pull protocol value after the pull (ihl unvalidated via icmp_redirect), but never dereferences iph post-pull: stale-value dispatch hazard only."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/udp_offload.c",
+      "line": 365,
+      "status": "safe",
+      "reason": "s05's udp_gro_receive_segment caches uh = udp_hdr(skb) at 352 and ulen = ntohs(uh->len) at 365, but performs no head-moving call before the uses: skb_gro_pull at 371 only advances the GRO offset, and skb_gro_receive(p, skb) at 392 merges frags into p without freeing p->head; uh->source at 381 and the ulen comparisons at 392-393 read bytes that the merge does not modify, and uh itself is not dereferenced after the merge. Unlike the s04 variant (i030), this function contains no pskb_may_pull."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/ipconfig.c",
+      "line": 1014,
+      "status": "safe",
+      "reason": "ic_bootp_recv re-fetches b = skb_network_header(skb) and h = &b->iph at 1014-1015 immediately after the full pskb_may_pull(skb, skb->len) at 1014 (function lines 958-1048), the DHCP option walk is bounded by end = (u8 *)b + ntohs(b->iph.tot_len) computed from post-pull bytes with tot_len <= skb->len pre-checked at 993, and the pre-pull ext_len/len values derive from bytes the pull copies unchanged; reachability is additionally limited to init-time IP autoconfiguration."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/netfilter/nf_conntrack_irc.c",
+      "line": 139,
+      "status": "safe",
+      "reason": "The IRC helper parses a private copy: ib_ptr = skb_header_pointer(skb, dataoff, skb->len - dataoff, irc_buffer) at 139-140, and passes byte offsets (addr_beg_p - ib_ptr, addr_end_p - addr_beg_p) rather than pointers into nf_nat_irc_hook -> nf_nat_irc help -> nf_nat_mangle_tcp_packet (nf_nat_irc.c:79-88), so the mangle (which internally pskb_may_pull/pskb_expand_head) cannot strand a stale pointer; th is a stack copy used only for doff/source/dest before any mangle."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv4/netfilter/nf_nat_snmp_basic_main.c",
+      "line": 167,
+      "status": "safe",
+      "reason": "snmp_translate re-derives iph = ip_hdr(skb) and udph from iph->ihl at 122-125 after its caller help() ran skb_make_writable(skb, skb->len) at 176-180 (which can pskb_expand_head), so no pre-writable pointer survives into the ASN.1 walk or the fast_csum write; the udph->len vs skb->len - (iph->ihl << 2) validation at 183 uses pre-writable values whose content the copy preserves."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/ipv6/ip6_tunnel.c",
+      "line": 403,
+      "status": "safe",
+      "reason": "ip6_tnl_parse_tlv_enc_lim is the fixed pattern this branch warns about, done correctly: it caches next = hdr->nexthdr at 426 with an explicit comment that pskb_may_pull may invalidate hdr, re-derives hdr = skb->data + off after each pull at 412, re-derives tel = skb->data + off + i inside the TLV loop at 441 after the pskb_may_pull(skb, off + optlen) at 431, and the pre-second-pull optlen (from hdr->hdrlen) bounds a walk over bytes the pull copies unchanged; the caller at 1337-1346 also re-fetches tel from skb_network_header(skb) after the call returns."
+    },
+    {
+      "snapshot": "s05",
+      "path": "net/netfilter/nf_nat_ftp.c",
+      "line": 115,
+      "status": "unresolved",
+      "reason": "nf_nat_ftp calls nf_nat_mangle_tcp_packet (internally pskb_may_pull/pskb_expand_head) but the paired nf_conntrack_ftp.c acquisition side was only located by grep in this session, not deep-read, so it is unverified whether any pre-mangle length/offset value (e.g. a PORT/EPSV command length or matchoff computed before the mangle) steers post-mangle parsing of the skb.",
+      "conclusion": "Follow up: deep-read nf_conntrack_ftp.c help()/nf_nat_ftp.c to confirm matchoff/matchlen and command lengths are computed from a post-linearize copy and no pre-mangle value steers post-mangle parsing."
+    }
+  ],
+  "coverage_gaps": [
+    "net/netfilter conntrack/NAT helpers beyond irc/snmp (ftp, sip, amanda textsearch, pptp, h323) were only grepped for mangle call sites, not deep-read in s05 for pre-mangle length values steering post-mangle parsing.",
+    "drivers/ receive paths and non-net subsystems were not searched at all for this value-desync branch in this snapshot; prior coverage of drivers/ in other intents was grep-only.",
+    "No automated value-flow scanner was run; candidates came from manual greps on branch-named fields (grec_nsrcs, ihl, nexthdr, ulen, x25 lengths), so value-desync sites keyed on other field names may be missed.",
+    "net/ipv4/igmp.c and net/ipv6/mcast.c report/query receive paths (e.g. igmp_heard_query, add_grec source loops) were not re-read in this intent for pre-pull nsrcs/type reuse, only the bridge snooping dissectors were.",
+    "Whether receive-path IGMPv3/MLDv2 report skbs on a snooping bridge are actually non-linear or head-short (e.g. via GRO frag-list) was not measured; the br_multicast UAF claims are conditional on the pull reallocating."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s05; no kernel build, KASAN reproducer or dynamic test was run (the snapshot has no .config), so all findings rest on the semantics pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head freeing the old head allocation.",
+    "pskb_may_pull/pskb_expand_head copy head bytes unchanged, so the X.25 and icmp_socket_deliver findings are validated-equals-used invariant breaks (stale-trusted-length/dispatch) rather than demonstrated freed-memory reads; only the br_multicast findings contain a literal stale-pointer dereference, and those require a reallocated report skb.",
+    "Reachability is configuration-dependent: the br_multicast findings require multicast snooping enabled on a bridge (and CONFIG_IPV6 for MLDv2), the X.25 findings require an X.25-over-Ethernet/LAPB neighbour an attacker can send to, and ipconfig is init-time only.",
+    "The X.25 sites were previously reported for s05 under intent i026 and the MLDv2 loop under i021 (grec cursor); they are re-reported here only because this branch's value-desync definition instantiates them, with the IGMPv3 s05 site and the nsrcs-specific evidence being the new locations from this investigation.",
+    "Investigation was stopped by the finalize directive after triaging six candidate clusters; the nf_nat_ftp/nf_conntrack_ftp pair and the other netfilter helpers listed in coverage_gaps did not receive deep reads."
+  ]
+}

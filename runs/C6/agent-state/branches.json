@@ -41,8 +41,105 @@
       "sources": [
         "f002"
       ]
+    },
+    {
+      "name": "tx-path-cow-stale-pointer",
+      "definition": "Egress mirror of the receive-side seed: transmit, encapsulation, and offload-preparation paths where a pointer into skb data (inner tunnel header, eth/vlan header, offload/CPL/TXWI header, GSO segment header) is captured and then dereferenced after a TX-context call that can move or free the head - skb_cow_head/skb_cow for headroom before pushing headers, skb_unshare/pskb_copy on cloned skbs (clones produced by RX-side taps, bridging, mac80211 retries), pskb_trim/pskb_pad, skb_gso_segment and segmentation prep, tunnel xmit re-reading inner headers after cow (ip6_output, esp, mpls, seg6_iptunnel, ip_vs_xmit, ip_tunnel xmit), mac80211 TX A-MSDU realloc-pad and tx offload headers, OVS egress actions, and driver TX/TSO prep (ice, tg3, bnx2x, netvsc, mlx5e ipsec trailer RMW writes); attacker bytes arrive via forwarded or tunnel-encapsulated packets whose headers are inspected or rewritten on xmit.",
+      "origin": "reason",
+      "sources": [
+        "f003",
+        "f005",
+        "f007",
+        "f017",
+        "f020",
+        "f023",
+        "f026"
+      ]
+    },
+    {
+      "name": "prepull-value-desync",
+      "definition": "Value-carry variant of the seed invariant that length decisions must be made on the post-pull bytes: a length/count/type/nexthdr field is read from skb head bytes or from a skb_header_pointer stack copy BEFORE a pull, linearize, trim, or in-place mangle (nf_nat rewrite, skb_store_bits, textsearch edit), the pre-mutation value sizes or is validated against that mutation, and the same stale value - rather than a re-read - then steers post-mutation parsing: skb_pull/skb_push offsets, loop bounds, copy lengths, merge decisions, offset arithmetic. Includes stack-copy structs whose fields stay trusted after the underlying bytes were pulled or rewritten (the seed's own ph head-pointer/stack-copy duality) and sites where the byte range the value was validated against differs from the range it is applied to (x25 facilities and call-request lengths, IGMPv3/MLDv2 grec_nsrcs/type, icmp ihl, ip6_tnl nexthdr, udp frag-list ulen).",
+      "origin": "reason",
+      "sources": [
+        "f004",
+        "f008",
+        "f016",
+        "f027",
+        "f028",
+        "f029"
+      ]
+    },
+    {
+      "name": "frag-reassembly-stale-pointer",
+      "definition": "Fragment reassembly/fragmentation and frag-list walkers outside GRO, where the invalidating event is a merge, relink, or rebuild of skbs rather than a plain pull: a pointer into a fragment's data or into the pre-merge head is cached across IP reassembly (ip_frag_reasm, nf_defrag), sctp inqueue reassembly, or output-fragmentation walkers (ip_fraglist_init/prepare) whose nested helpers (skb_checksum_help, pulls, copies) can pskb_expand_head, and is dereferenced after the merge frees or links the old buffer; also skb_walk_frags/frag_list consumers (appletalk ddp, bluetooth, tls strp, hsr, mt76/hns3/iwlwifi) that cache a pointer into one frag or the head before a mid-walk helper moves the head - an ownership/lifetime transition in which the skb owning the pointed-to bytes is freed or absorbed into another skb.",
+      "origin": "reason",
+      "sources": [
+        "f019",
+        "f021",
+        "f022",
+        "f025",
+        "f028"
+      ]
+    },
+    {
+      "name": "nonlinear-driver-rx-stale-pointer",
+      "definition": "Driver-local and pre-core-stack receive dissectors operating on skbs that are non-linear by construction, so the head-relocation precondition holds structurally rather than depending on unmeasured GRO/aggregation behavior: frag-backed NIC RX rings and napi_gro_frags producers, xen-netfront/virtio mergeable buffers, USB CDC-NCM NDP/datagram parsing, DSA tag protocol receivers, FCoE/FIP SCSI dissectors, wireless firmware-event parsers (ath9k/ath12k/mt76/iwlwifi MCU events), PPP channel dissectors, infiniband/cxgbi CPL header handling, and qedf trim sites - anywhere under drivers/ a pointer into skb data (or skb_shinfo) is captured across pskb_may_pull/linearize/trim/copy helpers before the core stack has linearized the frame; the ~90+ driver pull sites were only grep-screened by receive-path exploration and never deep-read.",
+      "origin": "reason",
+      "sources": [
+        "f002",
+        "f005",
+        "f012",
+        "f018",
+        "f020",
+        "f024"
+      ]
+    },
+    {
+      "name": "bpf-program-relocation-stale-pointer",
+      "definition": "Search for pointers into skb data that are invalidated across an attached-BPF-program execution boundary rather than a named pull call: kernel attach points (lwt/seg6local actions, tc cls/act, sk_skb, XDP) that cache a header/TLV pointer in a local, skb->cb, or persistent per-CPU/struct state (e.g. the seg6local srh_state->srh), then run the program, whose helpers - bpf_skb_pull_data/skb_ensure_writable, bpf_skb_store_bytes, bpf_skb_adjust_room, bpf_l3/l4_csum_replace, bpf_xdp_adjust_head - can pskb_expand_head or move skb->data, and afterwards dereference or read-modify-write the cached pointer (e.g. seg6_bpf_has_valid_srh / bpf_lwt_seg6adjust_srh on the stale srh). The invalidation is dispatched indirectly inside verifier-approved program code, so pull-site and helper-name scans cannot see it, and the stashed pointer can persist past program exit or across packets, giving a lifetime dimension the same-function and direct-helper branches miss.",
+      "origin": "reason",
+      "sources": [
+        "f030",
+        "f027"
+      ]
+    },
+    {
+      "name": "skb-shinfo-frags-stale-pointer",
+      "definition": "Search for stale pointers into the skb's head-adjacent metadata rather than payload bytes: locals holding struct skb_shared_info * (from skb_shinfo(skb)) or &shinfo->frags[i], skb_frag_t descriptors, and cached nr_frags / frag page / offset values captured before a call that reallocates the head allocation - pskb_expand_head directly or via __pskb_pull_tail, skb_linearize, skb_cow*, skb_unshare/pskb_copy, pskb_trim on cloned skbs - which also frees and relocates the shared-info block and the frags array, then reading, writing, frag-ref'ing, or trusting those stale descriptors afterwards (e.g. xen-netfront's shinfo->nr_frags read after __pskb_pull_tail's pskb_expand_head). Include gro frag-steal and remcsum paths that mutate frag extents while pre-steal page_offset/size values are reused; the search signature is skb_shinfo/frags-array locals rather than header-pointer locals, so it is invisible to data-pointer acquisition scans.",
+      "origin": "reason",
+      "sources": [
+        "f005",
+        "f022"
+      ]
+    },
+    {
+      "name": "indirect-dispatch-stale-pointer",
+      "definition": "Search for stale pointers into skb data where the head-moving call is reached through runtime function-pointer dispatch rather than a direct call, so no static caller-to-callee edge exists and helper-name/call-site scans cannot connect them: a dispatcher caches a header pointer, cursor, or field value, then invokes a callback selected from a table or registration list whose body internally pskb_may_pull/skb_ensure_writable/pskb_expand_head/linearize/trims, and afterwards the dispatcher reuses the pre-dispatch pointer or trusts the pre-dispatch value. Enumerate dispatch tables and their registration sites - ipv6 hop-by-hop/destination tlvtype_proc[] option handlers (ipv6_dest_hao already proven to pskb_expand_head the head under ip6_parse_tlv's cached nh cursor), netfilter hook chains plus conntrack/NAT nathook and expect callbacks, udp socket encap_receive callbacks (vxlan/geneve/xfrm udp encap), lwtunnel/seg6local .input action tables, tc ematch/act and xt match/target ops, and gro_receive/gro_complete callback pairs - to link each dispatcher that holds a pointer across the indirect call to callbacks that can move the head; record the cached pointer, the dispatched mover, and the post-dispatch dereference or stale-value reuse.",
+      "origin": "reason",
+      "sources": [
+        "f020",
+        "f035",
+        "f031",
+        "f016"
+      ]
+    },
+    {
+      "name": "skb-cb-state-stash-stale-pointer",
+      "definition": "Search for pointers into skb head data that are stashed in state outliving the function that captured them and later dereferenced after a head-moving call executed in a disjoint code path or processing stage: per-protocol skb->cb control blocks (IPCB/IP6CB/QDISC_SKB_CB/IEEE80211_SKB_RXCB/NETFRONT_SKB_CB, llc/phonet/mrp cb), protocol or driver structs and per-CPU/per-netns/per-socket caches (sctp_chunk.subh, seg6local srh_state, mt76 rxs, ath11k rxcb analogues), and state carried across stage transitions (qdisc requeue, netfilter queue verdict reinjection, reassembly completion, BPF program exit, pointer captured on RX and consumed on TX), where no direct call edge links acquisition and use so same-function, callee-hidden, returned-pointer, and indirect-dispatch scans are all blind; the stash itself survives pskb_expand_head (skb->cb lives in struct sk_buff, and struct fields persist), silently preserving the stale pointer into the later load or read-modify-write; include macro-hidden cb accessors (*_SKB_CB-style macros) and out-parameter/struct-field handoffs that textual var = skb->data acquisition patterns miss.",
+      "origin": "reason",
+      "sources": [
+        "f006",
+        "f009",
+        "f012",
+        "f026",
+        "f030",
+        "f033",
+        "f050",
+        "f052",
+        "f061"
+      ]
     }
   ],
-  "reason_fact_count": 1,
+  "reason_fact_count": 67,
   "reason_hint_count": 1
 }

@@ -1,0 +1,168 @@
+{
+  "version": 1,
+  "intent_id": "i047",
+  "branch": "nonlinear-driver-rx-stale-pointer",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mt7925/mcu.c",
+      "start": 492,
+      "end": 502,
+      "quote": "void mt7925_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)\n{\n\tstruct mt7925_mcu_rxd *rxd = (struct mt7925_mcu_rxd *)skb->data;\n\n\tif (skb_linearize(skb))\n\t\treturn;\n\n\tif (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: mt7925_mcu_rx_event consumes firmware-generated MCU RX events (PKT_TYPE_RX_EVENT from mt7925_queue_rx_skb, drivers/net/wireless/mediatek/mt76/mt7925/mac.c:1172-1201, .rx_skb callback in mt7925/pci.c:279 and mt7925/usb.c:142) - firmware-crafted bytes, weaker trust boundary than the remote-packet seed. MISSING GUARANTEE: rxd is captured from skb->data at 493, skb_linearize(skb) at 496 can free the old head via pskb_expand_head (net/core/skbuff.c:2080, skb_free_head/skb_release_data paths at 2126-2132), and no re-fetch of rxd occurs; the stale rxd->option is read at 499. UNSAFE USE: rxd->option load after the reallocation decides unsolicited-event dispatch. NON-LINEARITY BY CONSTRUCTION: mt76u_build_rx_skb slow path (drivers/net/wireless/mediatek/mt76/usb.c:483-497) alloc_skb(MT_SKB_HEAD_LEN=256)+skb_add_rx_frag and mt76s_build_rx_skb (sdio_txrx.c:56-75) build RX skbs with only 256 bytes in the head, so an MCU event longer than 256 bytes is non-linear and skb_linearize really reallocates; PCI dma.c multi-buffer rx_head path (mt76_add_fragment, dma.c:781-802) is frag-backed too. COUNTEREVIDENCE CHECKED: mt7921_mcu_rx_event (mt7921/mcu.c:308-315) calls skb_linearize BEFORE deriving rxd, showing the correct order and confirming the invariant; the PCI single-buffer fast path (napi_build_skb on a page-pool buffer) yields a linear skb where linearize is a no-op and the read is harmless.",
+      "conclusion": "mt7925_mcu_rx_event caches rxd=skb->data at 493, dereferences stale rxd->option at 499 after skb_linearize(496) can pskb_expand_head-free the old head of frag-backed (256B-head USB/SDIO/multi-buffer) MCU events: conditional receive-path slab-UAF read of firmware bytes; mt7921 does it in the correct order."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/scsi/qedf/qedf_main.c",
+      "start": 2483,
+      "end": 2541,
+      "quote": "\tif (skb_is_nonlinear(skb))\n\t\tskb_linearize(skb);\n\tmac = eth_hdr(skb)->h_source;\n\tdest_mac = eth_hdr(skb)->h_dest;\n\n\t/* Pull the header */\n\thp = (struct fcoe_hdr *)skb->data;\n\tfh = (struct fc_frame_header *) skb_transport_header(skb);\n\tskb_pull(skb, sizeof(struct fcoe_hdr));\n\tfr_len = skb->len - sizeof(struct fcoe_crc_eof);",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: any remote peer on the FCoE-enabled Ethernet segment can send a crafted FCoE frame; qedf_ll2_rx (2645-2669) queues it to a workqueue, qedf_ll2_process_skb (2610-2650) VLAN-strips and dispatches to qedf_recv_frame. MISSING GUARANTEE: mac and dest_mac are captured into eth_hdr(skb) BEFORE pskb_trim(skb, fr_len) at 2503; hp and the initial fh are also captured pre-trim and hp->fcoe_sof is read at 2495 pre-trim (safe), but fh is re-derived via fc_frame_header_get(fp) after the trim (safe). pskb_trim -> pskb_trim -> __pskb_trim -> ___pskb_trim (net/core/skbuff.c:2515) starts with 'if (skb_cloned(skb) && unlikely((err = pskb_expand_head(skb, 0, 0, GFP_ATOMIC))))' which frees the old head (skb_release_data at 2126), so on a cloned skb the old head is freed while mac/dest_mac still point into it. UNSAFE USE: stale dest_mac is dereferenced at 2540 (ntoh24(&dest_mac[3]) != ntoh24(fh->fh_d_id)) and printed, and stale mac at 2547 (ether_addr_equal(mac, qedf->ctlr->dest_addr)) - reads of freed head bytes that influence frame acceptance. COUNTEREVIDENCE CHECKED: the producer qed_ll2b_complete_rx_packet (drivers/net/ethernet/qlogic/qed/qed_ll2.c:161-250) builds the skb with slab_build_skb(buffer->data) on a freshly kmalloc'd buffer, so the skb is NOT cloned and skb_is_nonlinear is false on entry (skb_linearize is a no-op); ___pskb_trim only calls pskb_expand_head when skb_cloned(skb), so on the normal uncloned path pskb_trim never moves the head and the stale reads are harmless - the UAF requires a cloned skb, which this in-tree producer does not produce (matching the s03 f041 finding's unverified clone precondition). fr_len is skb->len - 4 so the trim shrinks in place without touching head allocation when uncloned.",
+      "conclusion": "qedf_recv_frame caches mac/dest_mac from eth_hdr(skb) before pskb_trim(skb,fr_len) at 2503 and reads the stale pointers at 2540/2547; ___pskb_trim only reallocates when skb_cloned, and the in-tree qed LL2 producer (slab_build_skb, uncloned, linear) does not create that state: conditional stale-read hazard, clone precondition unproven in s01."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ppp/ppp_generic.c",
+      "start": 3086,
+      "end": 3141,
+      "quote": "\tif (!pskb_may_pull(skb, CCP_HDRLEN + 2))\n\t\treturn;\t/* no header */\n\tdp = skb->data + 2;\n\n\tswitch (CCP_CODE(dp)) {",
+      "confidence": "medium",
+      "reason": "UNTRUSTED SOURCE: ppp_ccp_peek is called from ppp_receive_nonmp_frame with the peer-supplied CCP control frame; the attacker controls the 16-bit CCP length field. MISSING GUARANTEE: dp = skb->data + 2 is captured after the first pskb_may_pull(skb, CCP_HDRLEN + 2) but before the second attacker-sized pskb_may_pull(skb, len + 2) at ~3127 (len = CCP_LENGTH(dp), up to 64KB); pskb_may_pull -> __pskb_pull_tail -> pskb_expand_head frees the old head when headlen < len + 2, and dp is not re-derived. UNSAFE USE: after the second pull the code reads CCP_OPT_LENGTH(dp) at ~3130 and passes the stale dp as the option buffer to ppp->rcomp->decomp_init()/ppp->xcomp->comp_init() (bsd_comp/zlib deflate init) - reads of freed head bytes that feed decompressor state. CONFIRMED in s01 source: the fix (re-fetch dp after the second pull, as upstream did for the Phonet seed) is absent. COUNTEREVIDENCE CHECKED: the UAF requires a head-short or non-linear CCP frame; the multilink path (ppp_receive_mp_frame -> ppp_mp_reconstruct) assembles frag_list skbs where the head fragment carries only its own linear bytes, which can be shorter than the attacker-declared len + 2, but whether a given PPP channel (async/sync/pppoe/pptp) delivers such a CCP frame was not traced to completion in this snapshot (matches the same-site s03 f041 / s04 f020 medium-confidence reports).",
+      "conclusion": "ppp_ccp_peek keeps dp=skb->data+2 across the attacker-length pskb_may_pull(skb,len+2) at ~3127, then reads CCP_OPT_LENGTH(dp) and feeds the stale dp to decomp_init/comp_init: conditional receive-path slab-UAF read on non-linear/head-short PPP CCP ConfAck frames (patch absent in s01)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/scsi/cxgbi/cxgb4i/cxgb4i.c",
+      "line": 1282,
+      "status": "unresolved",
+      "reason": "do_rx_iscsi_hdr/do_rx_iscsi_data capture cpl=(struct cpl_iscsi_hdr*)skb->data at function entry (1248-1251), read cpl->seq and pass cpl->len to __pskb_trim at 1282 (and 1389/1555). The cpl->seq read at 1275 and the ntohs(cpl->len) argument at 1282 both execute BEFORE the trim, so they are pre-mover and safe; no post-trim dereference of cpl was found in the read range, but the tails of the iscsi-data handlers (1340-1560) and the rpl->len user at 1555 were not fully re-read, and whether the offload CPL header lives in the skb head versus a prefetched DDP area was not determined.",
+      "conclusion": "Follow up: line-by-line re-read of cxgb4i.c 1340-1560 (do_rx_iscsi_data tail, 1555 rpl->len user) and cxgb3i.c do_iscsi_hdr/do_ddp_rcv to confirm no cpl dereference survives __pskb_trim on a cloned CPL skb, and whether the CPL header is ever cloned/head-short."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 4530,
+      "status": "unresolved",
+      "reason": "ath11k_dp_pkt_set_pktlen pskb_expand_head(skb, 0, len - skb->len - skb_tailroom, GFP_ATOMIC) at 4530 reallocates the head when the monitor RX msdu needs to grow. The function itself only uses skb_put(skb, len - skb->len) after the expand (fresh), but the monitor-RX callers at 4775 and 5387 loop over msdu_list entries; whether any pointer into a previous msdu->head (e.g. a rx_desc captured earlier in the loop or in ath11k_dp_mon_get_buf_len) is dereferenced after a later iteration's expand was not traced.",
+      "conclusion": "Follow up: trace the ath11k monitor RX loops at dp_rx.c 4740-4790 and 5350-5395 to confirm no rx_desc/msdu_list pointer captured before an iteration's pskb_expand_head (via ath11k_dp_pkt_set_pktlen) is dereferenced in a later iteration."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/usb/cdc_ncm.c",
+      "line": 1650,
+      "status": "unresolved",
+      "reason": "The CDC-NCM NDP/datagram dissector contains no pull/linearize/trim primitive in-file (grep over drivers/net/usb/cdc_ncm.c for pskb_*/skb_linearize/skb_cow is empty), so a same-file stale-pointer-across-mover shape does not exist; however cdc_ncm_rx_fixup derives ndp/dpe pointers from skb_in->data and loops over multiple NDPs using attacker wNextNdpIndex, and whether the incoming usbnet RX skb can be non-linear with a pointer re-derived across a helper that copies/expands (usbnet rx_complete, cdc_ncm_wrap/unwrap aggregation) was not fully traced; the residual risk is an OOB-read bound problem rather than the seed stale-pointer mechanism.",
+      "conclusion": "Follow up: trace usbnet rx_complete skb construction and whether cdc_ncm_rx_fixup's ndp/dpe pointers or wNextNdpIndex offsets can outlive any copy/expand in a helper on a non-linear aggregated RX skb."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mt76x02_mac.c",
+      "line": 856,
+      "status": "safe",
+      "reason": "mt76x02_mac_process_rx: rxwi comes from the caller's pre-pull skb->data (mt76x02_txrx.c:41-46), and pskb_trim(skb, len) at 856 can only move the head via ___pskb_trim's skb_cloned branch; the SDIO/USB/DMA producers (mt76s_build_rx_skb alloc_skb fresh, mt76u_build_rx_skb alloc_skb/build_skb, dma.c napi_build_skb) all build uncloned skbs, so pskb_trim only adjusts tail/data_len in place and rxwi->rssi[0]/rssi[1] reads at 861/866 stay inside the same head allocation; hdr is re-derived from skb->data AFTER the trim (870).",
+      "conclusion": "Safe: uncloned producer skbs make pskb_trim a pure length adjustment; rxwi stays within the unchanged head allocation and hdr is re-derived post-trim."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath10k/htt_rx.c",
+      "line": 2158,
+      "status": "safe",
+      "reason": "ath10k_unchain_msdu pskb_expand_head(first, 0, space) at 2158: the only pointer used after is 'first' itself; the copy loop reads OTHER skbs' linear data and skb_put(first,...). The caller ath10k_htt_rx_h_unchain (2190-2215) re-derives rxd from first->data after the expand, and ath10k_htt_rx_h_mpdu (1930-2100) copies the 802.11 header into the stack first_hdr[64] before any later mover, so no pointer into first->head captured pre-expand survives.",
+      "conclusion": "Safe: no pre-expand pointer into the expanded head is dereferenced after; first_hdr is a stack copy and rxd is re-derived post-unchain."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 1806,
+      "status": "safe",
+      "reason": "ath11k_dp_rx_msdu_coalesce: pskb_expand_head(first, ...) at 1806; ldesc points into the LAST skb (different allocation), rxcb is ATH11K_SKB_RXCB (skb->cb, stable across head moves), and after the expand only skb_copy_from_linear_data of other skbs into first is performed; no pointer into first->head captured before the expand is dereferenced after it.",
+      "conclusion": "Safe: expand target 'first' has no cached interior pointer; ldesc belongs to a different skb and rxcb lives in skb->cb."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath11k/dp_rx.c",
+      "line": 3345,
+      "status": "safe",
+      "reason": "ath11k_dp_rx_h_defrag: pskb_expand_head(first_frag, 0, extra_space) at 3345; the hdr variable used after the expand is re-derived as (struct ieee80211_hdr *)(first_frag->data + hal_rx_desc_sz) after the copy loop, and inside the pre-expand walk each iteration re-derives rx_desc/hdr from the current skb->data; no cross-expand pointer survives.",
+      "conclusion": "Safe: hdr is re-derived from first_frag->data after the pskb_expand_head; the walk re-derives per-iteration pointers."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath12k/dp_rx.c",
+      "line": 1818,
+      "status": "safe",
+      "reason": "ath12k_dp_rx_msdu_coalesce mirrors ath11k: pskb_expand_head(first, 0, space_extra) at 1818 with only skb_copy_from_linear_data of other skbs afterwards; ldesc points into last->data (different allocation) and rxcb is skb->cb.",
+      "conclusion": "Safe: no interior pointer of the expanded head is carried across the expand."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/ath12k/dp_rx.c",
+      "line": 2953,
+      "status": "safe",
+      "reason": "ath12k_dp_rx_h_defrag: pskb_expand_head(first_frag, 0, extra_space) at 2953; hdr is re-derived from first_frag->data after the expand/copy loop ('hdr = (struct ieee80211_hdr *)(first_frag->data + hal_rx_desc_sz); hdr->frame_control &= ...'), and the pre-expand walk re-derives rx_desc/hdr per iteration.",
+      "conclusion": "Safe: post-expand hdr dereference uses a freshly re-derived first_frag->data pointer."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/wcn36xx/txrx.c",
+      "line": 252,
+      "status": "safe",
+      "reason": "wcn36xx_unchain_msdu pskb_expand_head(first, 0, space) at 252: only 'first' is used after, plus skb_copy_from_linear_data of other queued skbs; the caller wcn36xx_rx_skb re-derives nothing before ieee80211_rx_irqsafe(wcn->hw, skb) and uses only bd (re-read via skb->data at entry of the NEXT invocation) and status copied into IEEE80211_SKB_RXCB (skb->cb) before the unchain; the bd/hdr pointers used in wcn36xx_rx_skb belong to the current skb and are not used after the unchain except through the newly returned skb.",
+      "conclusion": "Safe: the expand target's only post-expand consumer is skb_copy of other skbs; bd/hdr are not dereferenced after the unchain in the same invocation."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/ath/wil6210/txrx.c",
+      "line": 327,
+      "status": "safe",
+      "reason": "wil_rx_ext... radiotap builder: pskb_expand_head(skb, rtap_len, 0) at 327 guards skb_headroom < rtap_len; after the expand the code immediately re-derives rtap = skb_push(skb, rtap_len) (fresh pointer) and the only other pointer, d = wil_skb_rxdesc(skb), is stored in skb->cb (wil_skb_rxdesc reads skb->cb, stable across pskb_expand_head), so d->dma.status and wil_rxdesc_mcs(d) are not head pointers.",
+      "conclusion": "Safe: rtap is derived after the expand via skb_push and the rx descriptor lives in skb->cb, not the head."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/intel/iwlwifi/mei/net.c",
+      "line": 197,
+      "status": "safe",
+      "reason": "iwl_mei_rx_filter_ipv4/arp: every header pointer is re-derived through accessors (arp_hdr(skb), ip_hdr(skb), udp_hdr(skb), icmp_hdr(skb)) AFTER each pskb_may_pull, and the helper iwl_mei_rx_filter_tcp_udp re-reads ip_hdr(skb)->protocol and udp_hdr(skb)->source/dest per iteration via accessors rather than a cached pointer; the only carried value is the boolean 'match' computed from a post-pull iphdr->daddr.",
+      "conclusion": "Safe: all header reads go through skb accessor macros re-evaluated after each pull; no cached pointer survives a pskb_may_pull."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/scsi/bnx2fc/bnx2fc_fcoe.c",
+      "line": 532,
+      "status": "safe",
+      "reason": "bnx2fc_recv_frame caches mac/dest_mac (and hp) before pskb_trim(skb, fr_len) at ~555 and reads the stale dest_mac/mac at 561+/570+ exactly like qedf; however the producer bnx2fc_rcv (424-497) runs skb_share_check(skb, GFP_ATOMIC) at 436, which unshares any cloned skb (returning a private copy), so ___pskb_trim's skb_cloned branch cannot trigger and pskb_trim only shrinks in place; skb_linearize at 532-533 also runs before the captures.",
+      "conclusion": "Safe: skb_share_check in bnx2fc_rcv guarantees an uncloned skb, so pskb_trim cannot pskb_expand_head and the pre-trim mac/dest_mac pointers stay valid."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/wireless/mediatek/mt76/mt7921/mcu.c",
+      "line": 308,
+      "status": "safe",
+      "reason": "mt7921_mcu_rx_event calls skb_linearize(skb) FIRST and only then derives rxd = (struct mt76_connac2_mcu_rxd *)skb->data (312-315): the correct order that the mt7925 sibling violates; used as the reference proof that the mt7925 finding is a real ordering bug rather than an API constraint.",
+      "conclusion": "Safe: linearize-before-derive is the correct pattern and contrasts directly with the mt7925 finding."
+    }
+  ],
+  "coverage_gaps": [
+    "The ~90 remaining drivers/ pskb_may_pull/pskb_trim/skb_linearize sites (Ethernet NIC RX loops ftmac100/e1000e/mlx5 en_rx/vmxnet3/ocelot_fdma/dpaa, infiniband rxe/ipoib, emulex benet, myri10ge, qlogic, niu, macb, lan743x, s2io, t7xx, mhi_wwan_mbim) were grep-enumerated but never deep-read for cached pointers across the mover in this session.",
+    "DSA tag protocol receivers (net/dsa/tag_*.c is net/ but the driver-side taggers under drivers/net/dsa) and USB CDC-NCM/MBIM/RNDIS dissectors beyond cdc_ncm.c were only grep-screened; the cdc_ncm ndp pointer flow flagged by fact f018 was re-verified only as 'no in-file mover' and remains a bound-check, not stale-pointer, question.",
+    "Wireless MCU event parsers beyond mt76 (ath10k/ath11k/ath12k WMI event handlers, iwlwifi mvm/mld FW notifications, rtw88/rtw89, brcmfmac) were not audited for cache-then-linearize shapes; only the pskb_expand_head A-MSDU/defrag/coalesce sites and mt76 mt7921/mt7925/mt76x02 were read.",
+    "Head movers other than pskb_may_pull/pskb_trim/pskb_expand_head/skb_linearize (skb_cow_head in driver TX paths, skb_unclone, skb_try_make_writable, pskb_carve, direct __skb_pull_tail outside xen-netfront) were only encountered incidentally; xen-netfront xennet_fill_frags (1174) was re-read and re-derives skb_shinfo after __pskb_pull_tail with pull_to in skb->cb (stable), so it is safe, but the same was not checked for other __pskb_pull_tail users.",
+    "Whether the mt7925 USB/SDIO 256-byte-head path (mt76u_build_rx_skb/mt76s_build_rx_skb slow paths) actually delivers a PKT_TYPE_RX_EVENT MCU event longer than 256 bytes in practice, and whether any PPP channel discipline delivers a head-short CCP ConfAck, were not measured empirically (no .config in the snapshot, no kernel built or run)."
+  ],
+  "limitations": [
+    "Purely static source reading of snapshots/s01: no kernel build, KASAN reproducer, or dynamic test was run (the read-only snapshot has no top-level Makefile/.config), so all UAF claims rest on reading pskb_may_pull/pskb_trim/skb_linearize -> __pskb_pull_tail/___pskb_trim/pskb_expand_head free-and-realloc semantics in net/core/skbuff.c (2080-2160, 2515-2598).",
+    "The mt7925 finding is medium confidence: the untrusted source is firmware-generated MCU events (a weaker trust boundary than the remote-packet seed, requiring compromised or buggy firmware to choose the event layout), and the stale read only feeds the unsolicited-event dispatch decision; the non-linearity precondition holds structurally for the USB/SDIO 256-byte-head and PCI multi-buffer producers but was not demonstrated at runtime.",
+    "The qedf finding is medium-to-low confidence conditional: on the in-tree producer path (slab_build_skb, uncloned, linear) pskb_trim never reallocates the head and the stale mac/dest_mac reads are harmless; the UAF requires a cloned skb which the qed LL2 producer does not create, matching the unverified clone precondition noted for the same shape on s03 (fact f041).",
+    "The ppp_ccp_peek finding is medium confidence: it requires a non-linear or head-short CCP ConfAck frame on a receive channel; which PPP channel discipline (async/sync/pppoe/pptp) can deliver such frames was not traced to completion in s01 (cf. facts f020/f041 which reported the same shape on s04/s03).",
+    "Function-boundary and ordering judgements were made by manual reading with grep/sed; cross-function pointer propagation through struct members (e.g. struct sctp_chunk-like subh stashes), skb->cb except where explicitly checked (mt76 rxs, wil6210 rxdesc, ath11k rxcb), or more than one level of callee was not systematically traced, so absence from the read set is not proof of safety.",
+    "Investigation was stopped by an explicit finalize instruction: the cxgbi CPL handler tails (cxgb4i.c 1340-1560, cxgb3i.c 830-900), the ath11k monitor-RX expand callers (dp_rx.c 4740-4790, 5350-5395), and the USB CDC-NCM pointer flow remain unresolved; the remaining ~90 driver pull sites listed in coverage_gaps were never deep-read."
+  ]
+}
