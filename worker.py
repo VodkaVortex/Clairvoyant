@@ -1164,8 +1164,8 @@ def main() -> int:
             finalize_prompt = (
                 "FINALIZE THIS INTENT NOW. Stop broad searching. Use the evidence already "
                 "collected in this Claude Code session and the checkpoint. Reports are "
-                "hypotheses: a verified shared-memory validation fetch followed by a later "
-                "independent fetch used for kernel state is reportable even when exploit "
+                "hypotheses: a candidate whose source evidence fits the Pattern and Branch "
+                "given at the start of this session is reportable even when exploit "
                 "impact is not fully proven; express uncertainty through confidence and "
                 "limitations instead of discarding the candidate. You may make at most four "
                 "targeted Read/Bash calls only to obtain exact source lines. Write the required "
