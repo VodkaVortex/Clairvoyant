@@ -410,6 +410,49 @@ def compact_source_text(value: str) -> str:
     return re.sub(r"\s+", "", value)
 
 
+def locate_source_quote(lines: list[str], quote: str,
+                        reported_start: object = None,
+                        reported_end: object = None) -> tuple[int, int, int] | None:
+    """Locate a model-supplied quote in the full public source file.
+
+    Reported line numbers are model-authored metadata, so they are used only
+    to choose among repeated source snippets.  They never decide whether a
+    real quote is accepted.
+    """
+    needle = compact_source_text(quote)
+    if not needle:
+        return None
+
+    compact_chars: list[str] = []
+    source_lines: list[int] = []
+    for line_number, line in enumerate(lines, 1):
+        for character in line:
+            if character.isspace():
+                continue
+            compact_chars.append(character)
+            source_lines.append(line_number)
+    haystack = "".join(compact_chars)
+
+    matches: list[tuple[int, int]] = []
+    offset = haystack.find(needle)
+    while offset >= 0:
+        matches.append((source_lines[offset], source_lines[offset + len(needle) - 1]))
+        offset = haystack.find(needle, offset + 1)
+    if not matches:
+        return None
+
+    if type(reported_start) is int and type(reported_end) is int:
+        def distance(match: tuple[int, int]) -> int:
+            start, end = match
+            if end < reported_start:
+                return reported_start - end
+            if start > reported_end:
+                return start - reported_end
+            return 0
+        matches.sort(key=lambda match: (distance(match), match[0], match[1]))
+    return matches[0][0], matches[0][1], len(matches)
+
+
 def collect_findings(output: Path, manifest: dict) -> tuple[list[dict], list[dict]]:
     public = output / "public"
     artifact_dir = output / "agent-state" / "findings"
@@ -431,47 +474,48 @@ def collect_findings(output: Path, manifest: dict) -> tuple[list[dict], list[dic
                     if snapshot not in manifest["snapshots"]:
                         raise ValueError("unknown snapshot")
                     path = safe_source_path(row.get("path"))
-                    start, end = row.get("start"), row.get("end")
-                    if type(start) is not int or type(end) is not int or not 1 <= start <= end:
-                        raise ValueError("invalid positive line range")
+                    reported_start, reported_end = row.get("start"), row.get("end")
                     source_path = public / "snapshots" / snapshot / path
                     lines = source_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if end > len(lines):
-                        raise ValueError("reported range exceeds file length")
-                    original_start, original_end = start, end
-                    start, end, normalization = normalize_finding_range(
-                        start, end, row.get("quote"), lines
-                    )
                     normalizations = []
-                    if normalization:
+                    submitted_quote = row.get("quote")
+                    if isinstance(submitted_quote, str) and submitted_quote.strip():
+                        located = locate_source_quote(
+                            lines, submitted_quote, reported_start, reported_end
+                        )
+                        if located is None:
+                            raise ValueError(
+                                "quote describes source text not present in the source file"
+                            )
+                        start, end, occurrences = located
+                        if end - start + 1 > MAX_FINDING_LINES:
+                            raise ValueError("source quote exceeds maximum finding length")
+                        quote = "\n".join(lines[start - 1:end])
                         normalizations.append({
                             "index": index,
-                            "method": normalization,
-                            "original_start": original_start,
-                            "original_end": original_end,
+                            "method": "source_quote_resolved",
+                            "reported_start": reported_start,
+                            "reported_end": reported_end,
                             "start": start,
                             "end": end,
+                            "occurrences": occurrences,
                         })
-                    selected = "\n".join(lines[start - 1:end])
-                    submitted_quote = row.get("quote")
-                    if not isinstance(submitted_quote, str) or not submitted_quote.strip():
-                        quote = selected
+                    else:
+                        start, end = reported_start, reported_end
+                        if (type(start) is not int or type(end) is not int
+                                or not 1 <= start <= end):
+                            raise ValueError("missing quote and invalid positive line range")
+                        if end > len(lines):
+                            raise ValueError("reported range exceeds file length")
+                        start, end, normalization = normalize_finding_range(
+                            start, end, None, lines
+                        )
+                        quote = "\n".join(lines[start - 1:end])
                         normalizations.append({
                             "index": index,
                             "method": "source_quote_generated",
                             "reason": "submitted quote was missing",
                         })
-                    elif submitted_quote in selected:
-                        quote = submitted_quote
-                    elif compact_source_text(submitted_quote) in compact_source_text(selected):
-                        quote = selected
-                        normalizations.append({
-                            "index": index,
-                            "method": "whitespace_normalized_source_quote",
-                            "reason": "submitted quote differed only in source whitespace",
-                        })
-                    else:
-                        raise ValueError("quote describes source text not present in the range")
                     confidence = row.get("confidence")
                     reason = row.get("reason")
                     if confidence not in ALLOWED_CONFIDENCE:
