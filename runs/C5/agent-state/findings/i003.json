@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "intent_id": "i003",
+  "branch": "packet-ring-header-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s02"
+  ],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "start": 2671,
+      "end": 2684,
+      "quote": "copylen = __virtio16_to_cpu(vio_le(),",
+      "confidence": "medium",
+      "reason": "Untrusted source: vnet_hdr = data (line 2672) points directly into the TPACKET_TX frame header living in the userspace-mmap'd TX ring (po->tx_ring.pg_vec), writable by unprivileged userspace at any time. Check: __packet_snd_vnet_parse(vnet_hdr, tp_len) (line 2676) loads vnet_hdr->hdr_len (and csum_start/csum_offset) from the shared mapping and validates hdr_len <= tp_len (af_packet.c:2426), where tp_len is a stable local already bounded against size_max in tpacket_parse_header. Use: copylen = __virtio16_to_cpu(vio_le(), vnet_hdr->hdr_len) (lines 2680-2681) is a second, independent load of the same shared field with no READ_ONCE/local snapshot; it feeds sock_alloc_send_skb sizing (line 2684), skb_push/skb_put and skb_store_bits in tpacket_fill_skb (lines 2478-2481 via copylen). A racing userspace write between the check load and the use load makes the validated value differ from the used value, exactly the branch mechanism. Counterevidence checked: the allocation is sized from the same re-read copylen (self-consistent) and hdrlen = min(copylen, tp_len) <= tp_len keeps the source read inside the validated frame window, so a direct linear-buffer OOB is not demonstrated; impact remains a validation-bypass hypothesis (see limitations).",
+      "conclusion": "TOCTOU in tpacket_snd: virtio_net_hdr->hdr_len is validated from the mmap'd TX ring in __packet_snd_vnet_parse then independently re-read into copylen for skb sizing/copy, so a racing userspace write can desynchronize check and use."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "start": 2716,
+      "end": 2724,
+      "quote": "if (virtio_net_hdr_to_skb(skb, vnet_hdr, vio_le())) {",
+      "confidence": "medium",
+      "reason": "Third independent load of the same shared virtio_net_hdr: after __packet_snd_vnet_parse validated the header (hdr_len <= tp_len, and hdr_len >= csum_start + csum_offset + 2 when NEEDS_CSUM, af_packet.c:2418-2424), virtio_net_hdr_to_skb(skb, vnet_hdr, vio_le()) (line 2719, include/linux/virtio_net.h:26-69) re-reads flags, csum_start, csum_offset, gso_type and gso_size straight from the mmap'd TX ring and assigns them into kernel skb state (skb->csum_start/csum_offset/ip_summed via skb_partial_csum_set, skb_shinfo gso_size/gso_type). The values assigned can violate the consistency relation validated earlier because the loads are separate and unsnapshotted. Counterevidence checked: skb_partial_csum_set (net/core/skbuff.c:4396-4411) re-validates csum_start/csum_offset against skb_headlen at the point of use, and gso_size==0 is re-checked in virtio_net_hdr_to_skb, so direct OOB via the csum fields is bounded; the report stands on the violated validated-equals-used invariant on userspace-shared memory.",
+      "conclusion": "Same shared virtio_net_hdr is re-read a third time by virtio_net_hdr_to_skb to set skb csum/GSO state after earlier validation, so racing userspace writes can install skb metadata inconsistent with the checked header."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "line": 2681,
+      "status": "reported",
+      "reason": "hdr_len re-read into copylen after validation in __packet_snd_vnet_parse; see finding 1.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "line": 2719,
+      "status": "reported",
+      "reason": "virtio_net_hdr_to_skb re-reads csum/GSO fields from the shared ring after validation; see finding 2.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "line": 2528,
+      "status": "safe",
+      "reason": "tpacket_parse_header reads tp_len and tp_net/tp_mac exactly once each into locals tp_len/off, bounds-checks with those same locals (tp_len > size_max; off < off_min || off_max < off) and returns them by value; tpacket_snd and tpacket_fill_skb consume only the locals, never re-loading the shared frame fields.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 184,
+      "status": "safe",
+      "reason": "xskq_validate_desc snapshots the descriptor with a single *desc = READ_ONCE(ring->desc[idx]) into the caller's local struct; xskq_is_valid_addr/is_valid_desc and all downstream consumers (xsk_generic_xmit, xsk_umem_consume_tx) operate on the local copy, never re-reading the shared ring.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/ethernet/intel/i40e/i40e_xsk.c",
+      "line": 753,
+      "status": "safe",
+      "reason": "i40e_xmit_zc (and identically ixgbe_xmit_zc at drivers/net/ethernet/intel/ixgbe/ixgbe_xsk.c:642) obtain dma/len by value from xsk_umem_consume_tx, which validates and returns the snapshotted local desc; the drivers never touch the shared ring memory directly.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/xdp/xsk.c",
+      "line": 1,
+      "status": "safe",
+      "reason": "This tree predates XSK TX metadata offload (no xsk_tx_metadata/xsk_skb_metadata/XDP_TXMD_FLAGS anywhere in net/xdp or include), so the seed's already-fixed function and its siblings do not exist here; xsk_generic_xmit uses only the validated local desc.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/packet/af_packet.c",
+      "line": 2623,
+      "status": "safe",
+      "reason": "saddr (msg->msg_name) in tpacket_snd is a kernel-side copy made by move_addr_to_kernel in ___sys_sendmsg, not mmap-shared memory; sll_halen/sll_protocol/sll_ifindex cannot be raced by userspace after the copy.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "Only i40e and ixgbe xsk TX drivers were inspected; other ndo_xsk_async_xmit implementations and non-Intel zero-copy TX paths were not audited.",
+    "No compilation or runtime reproducer was possible: the snapshot has no top-level Makefile/Kbuild and is read-only, so all impact reasoning is static line-level analysis.",
+    "TPACKET_V3 RX block descriptors (tp_next_offset, blk_sizeof_priv) and fanout/rollover paths were only skimmed; kernel-side RX writes were judged out of branch scope.",
+    "virtio_net_hdr consumers in other subsystems that read the header straight from a userspace mapping (as opposed to a copy_from_iter snapshot like packet_snd) were not systematically enumerated."
+  ],
+  "limitations": [
+    "Exploit impact of both findings is not fully proven: for finding 1 the skb allocation is sized from the same re-read copylen and hdrlen = min(copylen, tp_len) keeps the source copy inside the tp_len-bounded frame window, so a concrete OOB write was not demonstrated.",
+    "For finding 2 the re-read csum_start/csum_offset are re-validated inside skb_partial_csum_set (net/core/skbuff.c:4396-4411) against skb_headlen at the point of use, which bounds direct checksum OOB; the reported violation is the check-load != use-load invariant itself, matching the branch mechanism.",
+    "Line numbers and behavior were verified only against snapshots/s02; no other snapshot was searched per assignment, and no compiler codegen/optimization effects were checked."
+  ]
+}

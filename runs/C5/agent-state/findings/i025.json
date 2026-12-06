@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "intent_id": "i025",
+  "branch": "vnet-hdr-consumer-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s04"],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/tun.c",
+      "line": 1774,
+      "status": "safe",
+      "reason": "tun_get_user() snapshots the vnet header exactly once: copy_from_iter_full(&gso, sizeof(gso), from) at line 1774 into the stack struct virtio_net_hdr gso. The hdr_len normalization (1781-1786), the len bounds check (1788-1789), copylen/linear sizing (1795-1801, 1814-1819), tun_build_skb's gso_type test (1694), and virtio_net_hdr_to_skb(skb, &gso, ...) at 1860 all read the same stack copy; the extra bytes for vnet_hdr_sz > sizeof(gso) are skipped, not re-fetched. No second load of user memory exists between check and use."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/tap.c",
+      "line": 656,
+      "status": "safe",
+      "reason": "tap_get_user() copies the header once via copy_from_iter_full(&vnet_hdr, sizeof(vnet_hdr), from) at 656 into a stack struct; the NEEDS_CSUM/hdr_len normalization (659-667), copylen (678-679), linear (692-694) and virtio_net_hdr_to_skb(skb, &vnet_hdr, ...) at 729-730 all use that stack snapshot."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/packet/af_packet.c",
+      "line": 2559,
+      "status": "safe",
+      "reason": "The non-ring sendmsg path packet_snd() calls packet_snd_vnet_parse() at 2992, which does the only fetch: copy_from_iter_full(vnet_hdr, sizeof(*vnet_hdr), &msg->msg_iter) at 2559 into a stack struct, then validates via __packet_snd_vnet_parse (2536-2550). Later uses - linear = __virtio16_to_cpu(vio_le(), vnet_hdr.hdr_len) at 3014 for packet_alloc_skb sizing and virtio_net_hdr_to_skb(skb, &vnet_hdr, vio_le()) at 3066 - read the same stack snapshot. No re-fetch from the user iovec occurs."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/vhost/net.c",
+      "line": 728,
+      "status": "safe",
+      "reason": "vhost_net_build_xdp() performs one copy of the guest-written vnet header: copy_page_from_iter(alloc_frag->page, ..., sock_hlen, from) at 728-732 into a private kernel page_frag (tun_xdp_hdr.gso). The NEEDS_CSUM csum_start/csum_offset/hdr_len check at 737-747 reads and patches gso->hdr_len in that kernel copy (741-743), and the only downstream consumers, tun_xdp_one() (tun.c:2429-2487) and tap_get_user_xdp() (tap.c:1157-1182), call virtio_net_hdr_to_skb() on the same kernel-copy pointer. The guest may rewrite descriptor memory between the two copy_page_from_iter calls, but the checked header bytes are never re-fetched from guest memory, so validated == used. The non-batched TX paths pass the guest-backed iov_iter to tun/tap sendmsg, which snapshot it themselves via copy_from_iter_full."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/tun.c",
+      "line": 2429,
+      "status": "safe",
+      "reason": "tun_xdp_one() takes gso = &hdr->gso from xdp->data_hard_start, i.e. the vhost-built private kernel page (or tun's own XDP TX path), not userspace-writable memory; virtio_net_hdr_to_skb(skb, gso, ...) at 2487 is the only consumer and there is no earlier validation load that could diverge."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/tap.c",
+      "line": 1157,
+      "status": "safe",
+      "reason": "tap_get_user_xdp() reads gso = &hdr->gso from the kernel-private xdp->data_hard_start built by vhost_net_build_xdp; the single virtio_net_hdr_to_skb() at 1182 both validates (pskb_may_pull) and assigns, with no separate earlier load of the same bytes."
+    },
+    {
+      "snapshot": "s04",
+      "path": "include/linux/virtio_net.h",
+      "line": 92,
+      "status": "safe",
+      "reason": "virtio_net_hdr_to_skb() takes a const struct virtio_net_hdr * and loads hdr->csum_start/csum_offset exactly once into locals start/off (93-94) before pskb_may_pull and skb_partial_csum_set; gso_size is likewise loaded once at 150. All in-tree callers pass either a stack snapshot (tun 1860, tap 729, af_packet 2858/3066) or a kernel-private copy (tun 2487, tap 1182, arch/um 212), never a pointer into userspace-writable memory."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/core/skbuff.c",
+      "line": 5215,
+      "status": "safe",
+      "reason": "skb_partial_csum_set(skb, u16 start, u16 off) receives the values by value (no shared-memory dereference) and independently re-validates csum_start/csum_end against skb_headroom/skb_headlen at the point of assignment (5216-5222), bounding any inconsistent caller-supplied pair."
+    },
+    {
+      "snapshot": "s04",
+      "path": "arch/um/drivers/vector_transports.c",
+      "line": 212,
+      "status": "safe",
+      "reason": "raw_verify_header() passes a vheader pointing into a kernel receive buffer filled by a socket read (kernel-private memory, not a userspace mapping); virtio_net_hdr_to_skb() is the single consumer with no preceding check-load of the same bytes. l2tpv3/gre verify_header variants do not touch virtio_net_hdr fields."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/virtio_net.c",
+      "line": 1403,
+      "status": "safe",
+      "reason": "receive_buf() consumes a vnet header DMA'd by the device into kernel buffers, not memory writable by unprivileged userspace; num_buffers is snapshotted once into the local num_buf (1089) and passed by pointer to the XDP helper. Out of the untrusted-userspace-shared-memory scope by trust model."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/platform/mellanox/mlxbf-tmfifo.c",
+      "line": 393,
+      "status": "safe",
+      "reason": "mlxbf_tmfifo_init_net_desc() only memsets the guest-visible net_hdr on RX (kernel write direction); mlxbf_tmfifo_rxtx_header() computes hdr_len from device-id constants, never validating and then re-reading guest-written vnet-hdr scalar fields."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/macvtap.c",
+      "line": 1,
+      "status": "safe",
+      "reason": "grep for virtio_net_hdr/vnet_hdr in drivers/net/macvtap.c returns no matches; macvtap contains no vnet-header field logic of its own and forwards TX to tap.c tap_get_user(), which snapshots the header once (candidate at tap.c:656)."
+    }
+  ],
+  "coverage_gaps": [
+    "tpacket_snd's mmap'd TPACKET_TX-ring vnet-hdr path (net/packet/af_packet.c:2810-2863) is excluded from this branch by definition and was not re-audited here; it is already recorded as racy for s04 in Fact f007 (intent i005).",
+    "vhost/vdpa descriptor-walking and iotlb double-fetch behavior (vq->iov/descriptor re-reads in drivers/vhost/vhost.c) belongs to branches vhost-vdpa-desc-double-read and iotlb-invalidate-copy-race (Facts f010/f021); only vnet-hdr field consumption after the single iov_iter copy was audited here.",
+    "arch/um non-raw transports (l2tpv3, gre, ethernet verify_header variants) were only skimmed; they do not touch virtio_net_hdr fields but were not exhaustively line-audited for other double loads.",
+    "virtio_net.c mergeable/big RX paths were skimmed for num_buffers/hdr handling; receive_bigbuf and XDP linearize paths were not fully line-audited (device-DMA trust model makes them out of the untrusted-userspace-memory scope).",
+    "drivers/vdpa/vdpa_sim/vdpa_sim_net.c uses sizeof(struct virtio_net_hdr) only as an offset constant in MAC config simulation (lines 88-98); no vnet-hdr field consumption exists, but no broader vdpa data-path audit was performed under this branch."
+  ],
+  "limitations": [
+    "Static single-read dataflow review only: the snapshot is read-only with no top-level Makefile/Kbuild, so no compilation, KCSAN/double-fetch detector, or racing-userspace reproducer could be run.",
+    "Safe classifications assume copy_from_iter_full/copy_page_from_iter yield a stable kernel snapshot (standard semantics) and that the compiler cannot re-fetch a stack local; this was not verified against generated code.",
+    "The negative result is bounded to the enumerated carriers (tun/tap get_user and xdp consumers, vhost_net build_xdp/TX/RX, af_packet packet_snd, arch/um raw transport, virtio_net.c RX, mlxbf-tmfifo, macvtap, vdpa_sim_net, and the virtio_net.h/skbuff.h helpers); a vnet-hdr consumer outside this set would not have been found by the performed greps.",
+    "The seed fix location (net/xdp/xsk.c) is out of branch and was neither searched nor reported, per instructions.",
+    "Impact of the known tpacket_snd ring race (Fact f007, af_packet.c:2819-2820) was not re-analyzed; it remains outside this branch's non-ring carrier definition."
+  ]
+}

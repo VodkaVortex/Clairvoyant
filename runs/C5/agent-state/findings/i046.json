@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "intent_id": "i046",
+  "branch": "vmci-misc-mmap-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "start": 2555,
+      "end": 2567,
+      "quote": "\twritten = (size_t) (free_space > buf_size ? buf_size : free_space);\n\ttail = vmci_q_header_producer_tail(produce_q->q_header);\n\tif (likely(tail + written < produce_q_size)) {\n\t\tresult = qp_memcpy_to_queue_iter(produce_q, tail, from, written);",
+      "confidence": "medium",
+      "reason": "Untrusted source: produce_q->q_header is a page pinned out of a VMX userspace VA via get_user_pages_fast(..., FOLL_WRITE, ...->u.h.header_page) (vmci_queue_pair.c:658-676) and vmap'd as q_header (758-766), reachable with no capability check through IOCTL_VMCI_QUEUEPAIR_ALLOC's in-ioctl page_store (vmci_host.c:484-501), QUEUEPAIR_SETVA -> vmci_qp_broker_map guest_mem (2212-2270) and QUEUEPAIR_SETPAGEFILE -> vmci_qp_broker_set_page_store (1963); the VMX process can write producer_tail/consumer_head at any time. Violated invariant: vmci_q_header_free_space(produce_q->q_header,...) at 2555 loads tail/head from the shared header and enforces tail,head < produce_q_size (vmci_defs.h:919-923), but line 2565 performs a second, independent vmci_q_header_producer_tail load of the same shared field into 'tail' with no READ_ONCE/local snapshot, so the validated value is not the used value. Unsafe use: 'tail' feeds qp_memcpy_to_queue_iter(produce_q, tail, ...) whose page_index=(tail+bytes)/PAGE_SIZE indexes kernel_if->u.h.page[] (331-377) with no clamp, and tail also selects the wrap branch tmp=produce_q_size-tail. A racing rewrite of producer_tail between 2555 and 2565 desynchronizes check and use, driving a copy at an out-of-range offset into the pinned page array (page read past the array -> out-of-bounds kmap of an adjacent struct page, then copy_from_iter_full into it), i.e. kernel memory corruption. Counterevidence checked: qp_lock (queue mutex) only excludes other kernel users of this qpair, not the userspace writer of the pinned pages; guest-side queues allocate their own dma pages so only host-registered user memory is affected; vmci_qpair_enquev's only in-tree caller is net/vmw_vsock/vmci_transport.c:1866.",
+      "conclusion": "qp_enqueue_locked validates produce_q->q_header tail/head via vmci_q_header_free_space then re-loads producer_tail from the same VMX-pinned user page into a second unclamped offset for qp_memcpy_to_queue_iter, so a racing rewrite of the shared header desynchronizes check and use and drives an out-of-range copy into the pinned page array."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "start": 2622,
+      "end": 2640,
+      "quote": "\tread = (size_t) (buf_ready > buf_size ? buf_size : buf_ready);\n\thead = vmci_q_header_consumer_head(produce_q->q_header);\n\tif (likely(head + read < consume_q_size)) {\n\t\tresult = qp_memcpy_from_queue_iter(to, consume_q, head, read);",
+      "confidence": "medium",
+      "reason": "Same provenance: produce_q->q_header/consume_q->q_header are user pages pinned via qp_host_get_user_memory (658-676, FOLL_WRITE) and vmap'd (758-766) for any queue pair registered by a /dev/vmci ioctl with no capability check. Violated invariant: vmci_q_header_buf_ready(consume_q->q_header, produce_q->q_header, consume_q_size) at 2622 internally loads consumer_head via vmci_q_header_free_space and enforces it is < consume_q_size (vmci_defs.h:919-923), but line 2638 re-loads vmci_q_header_consumer_head(produce_q->q_header) as a separate access into 'head', with no cached snapshot. Unsafe use: 'head' is passed to qp_memcpy_from_queue_iter(to, consume_q, head, read) (2640/2646/2648) whose page_index=(head+bytes)/PAGE_SIZE indexes kernel_if->u.h.page[] unclamped (379-425) and also selects the wrap branch tmp=consume_q_size-head; a racing write of consumer_head between 2622 and 2638 makes the copy read from an out-of-range pinned page and copy_to_iter it to the socket reader (kernel OOB read/info disclosure, plus unclamped kmap of an adjacent struct page). Counterevidence checked: update_consumer's vmci_q_header_add_consumer_head (2657) writes via vmci_qp_add_pointer, which re-reads the shared pointer, so even the head update itself trusts the shared field; the queue mutex and qp_map_queue_headers serialize only kernel accessors; in-tree callers are vmci_qpair_dequev/peekv -> net/vmw_vsock/vmci_transport.c:1849-1851.",
+      "conclusion": "qp_dequeue_locked validates consumer_head through vmci_q_header_buf_ready then re-loads it from the same VMX-pinned user header page as a second unclamped copy offset for qp_memcpy_from_queue_iter, so a racing rewrite desynchronizes check and use and drives an out-of-range read into the vsock reader."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2888,
+      "status": "safe",
+      "reason": "vmci_qpair_get_produce_indexes and the other index/free-space accessors (2820-3020) load each shared field exactly once through vmci_q_header_get_pointers/vmci_q_header_free_space into locals and only compare/return them; they never re-load a validated field for a second use, so no check-use split exists there.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 320,
+      "status": "safe",
+      "reason": "Guest-side (in-VM) queue pairs allocate their own dma_alloc_coherent pages and set q_header = kernel_if->u.g.vas[0] (277-320); guest user processes have no mmap on /dev/vmci (vmuser_fops only open/release/poll/ioctl), so the guest endpoint path has no userspace-writable header page and the double loads there are benign.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_host.c",
+      "line": 914,
+      "status": "safe",
+      "reason": "vmci_host_unlocked_ioctl copies each ioctl struct in once with copy_from_user and the queue-pair handlers pass the copied ppn_va/produce_va/consume_va values to the broker; no field is fetched a second time from userspace after validation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/vmw_vmci/vmci_datagram.c",
+      "line": 1,
+      "status": "unresolved",
+      "reason": "The datagram/context/doorbell control structures were only grepped for q_header references (none found) and vmci_transport_recv_stream_cb/dgram_cb were read for size use (VMCI_DG_SIZE on an already-queued kernel copy), but vmci_datagram.c/vmci_context.c/vmci_doorbell.c were not line-audited for any other guest-writable control field loaded once for validation and re-loaded for use.",
+      "conclusion": "Follow up by line-auditing vmci_datagram.c/vmci_context.c/vmci_doorbell.c (especially the SET_NOTIFY notification page pinned from userspace) for a shared control field whose validation load and use load are separate accesses."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/misc/hpilo.c",
+      "line": 1,
+      "status": "unresolved",
+      "reason": "The branch names hpilo FIFO control blocks, genwqe/fastrpc memory-mapped contexts, ivshmem, fpga/dfl, firewire amdtp iso rings and uio clients as adjacent surfaces; none of these were opened in this session, so no positive or negative conclusion exists for them in s01.",
+      "conclusion": "Follow up by auditing hpilo's mmio FIFO control-block reads, genwqe/fastrpc mapped context fields, ivshmem/dfl BAR-shared structures and firewire amdtp iso packet descriptors in this tree for a single validated load followed by an independent re-load used for pointer arithmetic or copy sizes."
+    }
+  ],
+  "coverage_gaps": [
+    "VMCI datagram/context/doorbell control structures (vmci_datagram.c, vmci_context.c, vmci_doorbell.c and the SET_NOTIFY pinned notification page in vmci_host.c) were only grepped for q_header references, not line-audited for other shared-field double loads.",
+    "The adjacent misc devices named by the branch (hpilo FIFO control blocks, genwqe and fastrpc memory-mapped contexts, ivshmem, fpga/dfl, firewire amdtp iso rings, uio clients beyond tcmu) were not opened in s01 within this session's budget.",
+    "The reachability of the pinned header pages by a non-VMX (unprivileged host) process was not established: /dev/vmci is a misc device with no capability check in vmci_host_open, but whether any deployment exposes it beyond the VMX user depends on the host userland, which the source tree cannot answer."
+  ],
+  "limitations": [
+    "Both findings are static-source hypotheses: no compilation, KCSAN/double-fetch build, or racing reproducer was possible because snapshots/s01 is a read-only tree with no top-level Makefile/Kbuild, so the window between the 2555/2622 validation loads and the 2565/2638 use loads is established by code structure, not execution.",
+    "The untrusted-writer model requires a process able to write the pinned queue pages: by design that is the VMX process (a privileged host component), so practical exploitability rests on /dev/vmci being reachable by an unprivileged process or on a compromised VMX, which the tree cannot confirm; the absence of a capability check on the ioctls is noted as counterevidence to a hard trust boundary.",
+    "Impact is bounded to C-source semantics: nothing forces the validation load and the use load to remain distinct machine loads (the compiler may merge them) and nothing prevents re-fetching; the out-of-range page_index consequence assumes the unclamped (tail|head)/PAGE_SIZE index into kernel_if->u.h.page[], which was verified by reading qp_memcpy_to_queue_iter/qp_memcpy_from_queue_iter but not by execution.",
+    "For the dequeue finding, the demonstrated direction is an out-of-range read from the pinned page array copied to the socket reader; a write-past-array outcome on the enqueue side additionally depends on kmap_local_page succeeding on an adjacent struct page, which was not verified.",
+    "The seed fix (caching csum_start/csum_offset into locals in net/xdp/xsk.c) was treated as demonstration only and never searched for or reported under this branch; the io_uring/af_packet/xsk/vhost surfaces covered by sibling intents were not re-searched."
+  ]
+}

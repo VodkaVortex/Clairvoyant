@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "intent_id": "i005",
+  "branch": "packet-ring-header-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "net/packet/af_packet.c",
+      "start": 2819,
+      "end": 2820,
+      "quote": "\t\t\tcopylen = __virtio16_to_cpu(vio_le(),\n\t\t\t\t\t\t    vnet_hdr->hdr_len);",
+      "confidence": "medium",
+      "reason": "Untrusted source: vnet_hdr points into the AF_PACKET TPACKET_TX ring frame (ph), which is mmap'd writable by unprivileged userspace (tpacket_snd() runs on po->tx_ring frames). Violated invariant: __packet_snd_vnet_parse() (af_packet.c:2546 'if (__virtio16_to_cpu(vio_le(), vnet_hdr->hdr_len) > len) return -EINVAL;') validates hdr_len against tp_len, but tpacket_snd() then performs a second independent load of the same shared field at 2819-2820 ('copylen = __virtio16_to_cpu(vio_le(), vnet_hdr->hdr_len);') with no READ_ONCE/local caching, so the check and use are not the same value. Unsafe use: copylen sizes sock_alloc_send_skb(hlen+tlen+sizeof(sockaddr_ll)+(copylen-dev->hard_header_len)) at 2823-2826 and tpacket_fill_skb()'s skb_put(skb, copylen - dev->hard_header_len) + skb_store_bits(skb, 0, data, min(copylen, tp_len)) at 2597-2603. A racing userspace thread that sets a large hdr_len between the 2546 check and the 2819 load can make copylen far exceed the already-validated tp_len (bounded only by size_max), driving a skb_put overflow / skb_store_bits copy that reads past the end of the TX ring frame mapping into kernel memory and writes attacker-influenced ring content past the skb linear region. Counterevidence checked: (1) tpacket_fill_skb passes tp_len by value from the local, so the *length* check itself is not racy - only copylen is; (2) copylen also participates in dev_validate_header but that runs after the skb_put; (3) virtio_net_hdr_to_skb() at 2858 later rereads csum fields but pskb_may_pull first pulls into private skb data and skb_partial_csum_set() re-bounds csum by skb headlen, so the later checksum consumer is separately guarded; the alloc/copy overflow at 2819-2826 is not covered by any such re-validation; (4) packet_snd() (non-ring path, 2934+) copies the vnet header from the msghdr iovec via copy_from_iter_full into a stack local, which is the correct caching pattern and does not share this flaw.",
+      "conclusion": "tpacket_snd() re-reads vnet_hdr->hdr_len from the user-mmap'd TPACKET_TX ring after __packet_snd_vnet_parse() validated it, so a racing userspace write can inflate copylen and overflow skb_put/skb_store_bits sizing and copy in tpacket_fill_skb()."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "include/linux/virtio_net.h",
+      "line": 67,
+      "status": "safe",
+      "reason": "virtio_net_hdr_to_skb() rereads csum_start/csum_offset/gso_size from the shared header, but it first does pskb_may_pull(skb, needed) so the dissect/copy path operates on private skb linear data, and skb_partial_csum_set() (net/core/skbuff.c:5215) independently re-bounds csum_start+csum_offset by skb_headlen(skb); the gso block also re-checks against skb->len. Each re-read is re-validated before use, so the check-then-use pair is closed for this consumer.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 199,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc() does a single struct assignment '*desc = ring->desc[idx]' then validates that local copy via xskq_cons_is_valid_desc()/xp_validate_desc(); all downstream consumers (xsk_build_skb, xsk_build_skb_zerocopy) dereference the local 'desc', never the ring memory, so the validated value is the used value.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk.c",
+      "line": 489,
+      "status": "safe",
+      "reason": "xsk_build_skb() uses desc->len/addr from the local validated struct copy; grep shows this snapshot has no xsk_tx_metadata/XDP_TXMD/csum metadata consumer in net/xdp at all, so no seed-analogous metadata reread exists in the XSK path of this tree.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/packet/af_packet.c",
+      "line": 2659,
+      "status": "safe",
+      "reason": "tpacket_parse_header() reads tp_len (and tp_net/tp_mac when tp_tx_has_off) once into local 'int tp_len'/'int off' and returns them by value; tpacket_snd()/tpacket_fill_skb() then use only the local copies, so the frame-length and offset bounds checks cannot be bypassed by a concurrent ring write.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/packet/af_packet.c",
+      "line": 2748,
+      "status": "safe",
+      "reason": "saddr comes from msg->msg_name (kernel-copied msghdr scratch from the syscall, not the mmap'd ring) in tpacket_snd(), and packet_snd() additionally move_addr_to_kernel()s it; sll_halen check at 2748 is racy against itself but operates on non-shared kernel memory, so it is outside this branch's shared-memory threat model.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "Driver-side AF_XDP TX consumers other than mlx5 (snapshot s04 has no XDP_TXMD metadata feature; only drivers/net/ethernet/mellanox/mlx5/core/en/xsk/tx.c matched xsk buffer helpers and was not line-audited for ring-header rereads).",
+    "Other mmap-shared control areas reachable from packet sockets (PACKET_TX_RING/PACKET_RX_RING status words, tpacket_rcv RX header writes) were only skimmed; RX-side writes to shared headers were not audited for read-back-after-write races."
+  ],
+  "limitations": [
+    "No dynamic reproducer was built; the copylen race window is a static hypothesis based on the ordering of the 2546 validation load, the 2819-2820 re-read, and the 2823/2597-2603 uses, so exploitability (skb_put overflow vs. only oversized allocation plus OOB read from the mapping) is not proven.",
+    "Cannot confirm from a source snapshot whether the compiler or barrier ordering could merge the two hdr_len loads; if merged, the race would narrow to the copylen-vs-tp_len inconsistency window only.",
+    "The seed fix (xsk_skb_metadata caching) is not present in this tree and was treated as demonstration only, per instructions."
+  ]
+}

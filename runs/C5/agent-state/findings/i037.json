@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "intent_id": "i037",
+  "branch": "perf-bpf-ring-ctrl-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "sound/core/pcm_lib.c",
+      "start": 2243,
+      "end": 2271,
+      "quote": "appl_ptr = READ_ONCE(runtime->control->appl_ptr);\n\t\tappl_ofs = appl_ptr % runtime->buffer_size;",
+      "confidence": "medium",
+      "reason": "Untrusted source: runtime->control is the snd_pcm_mmap_control page mapped into userspace by snd_pcm_mmap_control()/snd_pcm_mmap_control_fault (sound/core/pcm_native.c:3687-3717) which never clears VM_WRITE, so an unprivileged owner of the PCM fd can rewrite control->appl_ptr at any time (drivers with SNDRV_PCM_INFO_EXPLICIT_SYNC/SYNC_APPLPTR deny this mmap, pcm_native.c:3736-3749). Violated invariant: at 2243 avail = snd_pcm_avail(substream) computes the transfer bound from a plain load of runtime->control->appl_ptr (snd_pcm_capture_avail, include/sound/pcm.h:814), while the offset actually used for the copy comes from a second independent load of the same shared field at 2267 (READ_ONCE -> appl_ofs = appl_ptr % buffer_size -> cont -> writer() offset into runtime->dma_area, then pcm_lib_apply_appl_ptr advances the re-read value). Two distinct C-source loads of one user-writable control field between derivation and use, no single cached snapshot. Unsafe use: writer()/copy_user transfer at appl_ofs and the subsequent appl_ptr advance. Consequence: a racing userspace write between the two loads makes the kernel transfer frames at a window inconsistent with the availability that authorized them, overwriting unread frames of the stream's own dma_area on playback or exposing stale frames on capture, plus appl_ptr/hw_ptr desync. Counterevidence checked: frames is clamped to cont derived from the re-read value and appl_ofs is reduced modulo buffer_size, so appl_ofs+frames <= buffer_size and no out-of-dma_area access was demonstrated; snd_pcm_stream_lock_irq is held across the loop so only a direct userspace write to the shared page (not a competing ioctl) can interleave; compiler codegen (possible load merging) was not verified.",
+      "conclusion": "__snd_pcm_lib_xfer bounds frames with avail from a plain control->appl_ptr load but copies at an offset from a second READ_ONCE of the same user-writable mmap'd control field, so a racing userspace write desynchronizes the PCM window (in-buffer overwrite/stale-frame exposure, not proven OOB)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 195,
+      "status": "safe",
+      "reason": "perf_output_begin loads user_page->data_tail once with READ_ONCE into local tail, uses that same local for ring_buffer_has_space and head advance; perf_output_put_handle only writes data_head. No second load of the shared field between check and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 425,
+      "status": "safe",
+      "reason": "perf_aux_output_begin loads user_page->aux_tail once with READ_ONCE into a local used for the CIRC_SPACE size computation and wakeup decision; handle->size is derived from that single snapshot.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/events/core.c",
+      "line": 6415,
+      "status": "safe",
+      "reason": "perf_mmap loads user_page->aux_offset and aux_size once each with READ_ONCE into locals (6415-6416) and validates/uses those locals; arch userpg writers (arch/x86/events/core.c:2712-2745) are kernel->user writes only.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/bpf/ringbuf.c",
+      "line": 661,
+      "status": "safe",
+      "reason": "__bpf_user_ringbuf_peek snapshots producer_pos, consumer_pos and the record header len with smp_load_acquire into locals, validates total_len against prod_pos-cons_pos and ring size, and derives *sample/*size from those cached locals; __bpf_user_ringbuf_sample_release re-reads consumer_pos but the busy-bit serializes it and only adds rounded_size.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/bpf/ringbuf.c",
+      "line": 476,
+      "status": "safe",
+      "reason": "bpf_ringbuf_commit loads consumer_pos once with smp_load_acquire, masks it, and only compares it to rec_pos for the wakeup decision; no offset/length is re-derived from a second load. The user-mmap-able pages are consumer_pos (kern ringbuf) and producer_pos+data (user ringbuf), each read once per decision.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "sound/core/pcm_native.c",
+      "line": 2948,
+      "status": "safe",
+      "reason": "forward_appl_ptr/rewind_appl_ptr read control->appl_ptr once, clamp with runtime->boundary, and hand the local to pcm_lib_apply_appl_ptr which re-validates (appl_ptr >= boundary, NO_REWINDS diff <= buffer_size); capture side pcm_lib.c:53 also uses READ_ONCE once for silence handling.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "sound/core/oss/pcm_oss.c",
+      "line": 1712,
+      "status": "safe",
+      "reason": "The OSS sync path reads control->appl_ptr once to size a silence fill and then delegates to snd_pcm_lib_write, which re-enters __snd_pcm_lib_xfer (the separately reported site); the single read here only feeds a modulo against period_size with no pointer use of its own.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "arch/x86/kvm/x86.c",
+      "line": 11676,
+      "status": "safe",
+      "reason": "sync_regs reads each kvm_dirty_regs bit once per branch and consumes the shared regs blob through __set_regs/__set_sregs/__set_vcpu_events converters; the '&= ~bit' clear is a separate field update, not a check-then-use double fetch of a bounds/offset field; complete_userspace_rdmsr (1963) similarly reads msr.error/msr.data once for MSR completion with no memory-safety use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "virt/kvm/coalesced_mmio.c",
+      "line": 75,
+      "status": "safe",
+      "reason": "coalesced_mmio_write READ_ONCEs ring->last into insert, bounds-checks insert against KVM_COALESCED_MMIO_MAX before ring->coalesced_mmio[insert] stores, and coalesced_mmio_has_room loads ring->first once; this is the cached-snapshot pattern the branch asks for, independent of whether userspace can map the ring page writable (kvm_main.c:3808 mmap guard not read).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2565,
+      "status": "unresolved",
+      "reason": "qp_enqueue_locked validates free_space via vmci_q_header_free_space (2555), which loads producer_tail/consumer_head and rejects tail or head >= produce_q_size (include/linux/vmw_vmci_defs.h:913-933), but line 2565 re-loads producer_tail from produce_q->q_header and feeds it to qp_memcpy_to_queue_iter as the copy offset - a genuine check-load != use-load double fetch with no READ_ONCE or snapshot. Header pages come from qp_host_register_user_memory, which pins produce_uva/consume_uva user pages with get_user_pages_fast (650-711), so they stay writable by the process that registered them; I could not establish within budget which callers (trusted VMX host peer vs unprivileged /dev/vmci or guest ioctl path) can reach this enqueue with user-registered headers.",
+      "conclusion": "Follow up the reachability of qp_enqueue_locked with user-registered header pages (vmci_qpair_enqueue callers and /dev/vmci VMCI_QUEUEPAIR_ALLOC guest ioctl): if an unprivileged process can register and then write produce_q->q_header->producer_tail, the second load at 2565 escapes the free_space size check and drives the copy offset."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2638,
+      "status": "unresolved",
+      "reason": "qp_dequeue_locked validates buf_ready via vmci_q_header_buf_ready (2622) whose free_space core loads consume_q->producer_tail and produce_q->consumer_head and rejects either >= consume_q_size, then line 2638 independently re-loads consumer_head from produce_q->q_header and uses it as the qp_memcpy_from_queue_iter offset - same double-fetch shape as the enqueue side, same unverified attacker model for the pinned user header page.",
+      "conclusion": "Follow up whether consume-side header pages registered by qp_host_register_user_memory are writable by an untrusted peer: if so the re-read consumer_head at 2638 escapes the vmci_q_header_buf_ready validation window and drives the dequeue copy offset."
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/kcov.c",
+      "line": 476,
+      "status": "safe",
+      "reason": "kcov_mmap maps kcov->area read-only-constrained only by vm_insert_page of vmalloc pages; kernel consumers write the area (kcov_move_area, write_comp_data) and userspace reads it - the kernel never loads a control scalar (mode/size live in struct kcov, not in the mapped area) back from the shared area to make a decision, so no check/use split exists on the mapped header words.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "kvm_vm_mmap's writability guard for the coalesced-MMIO ring page (virt/kvm/kvm_main.c around 3800-3812) was not read; the single-load pattern in coalesced_mmio.c holds either way, but userspace-writability of that ring was not confirmed.",
+    "Other mmap-shared kernel/user control pages in s04 (DRM/GEM userptr areas, infiniband doorbell/user pages, firewire amdtp, hpilo, genwqe, fastrpc, uio clients) were only grep-surveyed for ring-control double loads, not line-audited.",
+    "perf rb->user_page consumers outside kernel/events were located only via 'user_page->' and 'data_tail/aux_tail/aux_offset' greps; a PMU driver reading the user page through an aliased pointer spelling would not have matched.",
+    "io_uring, AF_PACKET, XDP and vhost/vdpa shared rings were excluded per branch definition and are covered by sibling intents/Facts (f013, f007, f029, f036, f041); their exclusion here is not evidence of absence in s04."
+  ],
+  "limitations": [
+    "Static single-read dataflow review of one read-only snapshot with no top-level Makefile/Kbuild: no compilation, KCSAN/double-fetch build, or racing userspace reproducer was run, so load-separation conclusions rest on source reading, not generated code.",
+    "The reported ALSA finding is not a demonstrated out-of-bounds: appl_ofs is reduced modulo runtime->buffer_size and frames is clamped to cont, so the demonstrated effect is a desynchronized transfer window inside the user's own dma_area plus appl_ptr state inconsistency, not proven kernel memory corruption.",
+    "Control-mmap exposure of the ALSA finding depends on pcm_control_mmap_allowed() (drivers lacking SNDRV_PCM_INFO_EXPLICIT_SYNC/SYNC_APPLPTR) and coherent-mmap support; the set of in-tree drivers permitting the control mmap was not enumerated.",
+    "The compiler could merge the plain control->appl_ptr load inside snd_pcm_avail with the READ_ONCE at pcm_lib.c:2267; nothing in the source forces them to stay distinct (which is itself the defect shape), but codegen was not verified and merging would narrow the window.",
+    "The two VMCI queue-header sites are unresolved, not reported: the double loads are confirmed in source (vmci_defs.h:913-933 validation vs vmci_queue_pair.c:2565/2638 use), but unprivileged writability of the pinned header pages was not established because the reachable caller chain (VMX host peer vs unprivileged guest /dev/vmci ioctl) was not traced within budget.",
+    "The seed fix (READ_ONCE caching of csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and never searched for or reported under this branch."
+  ]
+}

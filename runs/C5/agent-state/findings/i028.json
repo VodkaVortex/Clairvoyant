@@ -1,0 +1,83 @@
+{
+ "version": 1,
+ "intent_id": "i028",
+ "branch": "packet-rx-ring-readback",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s03"
+ ],
+ "findings": [
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "start": 2887,
+   "end": 2896,
+   "quote": "if (err && __packet_get_status(po, ph) ==\n\t\t\t\t   TP_STATUS_AVAILABLE) {\n\t\t\t\t/* skb was destructed already */\n\t\t\t\tskb = NULL;\n\t\t\t\tgoto out_status;",
+   "confidence": "medium",
+   "reason": "Untrusted source: the TX ring frame status word lives in memory that packet_mmap() (af_packet.c:4588-4636) inserts into the user vma with vm_insert_page, so userspace can rewrite it at any time. Violated invariant: tpacket_snd() publishes its own live-skb state by writing TP_STATUS_SENDING into that shared word at line 2883 (__packet_set_status, after skb->destructor = tpacket_destruct_skb at 2882 and packet_inc_pending at 2884), then after packet_xmit() returns an error (line 2887, e.g. qdisc drop/NET_XMIT_DROP with errno) it performs a SECOND, independent load of the same shared word via __packet_get_status at 2891 and treats TP_STATUS_AVAILABLE as proof the destructor already ran. The kernel's record (SENDING write) and the decision basis (AVAILABLE read) are two separate non-atomic accesses to user-writable memory with no kernel-local snapshot of skb liveness. Unsafe use: the re-read value drives skb lifetime control flow - skb = NULL at 2894 makes out_status (2911-2912) skip kfree_skb, and the forged AVAILABLE also becomes the ring state userspace observes. Consequence: a racing userspace thread writing TP_STATUS_AVAILABLE into the frame between 2883 and 2891 makes the kernel leak the live skb, leak tx_ring.pending_refcnt (so packet_read_pending at 2803 never drains and subsequent tpacket_snd blocks or returns -ETIMEDOUT forever), and leak sk_wmem_alloc (socket memory exhaustion DoS); symmetrically a late real destructor write re-collides with out_status's __packet_set_status at 2911. Counterevidence checked: err must be nonzero (err>0 net_xmit_errno or negative), so the window needs a qdisc drop/congestion event, which is attacker-influenceable via queue flooding but not unconditional; on the non-raced path the check is correct because only tpacket_destruct_skb writes AVAILABLE (2891's assumption is valid absent the race); tp_len/vnet fields in this function were verified safe (vnet_hdr is memcpy'd to a stack local at 2830 before __packet_snd_vnet_parse, and all uses read that copy), so this handshake is the residual readback in the s03 TX path; no compilation or reproducer was possible (snapshot has no top-level Makefile/Kbuild and is read-only), so distinctness of the two C accesses vs. compiler merging is argued from source structure (two separate function calls around packet_xmit), not from codegen.",
+   "conclusion": "tpacket_snd re-reads the user-writable mmap'd TX ring status word after packet_xmit error; a forged TP_STATUS_AVAILABLE between the TP_STATUS_SENDING write and the re-read makes the kernel skip kfree_skb, leaking the skb, pending refcount and sk_wmem_alloc (DoS)."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 2891,
+   "status": "reported",
+   "reason": "See finding: 2883 __packet_set_status(TP_STATUS_SENDING) vs 2891 __packet_get_status read-back of the same user-writable frame word driving skb=NULL/out_status control flow.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 659,
+   "status": "safe",
+   "reason": "init_prb_bdqc copies req_u->req3.tp_sizeof_priv into the kernel struct tpacket_kbdq_core (blk_sizeof_priv); every later use (max_frame_len at 662, prb_open_block at 855/863/865) reads the kernel copy, never the mmap'd block header, so no double read of shared memory.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 2660,
+   "status": "safe",
+   "reason": "tpacket_parse_header reads shared tp_next_offset exactly once and only rejects nonzero values ('variable sized slot not supported'); no second load, no pointer arithmetic derived from it.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 2830,
+   "status": "safe",
+   "reason": "vnet_hdr is memcpy'd from the ring frame into the stack local 'vnet_hdr' before __packet_snd_vnet_parse validation, and copylen (2838) and virtio_net_hdr_to_skb (2874) consume the stack copy, so the s02-style hdr_len re-read (Fact f004) does not exist in s03.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 926,
+   "status": "safe",
+   "reason": "prb_dispatch_next_block (915-934), prb_retire_current_block (940-963) and prb_lookup_block (1118-1127) read BLOCK_STATUS from the shared block header, but each read is a single comparison against a kernel-defined constant to pick the next kernel action; no previously validated value is re-used after a second load, and the RX frame pointer comes from the kernel-owned pkc->nxt_offset, not from shared fields.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 4283,
+   "status": "safe",
+   "reason": "packet_poll's packet_previous_rx_frame/packet_current_frame and tpacket_rcv's __packet_rcv_has_room (1258-1290) consume ring status via single __packet_get_status/BLOCK_STATUS comparisons for room/poll decisions only; the returned frame pointer is used only as a boolean, never for pointer arithmetic on a re-read field.",
+   "conclusion": ""
+  }
+ ],
+ "coverage_gaps": [
+  "RX-side TPACKET_V3 tpacket_rcv block/frame navigation in s03 was fully line-audited (prb_open_block, prb_fill_curr_block, __packet_lookup_frame_in_block) and found to use only kernel-owned offsets (pkc->nxt_offset/prev), but the snapshot's header layout was not diffed against upstream fixes, so an upstream-later rework of this code would not be reflected here.",
+  "Other AF_PACKET mmap-adjacent readback surfaces (PACKET_ROLLOVER_STATS getsockopt, packet_diag.c netlink dumps of ring state) were only skimmed; packet_diag.c (267 lines) was grep-checked for ring field reads but not line-audited end to end.",
+  "XSK/AF_XDP ring consumers in net/xdp and drivers were out of scope for this packet-socket branch; the seed site (net/xdp/xsk.c xsk_skb_metadata READ_ONCE caching) is present in s03 and was treated as demonstration only, never reported.",
+  "No compilation, KCSAN/double-fetch build, or racing userspace reproducer was possible: snapshots/s03 is a read-only source tree with no top-level Makefile/Kbuild, so all conclusions are static line-level dataflow reading."
+ ],
+ "limitations": [
+  "The reported tpacket_snd handshake finding is a control-state desync (kernel stores status into the mmap'd ring, later reads it back to drive a skb-lifetime decision), not an offset/length feeding pointer arithmetic; the concrete impact established is a leaked skb plus pending_refcnt/sk_wmem_alloc mis-accounting (socket memory exhaustion/DoS), and a path to memory corruption was not investigated.",
+  "The race window requires packet_xmit() to return a nonzero errno (qdisc drop or congestion) while a racing userspace thread writes TP_STATUS_AVAILABLE into the exact TX frame between the 2883 WRITE_ONCE and the 2891 READ_ONCE; no timing analysis or reproducer was built to show the window is practically winnable.",
+  "The analysis assumes C-source-level distinct memory accesses: nothing in the source forces the 2883 store and the 2891 load to remain separate on weakly-ordered architectures, and compiler reordering/merging could narrow (not widen) the window; codegen was not verified.",
+  "Only net/packet/af_packet.c (and grep-level checks of net/packet/diag.c and net/xdp) in snapshots/s03 were audited; packet-ring-like mmap surfaces in other subsystems were not searched in this intent."
+ ]
+}

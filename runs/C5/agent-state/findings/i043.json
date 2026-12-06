@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "intent_id": "i043",
+  "branch": "emulated-device-desc-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/megaraid.c",
+      "start": 3197,
+      "end": 3273,
+      "quote": "if( pthru->dataxferlen ) {\n\t\t\t\tdata = pci_alloc_consistent(pdev,\n\t\t\t\t\t\tpthru->dataxferlen,\n\t\t\t\t\t\t&data_dma_hndl);",
+      "confidence": "low",
+      "reason": "Untrusted source: pthru is a pci_alloc_consistent DMA-coherent mega_passthru whose bytes are device-writable (filled initially by copy_from_user, then handed to the controller in mega_internal_command at 3244). Violated invariant: pthru->dataxferlen is loaded as four separate plain reads from the same shared field - line 3197/3199 sizes the pci_alloc_consistent data buffer, line 3225/3230 sizes copy_from_user INTO that buffer, line 3254/3256 sizes copy_to_user FROM it, line 3270/3271 sizes pci_free_consistent - with no local snapshot, so the value checked for allocation is not the value used for the copies or the free. Unsafe use: the re-read length feeds copy sizes and free size against a pointer sized by an earlier load; a peer that raises dataxferlen between 3199 and 3230 makes copy_from_user write past the allocated coherent buffer, and a raise/lower before 3270 desyncs the allocator size/address pair. Counter-evidence checked: mega_internal_command (drivers/scsi/megaraid.c ~4072) only memcpy's the mailbox and passes scb->pthru to the hardware, it never rewrites dataxferlen; the only kernel writer of dataxferlen is the device DMA; so flipping the field requires the device side, and in this s02 tree the megaraid peer is a physical PCI HBA (no vDPA/VDUSE/vdpasim emulation exists, drivers/vdpa is absent), which is why the untrusted-source criterion of the branch (userspace-emulated peer) is only partially met and confidence is low. Note the very first load (3197) is also the check; there is no separate validated snapshot at all, which is exactly the branch's validated-equals-used violation.",
+      "conclusion": "megadev_ioctl re-reads DMA-shared pthru->dataxferlen four separate times (alloc at 3197, copy-in at 3225/3230, copy-out at 3254/3256, free at 3270/3271) with no cached local, so a device-side write between loads drives copy/free sizes out of sync with the allocated buffer; peer is a physical HBA in this tree, so exploitability as a userspace-emulated device is unproven (low confidence)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/virtio_net.c",
+      "line": 765,
+      "status": "safe",
+      "reason": "receive_mergeable loads hdr->num_buffers exactly once into the local u16 num_buf (line 765) and drives the while (--num_buf) loop and the error-drain loop from that local; the only second read of hdr->num_buffers is at line 913 inside a pr_debug format argument on the error path, with no security use. The per-buffer len from virtqueue_get_buf_ctx is validated len <= truesize (line 920, truesize from the kernel-supplied ctx) before skb_add_rx_frag, and the vnet hdr is memcpy'd into the skb (page_to_skb line 393) before receive_buf's consumers (1021-1028) read the copy.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/virtio/virtio_ring.c",
+      "line": 723,
+      "status": "safe",
+      "reason": "virtqueue_get_buf_ctx reads vq->vring.used->ring[last_used].id and .len (lines 723-724) each exactly once into locals; the id is validated against vq->vring.num and desc_state[i].data before use, and len is passed by value to the caller. There is no second load of the same used-ring field inside the function or in the examined consumers.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/char/virtio_console.c",
+      "line": 489,
+      "status": "safe",
+      "reason": "get_inbuf and control_work_handler (1736-1739) take the device-written used length once into the kernel-owned port_buffer's buf->len field; every later consumer (fill_readbuf 685, handle_control_message 1691/1699, discard_port_data 532) reads that kernel copy, not the shared used-ring entry, so the value is a single snapshot. buf->len is never checked against buf->size (PAGE_SIZE from fill_queue line 1360), which is a device-controlled-length issue but not a check/use double-load.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/caif/caif_virtio.c",
+      "line": 288,
+      "status": "safe",
+      "reason": "cfv_rx_poll uses vringh_getdesc_kern, whose __vringh_iov (drivers/vhost/vringh.c 294-296) copies each whole vring_desc into a stack local before rcheck validation and iov population; riov->iov[i].iov_len at line 288 is that kernel snapshot and is validated (frm_len > cfv->mru check at line 225) using the same by-value argument in cfv_alloc_and_copy_skb.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2079,
+      "status": "safe",
+      "reason": "vhost_get_vq_desc copies each guest descriptor into the stack struct vring_desc desc via vhost_copy_from_user (line 2079) once, then uses desc.addr/desc.len from that local for translate_desc and the log entries (2095-2097); next_desc also reads the local. No re-fetch of the shared descriptor between validation and use, matching the sibling fact f007/f019 conclusions for vhost in s02.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/megaraid.c",
+      "line": 3547,
+      "status": "unresolved",
+      "reason": "In mega_n_to_m, the user signature is re-fetched (copy_from_user at 3533) and, for the PASSTHRU case, the user-supplied pointer upthru is loaded via get_user from the user mailbox (3547) and written through (3550); this is a classic second fetch of a userspace pointer after mega_m_to_n's earlier copy_from_user of the same ioctl buffer (3411), i.e. a user-writable double fetch of the xferaddr pointer, but it only feeds an 8-bit status put_user to the re-read pointer, so the worst case is a stray 1-byte kernel write to an attacker-chosen address at an attacker-chosen time. This is the residual follow-up left open by fact f011 (intent i015) and was not driven to a conclusion within this intent's budget.",
+      "conclusion": "Follow up by tracing whether the get_user(upthru, &umc->xferaddr) re-read at drivers/scsi/megaraid.c:3547 can be raced between mega_m_to_n's copy at 3411 and the put_user at 3550 to redirect the 1-byte scsistatus write to an arbitrary userspace-visible address."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/virtio/virtio_input.c",
+      "line": 141,
+      "status": "unresolved",
+      "reason": "virtio_input probe (141-163, 230-251) reads device config sizes (virtio_cread of size, abs min/max/res/fuzz/flat, sel/subsel bitmaps) into locals, but virtinput_cfg_select writes select/subsel back to the device config before each read, and the abs min/max pair is used in input_abs_set min/max without a cross-field consistency re-read; each individual field is a single read into a local, so no same-field double load was found, but the multi-field atomicity (e.g. axis count from size vs per-axis reads) was not audited to completion.",
+      "conclusion": "Follow up by auditing drivers/virtio/virtio_input.c create/abs-info probe for a size-vs-payload mismatch where a racing config write between the size read (141) and the per-axis reads (159-163) makes the driver parse past the locally cached buffer."
+    }
+  ],
+  "coverage_gaps": [
+    "The branch's VDUSE/vdpasim half has no attack surface in s02 (no drivers/vdpa, no vduse, no vhost-vdpa; confirmed by directory listing), so the userspace-emulated virtio peer scenario could only be tested against the physical-transport drivers present in the tree.",
+    "mlxbf-tmfifo is absent from s02 (no drivers/platform/mellanox/mlxbf-tmfifo.c), so the tmfifo peer-descriptor half of the branch could not be searched here.",
+    "virtio_net.c device-RX audit covered receive_mergeable, receive_small, receive_big, page_to_skb, receive_buf, xdp_linearize_page and the try_fill_recv/virtnet_receive loops, but the TX path (start_xmit/xmit_xdp/cvq control queue) was only skimmed for descriptor re-reads, not line-audited.",
+    "Other drivers/virtio consumers of device-written state (virtio_blk.c, virtio_scsi.c, virtio_rpmsg_bus.c, virtio_balloon.c, virtgpu_vq.c, virtio_crypto, virtio-rng, 9p/trans_virtio.c) were checked for get_buf/cread single-load discipline only at the call-site level; their internal parsing of device-written buffer contents was not line-audited field-by-field.",
+    "arch/um vector transports other than the raw vnet one (l2tpv3, gre, ethernet verify_header variants) were only skimmed; their peer-supplied headers live in kernel-malloc'd RX buffers so they fall outside the shared-mapping criterion, but no per-field double-load pass was made."
+  ],
+  "limitations": [
+    "No compilation, KCSAN/double-fetch detector, or racing peer reproducer could be run: snapshots/s02 is a read-only source tree with no top-level Makefile/Kbuild, so every conclusion is static line-level dataflow reading; the megaraid finding is a hypothesis about a device-side race, not a demonstrated write.",
+    "The megaraid finding's untrusted-source criterion is only partially satisfied: pthru is DMA-coherent memory writable by the controller (the branch's peer-written shared memory), but in this tree the peer is a physical PCI HBA, and s02 contains no vDPA/VDUSE/vdpasim mechanism that would let unprivileged userspace take the device side of a megaraid passthru; whether any QEMU-mediated or para-virtual path can bridge that gap was not investigated and is the main reason for low confidence.",
+    "Impact bounds for the megaraid candidate were not quantified: pci_alloc_consistent size mismatches at free time (3270-3271) and copy_from_user/copy_to_user lengths (3230/3256) larger than the allocation are structurally possible, but the concrete controllability of dataxferlen (single u32 in the shared struct, written by device DMA at an arbitrary time relative to the four loads) and the resulting allocator corruption were not empirically established.",
+    "Compiler codegen was not verified: the four plain loads of pthru->dataxferlen are separate C-source accesses with no READ_ONCE or barrier, so the compiler could merge or cache them in either direction; nothing in the source forces a stable snapshot, which is itself the reported invariant violation, but the actual number of emitted loads is unknown.",
+    "The safe classifications assume the standard semantics that virtqueue_get_buf_ctx/vhost_copy_from_user/vringh copy and copy_from_user produce stable kernel snapshots and that the compiler cannot re-materialize a load from device-shared or user memory for a value already held in a local; this was not verified against generated code.",
+    "Only snapshot s02 was searched; sibling snapshots s01/s03/s04 were deliberately not examined, and the megaraid path in s04 was already judged out of branch scope by fact f017 (intent i017) under the same untrusted-source criterion."
+  ]
+}

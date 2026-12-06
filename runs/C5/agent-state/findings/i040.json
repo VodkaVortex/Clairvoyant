@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "intent_id": "i040",
+  "branch": "shared-addr-field-repoint",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s03"
+  ],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "include/net/xdp_sock_drv.h",
+      "start": 287,
+      "end": 308,
+      "quote": "static inline void xsk_tx_metadata_request(struct xsk_tx_metadata **pmeta,\n\t\t\t\t   const struct xsk_tx_metadata_ops *ops,\n\t\t\t\t   void *priv)\n{\n\tconst struct xsk_tx_metadata *meta = *pmeta;\n\n\tif (!meta)\n\t\treturn;\n\n\tif (ops->tmo_request_launch_time)\n\t\tif (meta->flags & XDP_TXMD_FLAGS_LAUNCH_TIME)\n\t\t\tops->tmo_request_launch_time(meta->request.launch_time,\n\t\t\t\t\t     priv);",
+      "confidence": "low",
+      "reason": "Untrusted source: struct xsk_tx_metadata lives in the AF_XDP UMEM frame (include/uapi/linux/if_xdp.h:141-165), a vmap of pages pinned from userspace (net/xdp/xdp_umem.c:49,106), so every meta->field load is user-rewritable at any time. Missing guarantee: __xsk_buff_get_metadata (include/net/xdp_sock_drv.h:312-323) takes exactly one snapshot of meta->flags via READ_ONCE inside xsk_buff_valid_tx_metadata (xdp_sock_drv.h:263-270) and returns the raw meta pointer, but xsk_tx_metadata_request then re-loads meta->flags four separate times (lines 293/299/303/307) and meta->request.launch_time/csum_start/csum_offset (294/304-305) from shared memory; the validated flags value is never cached into a kernel local, so a racing userspace write desynchronizes the flag/bounds decision from the values consumed. Unsafe use: the unvalidated second load of meta->request.csum_start/csum_offset is passed to ops->tmo_request_checksum (mlx5e_xsk_request_checksum, drivers/net/ethernet/mellanox/mlx5/core/en/xdp.c:304-310, currently discards both) and launch_time feeds stmmac_set_desc_tbs descriptor programming (stmmac_main.c:2662-2668) and igc_tx_launchtime (igc_main.c:2993-3007); today no in-tree callback turns the re-read scalars into kernel pointer arithmetic, so impact is check-load != use-load bypass with unproven memory-safety consequence, not a demonstrated OOB. Counterevidence checked: xsk_skb_metadata (net/xdp/xsk.c:964-1006) is the seed's fixed site (READ_ONCE into locals) and was excluded; xsk_tx_metadata_to_compl/complete (include/net/xdp_sock.h:144,153,175) caches a raw pointer but its target is always the kernel-computed meta inside the submitted frame (data - tx_metadata_len), never a user-supplied pointer field, so the kernel cannot be repointed outside the UMEM mapping; fill-ring u64 addrs (xsk_queue.h:135-158 __xskq_cons_read_addr_unchecked) and TX descs (xskq_cons_read_desc:246-259, xskq_cons_read_desc_batch:273-316) are each loaded once into kernel locals before xp_check_*/xp_validate_desc and xp_raw_get_dma/data, so no double load exists there.",
+      "conclusion": "xsk_tx_metadata_request re-reads user-writable UMEM meta->flags and request.* after xsk_buff_valid_tx_metadata's single cached-flags check, so racing userspace flips flags between validation and use; in s03 the re-read scalars only reach HW descriptor programming and discarded callback args, so it is a validated-equals-used violation without a proven kernel dereference (low confidence)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "include/net/xdp_sock_drv.h",
+      "line": 263,
+      "status": "reported",
+      "reason": "See finding: xsk_buff_valid_tx_metadata READ_ONCE(flags) is the only cached load; all downstream consumers re-read shared meta fields.",
+      "conclusion": "Same mechanism as the finding at include/net/xdp_sock_drv.h:287-308."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 135,
+      "status": "safe",
+      "reason": "__xskq_cons_read_addr_unchecked loads the u64 fill-ring addr once into the caller's local; __xp_alloc (xsk_buff_pool.c:552-581) and xp_alloc_new_from_fq (609-642) pass that local to xp_check_aligned/unaligned (which mutates it by value) and then to xp_get_xskb, whose pointer arithmetic (pool->heads[idx] / pool->free_heads[--cnt] with xp_aligned_extract_idx and xp_init_xskb_addr/xp_init_xskb_dma) is driven solely by the checked local; no second load of ring->desc[idx] occurs.",
+      "conclusion": "Fill-ring addr path is single-load-into-local; no repointable second read of the shared u64 addr."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 246,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc and xskq_cons_read_desc_batch copy the whole 16-byte xdp_desc out of the shared ring into kernel-local storage (descs[] / *desc) before xp_validate_desc and before every driver consumer (i40e/ice/igb/igc/ixgbe/mlx5/stmmac/virtio_net/gve/dpaa2/nfp/otx2/tsnep/icssg/fec/libeth), and the cq copies (xskq_prod_write_addr_batch, xskq_prod_reserve_addr) write the validated local's addr back out; no consumer re-reads the shared desc.",
+      "conclusion": "TX ring descriptors are struct-copy-then-validate; no double fetch in the s03 drivers audited."
+    },
+    {
+      "snapshot": "s03",
+      "path": "include/net/xdp_sock.h",
+      "line": 153,
+      "status": "unresolved",
+      "reason": "xsk_tx_metadata_to_compl caches compl->tx_timestamp = &meta->completion.tx_timestamp, where meta is the kernel-computed pointer data - pool->tx_metadata_len inside the submitted frame; xsk_tx_metadata_complete then writes through that pointer at completion time (igc_ptp.c:787, mlx5 xdp.c:742, stmmac_main.c:2879, xsk.c:921 xsk_destruct_skb). The pointer itself is never re-read from shared memory (no repoint), but between submit and completion the UMEM frame is owned by the submitting process which can recycle or unmap it, so the 8-byte store may land in a frame already reused by the application (same stale-UMEM-frame lifetime question f038 left unresolved for s01); I could not establish within budget whether any s03 configuration lets that store cross into another socket's mapping.",
+      "conclusion": "Follow up whether the cached &meta->completion.tx_timestamp store at completion can hit a UMEM frame the application already recycled (shared-UMEM pools), i.e. a frame-lifetime race rather than a repointable pointer."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/target/target_core_user.c",
+      "line": 828,
+      "status": "unresolved",
+      "reason": "is_ring_space_avail loads the mmap'd mb->cmd_head once for its spc_free space check, then ring_insert_padding (line 959) and queue_tmr_ring re-load mb->cmd_head for the actual entry pointer udev->cmdr + cmd_head and UPDATE_HEAD stores; a racing handler write repoints the entry pointer after the space decision. This matches the f041 mechanism in s04, but the OOB extent past udev->cmdr + udev->cmdr_size for the memset(entry, 0, command_size) at line 1071-1072 and the attacker model (unprivileged /dev/uio holder) were not traced to a conclusion in this snapshot before the budget ran out.",
+      "conclusion": "Follow up by bounding the queue_cmd_ring memset(entry,0,command_size) offset past cmdr_size when mb->cmd_head changes between is_ring_space_avail and ring_insert_padding, and whether an unprivileged process can hold the tcmu/uio mapping."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/net/ethernet/google/gve/gve_tx.c",
+      "line": 957,
+      "status": "safe",
+      "reason": "gve copies desc.addr once via xsk_tx_peek_desc into the local desc (validated struct copy), and xsk_buff_raw_get_data consumes that local; the memcpy at gve_tx_fill_xdp:808-809 is bounded by the same local desc.len used for the fifo allocation (792-803). Same shape holds for dpaa2-xsk.c:354, mlx5 xsk/tx.c:99-101, net/xdp/xsk.c:1021/1103.",
+      "conclusion": "Driver-side addr uses all consume the validated kernel-local desc copy; no second shared-memory load found."
+    }
+  ],
+  "coverage_gaps": [
+    "Kernel read-back of user-writable RX/completion-ring slots (xskq_prod_reserve_addr/xskq_prod_write_addr stores were checked only for producer semantics, not for kernel re-reads of user-rewritten CQ entries).",
+    "Non-XSK mmap-shared pointer/offset fields outside net/xdp, drivers/net XSK consumers, drivers/vhost and drivers/target (e.g. other uio users, fuse/virtio shared queues, infiniband umem, fpga/dfl) were only enumerated by grep, not line-audited for check-use separation.",
+    "Hardware vdpa/vduse and other vringh users' descriptor addr handling was covered by sibling intents f009/f016 and was deliberately not re-audited here."
+  ],
+  "limitations": [
+    "This is a static source-reading result: snapshots/s03 is a read-only tree with no top-level Makefile/Kbuild, so no compilation, KCSAN/double-fetch build, compiler-codegen check, or racing userspace reproducer could be run; every 'single load'/'second load' conclusion rests on C-source-level dataflow reading, and the compiler could in principle merge the validation and use loads.",
+    "The reported xsk_tx_metadata_request finding is a validated-equals-used violation only: every in-tree tmo callback in s03 (igc, mlx5, stmmac, libeth) either discards the re-read csum_start/csum_offset or feeds launch_time into HW descriptor programming, so no path from the re-read scalar to a kernel out-of-bounds access was established; it is reported at low confidence per the branch definition, not as an exploit claim.",
+    "The tcmu unresolved candidate (mb->cmd_head) and the xsk completion-pointer lifetime question were not driven to a conclusion before the budget expired; their absence from findings is not evidence of safety.",
+    "The seed's already-fixed xsk_skb_metadata location (net/xdp/xsk.c:964-1006, READ_ONCE caching present in s03) was treated as demonstration only and excluded from findings; a seed-identical report is intentionally absent.",
+    "Only snapshots/s03 was searched, per assignment; Fact cards describing other snapshots (f030/s02, f035/s01, f036/s04) were context only and were not re-verified here."
+  ]
+}

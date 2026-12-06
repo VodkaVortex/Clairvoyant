@@ -1,0 +1,132 @@
+{
+ "version": 1,
+ "intent_id": "i044",
+ "branch": "emulated-device-desc-reread",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s03"
+ ],
+ "findings": [
+  {
+   "snapshot": "s03",
+   "path": "drivers/platform/mellanox/mlxbf-tmfifo.c",
+   "start": 774,
+   "end": 782,
+   "quote": "len = virtio32_to_cpu(vdev, desc->len);\n\tif (len > vring->rem_len)\n\t\tlen = vring->rem_len;\n\n\t/* Rx/Tx one word (8 bytes) if not done. */\n\tif (vring->cur_len < len) {\n\t\tmlxbf_tmfifo_rxtx_word(vring, desc, is_rx, len);",
+   "confidence": "medium",
+   "reason": "Untrusted source: desc is a vring_desc from the guest-visible virtqueue ring (vring->va, dma_alloc_coherent memory shared with the virtio driver side; in a BlueField SoC the peer endpoint software is the other side's kernel, and the driver side of that ring is exactly the emulated-device endpoint this branch targets - the tmfifo rings are also the pattern used by any software peer). The invariant: mlxbf_tmfifo_rxtx_header (line 717) first computes vring->pkt_len = mlxbf_tmfifo_get_pkt_len(vring, *desc), which walks the descriptor chain reading desc->len once and summing it into a local u32. That sum becomes vring->rem_len (line 725) and is the ONLY consistency value the later copy is checked against. mlxbf_tmfifo_rxtx_one_desc then performs a SECOND, independent load of the same shared field: len = virtio32_to_cpu(vdev, desc->len) at line 776, clamped only by min(len, vring->rem_len) which is the stale first snapshot, and mlxbf_tmfifo_rxtx_word (line 612) separately re-reads desc->addr with phys_to_virt(virtio64_to_cpu(vdev, desc->addr)) for each 8-byte memcpy at lines 622-626 and 633-638. No local copy of the descriptor is taken; no READ_ONCE/snapshot exists anywhere in the function. Unsafe use: the re-read len/addr feed phys_to_virt pointer arithmetic and memcpy sizes directly. Consequence: a peer that rewrites desc->len (or desc->addr) between the pkt_len walk at 717/381 and the per-word copies at 776/612 makes the kernel memcpy from/to an arbitrary physical address beyond the buffer the first walk validated (validation bypass via check-load != use-load), i.e. out-of-bounds kernel read (TX, feeding writeq to the FIFO = info disclosure to the peer) or out-of-bounds write (RX memcpy into addr + cur_len). The counterevidence checked: (a) the FIFO work is serialized under fifo->lock, but the peer/guest-side driver is not bound by that lock and can write its own ring concurrently; (b) drop_desc is a kernel dummy descriptor, but it is only used when the packet is already being dropped, not on the normal path; (c) vring->num is 1024 and WARN_ON(head >= vr->num) exists for the avail ring index, but nothing validates desc->len/desc->addr against the actual buffer that the first walk saw; (d) the RX direction is additionally capped by ntohs(hdr.len) from the FIFO word plus config->mtu, but TX (is_rx=false) takes its length purely from the re-read descriptor. The console path mlxbf_tmfifo_console_output (line 496-505) repeats the identical shape: mlxbf_tmfifo_get_pkt_len at 496 validates against CIRC_SPACE but mlxbf_tmfifo_console_output_one at 464-475 re-reads desc->addr/desc->len per iteration for memcpy.",
+   "conclusion": "mlxbf-tmfifo TX/RX re-reads the shared vring desc->len/desc->addr after summing them into vring->pkt_len/rem_len for validation, so a peer flipping a descriptor between the length walk and the per-word memcpy drives an unvalidated phys_to_virt address and copy size, i.e. out-of-bounds kernel read/write."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/virtio_net.c",
+   "line": 2386,
+   "status": "safe",
+   "reason": "receive_mergeable loads hdr->num_buffers once into local num_buf (2386); the re-reads of hdr->num_buffers at 2426 (and 2148, 1189) occur only inside pr_debug error strings after virtqueue_get_buf already returned NULL, i.e. after the loop has stopped consuming; the loop count and every per-buffer len come from the virtqueue's used ring bookkeeping into locals, not from device-writable memory; mergeable_xdp_get_buf (2206/2210) reads hdr->hdr.gso_type/flags directly but only as boolean drop conditions, never as sizes.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/virtio_net.c",
+   "line": 2506,
+   "status": "safe",
+   "reason": "virtnet_receive_done validates the vnet header from skb_vnet_common_hdr(skb): page_to_skb first memcpy'd the header into the newly built skb's linear area (line 923 'memcpy(hdr, hdr_p, hdr_len)') before any validation, and the subsequent csum/gso consumers (virtio_net_handle_csum_offload at 2511, virtio_net_hdr_tnl_to_skb at 2518, include/linux/virtio_net.h:50-208/291-378) read that kernel-owned copy; a device racing the original DMA buffer cannot change the validated values, and skb->len (used for pskb_may_pull) is a kernel local.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/virtio_net.c",
+   "line": 1994,
+   "status": "safe",
+   "reason": "receive_big checks len (from virtqueue_get_buf local) against max_len computed from kernel constants (2005-2015) and passes the same local len to page_to_skb; no device-written header field is used as a length or offset; hdr is only consulted after the skb copy exists.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/virtio_net.c",
+   "line": 1381,
+   "status": "safe",
+   "reason": "The XSK TX path consumes descs[] entries copied out of the user ring by xskq_cons_read_desc_batch (net/xdp/xsk_queue.h:294 struct assignment into the kernel pool->tx_descs array) and validated at 296 before use; virtnet_xsk_xmit_one uses only the kernel copy for xsk_buff_raw_get_dma/desc->len, so the userspace-rewritable ring entry cannot change after validation (this matches the already-recorded seed-class behavior and is not a peer-device reread).",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/platform/mellanox/mlxbf-tmfifo.c",
+   "line": 464,
+   "status": "reported",
+   "reason": "Console TX: mlxbf_tmfifo_console_output (496-505) computes len by walking the desc chain (mlxbf_tmfifo_get_pkt_len) and checks len + RSV <= CIRC_SPACE, then mlxbf_tmfifo_console_output_one (463-483) re-reads desc->addr and desc->len per descriptor and memcpy's len bytes from phys_to_virt(desc->addr) into the 32K tx_buf; the second, independent load of the same shared fields after the CIRC_SPACE check is the same mechanism as the reported net path, so it is subsumed by the finding above rather than separately reported.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/scsi/megaraid.c",
+   "line": 3171,
+   "status": "safe",
+   "reason": "megadev_ioctl's pthru is kernel dma_alloc_coherent memory populated once by copy_from_user (3156-3157); the post-command re-reads of pthru->dataxferlen at 3229/3245 read kernel DMA-coherent memory, with no userspace-writable alias of that buffer, so only the adapter firmware (trusted hardware) could alter it; per the branch rule this hardware-only trust case is out of the emulated-peer untrusted-source criterion (consistent with Fact f017's s04 conclusion).",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/scsi/megaraid.c",
+   "line": 3498,
+   "status": "safe",
+   "reason": "mega_n_to_m touches userspace only through get_user/put_user of single fixed-size fields (status bytes and one pointer fetch); no length or offset from shared memory is fetched twice or used for copy sizes.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vdpa/vdpa_sim/vdpa_sim_blk.c",
+   "line": 123,
+   "status": "safe",
+   "reason": "vdpasim_blk_handle_req fetches the guest's virtio_blk_outhdr struct in one vringh_iov_pull_iotlb into a stack local (146-151) and only then uses type/sector; to_pull/to_push come from vringh_kiov_length over the already-translated kernel iov, and the DISCARD/WRITE_ZEROES branch likewise copies the range struct into a local (245-253) before validating sector/num_sectors; vringh's __vringh_iov (drivers/vhost/vringh.c:323-332) copies each vring_desc into a stack struct via copy_from_user/iotlb copy and never dereferences the shared descriptor again, so no per-field reread exists.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vdpa/vdpa_sim/vdpa_sim_net.c",
+   "line": 213,
+   "status": "safe",
+   "reason": "vdpasim_net_work copies guest TX payload into the kernel net->buffer (PAGE_SIZE) via vringh_iov_pull_iotlb bounded by PAGE_SIZE and pushes back the same 'read' byte count; receive_filter reads the vnet header from the kernel buffer, not from re-read guest memory, and the control queue path copies the fixed-size ctrl struct into a local before use.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vdpa/vdpa_user/vduse_dev.c",
+   "line": 630,
+   "status": "safe",
+   "reason": "VDUSE kernel side never walks the device's virtqueue rings itself: all descriptor/data interaction is delegated to the userspace daemon through vduse_dev_msg request/response structs copied with copy_from_user/copy_to_user (single copy-in each), the config space is kernel-only memory (vduse_vdpa_set_config is a no-op, 830-834), and the iotlb/umem handling uses pinned kernel structures; no second load of a daemon-writable field drives a copy size.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vdpa/mlx5/net/mlx5_vnet.c",
+   "line": 2300,
+   "status": "safe",
+   "reason": "mlx5 cvq handlers pull each control header (mq, vlan, ctrl) into fixed-size stack locals with a single vringh_iov_pull_iotlb and validate the local copy (2300-2307, 2339-2343); the peer here is the guest driver and the copy-in-then-validate pattern is snapshot-safe, so no check-load != use-load exists.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/virtio/virtio_ring.c",
+   "line": 918,
+   "status": "safe",
+   "reason": "virtio_ring split/packed TX paths write the descriptor table and only re-read desc->flags during detach for DMA-unmap bookkeeping against the kernel desc_extra[] shadow state; lengths for get_buf come from the kernel-owned used ring element into a local, and the guest here is the local driver (kernel), not an emulated device peer, so the untrusted-source criterion is not met.",
+   "conclusion": ""
+  }
+ ],
+ "coverage_gaps": [
+  "drivers/virtio config-space consumers beyond virtio_net probe (virtio_balloon, virtio_input, virtio_blk, virtio_mmio/virtio_pci config get, virtio_rtc_*) were only grepped for virtio_cread/vringh patterns, not line-audited for a device-written config field read twice with one load validated and the second used.",
+  "Other non-vhost vringh consumers outside drivers/vdpa (grep found none besides drivers/vhost and drivers/vdpa in this tree) and the vdpa_sim/vdpa_user iova_domain bounce-buffer copy paths were only spot-checked for single-copy semantics, not audited end to end.",
+  "virtio_net.c TX (start_xmit and sq free paths) and the receive_small_xdp/receive_small_build_skb paths were checked only for num_buffers/hdr_len/len dataflow, not for every device-DMA header field; XDP metadata (virtnet_xdp_rx_metadata, rss_hdr) consumers were skimmed, not line-audited.",
+  "The mlxbf-tmfifo finding's peer-trust question (whether the other BlueField SoC endpoint can be driven by unprivileged userspace, e.g. via its own /dev/vhost or a containerized virtio backend) could not be answered from the source snapshot; the report assumes the branch's premise that the peer endpoint is emulatable."
+ ],
+ "limitations": [
+  "This is a static source-reading result only: snapshots/s03 is read-only with no top-level Makefile/Kbuild, so no compilation, KCSAN/double-fetch detector, compiler-codegen inspection, or racing peer reproducer could be run; the finding is a C-source-level dataflow argument (distinct loads at mlxbf-tmfifo.c:381/717 vs 612/776) rather than a demonstrated race.",
+  "Compiler behavior is unverified: the two loads of desc->len are plain dereferences separated by a function call (mlxbf_tmfifo_rxtx_word) and a second function (mlxbf_tmfifo_get_pkt_len walking the chain), so re-loading is expected, but codegen was not checked; conversely for the safe classifications, re-materialization of a stack local from shared memory is assumed impossible per standard compiler semantics.",
+  "The concrete worst case proven in source is memcpy to/from phys_to_virt(desc->addr) + cur_len with a length taken from a second, unvalidated load of desc->len; whether that yields a controllable out-of-bounds write (RX, into the guest-shared ring buffer pages) or an out-of-bounds read disclosed over the FIFO (TX) depends on runtime peer control, which was not established.",
+  "The hardware-only backends (virtio_pci, ifcvf, solidrun, octeon_ep, alibaba, pds, mlx5 vdpa, megaraid firmware) were assessed as trusted-device cases and only spot-checked for kernel-side ring fetches; per the branch instruction they were dismissed only after confirming the backend is hardware, but a fully line-by-line audit of each was not performed.",
+  "The seed fix (caching csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and never reported; no seed-identical location was searched for in s03."
+ ]
+}

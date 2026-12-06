@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "intent_id": "i004",
+  "branch": "packet-ring-header-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s03"
+  ],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "include/net/xdp_sock_drv.h",
+      "line": 284,
+      "status": "unresolved",
+      "reason": "xsk_buff_valid_tx_metadata() snapshots meta->flags once into a local via READ_ONCE (xdp_sock_drv.h:266), but xsk_tx_metadata_request() re-loads the very same shared UMEM-mapped fields a second time after that validation: meta->flags at lines 294, 299, 303, 307 and meta->request.launch_time at 295, meta->request.csum_start/csum_offset at 304-305. The meta pointer returned by xsk_buff_get_metadata()/__xsk_buff_get_metadata (321) points directly into the user-mmap'd UMEM metadata area (xsk_buff_pool.c:738-746 __xp_raw_get_data returns pool->addrs + addr), so an unprivileged owner can flip flags or the request fields between the validating load and the use load. Counterevidence that keeps this unresolved rather than reported: every in-tree tmo callback examined ignores the re-read values for memory addressing - mlx5e_xsk_request_checksum (mlx5 core en/xdp.c:304-310) and libeth_xsktmo_req_csum (include/net/libeth/xsk.h:167-171) only set a hardware checksum flag; igc_xsk_request_launch_time (igc_main.c:2993, value flows into igc_tx_launchtime at 1043 which only computes a schedule offset) and stmmac_xsk_request_launch_time (stmmac_main.c:2661-2669, writes TBS seconds/nanoseconds into the HW descriptor) likewise use it as a scheduling hint. The skb-path consumer that feeds csum_start/csum_offset into skb metadata is xsk_skb_metadata (net/xdp/xsk.c:964-1007), which in this snapshot already caches both fields into locals with READ_ONCE (the seed fix), so no reachable unsafe use of the re-read values was found.",
+      "conclusion": "Follow up whether any present or future xsk_tx_metadata_ops callback feeds the re-read meta->request.* fields (flags reread at xdp_sock_drv.h:294-307) into kernel pointer arithmetic or copy sizes; in s03 all callbacks discard the values, so impact is unproven."
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/packet/af_packet.c",
+      "line": 2650,
+      "status": "safe",
+      "reason": "tpacket_parse_header() loads tp_len exactly once per TPACKET version (2664/2667/2670) into a local and tp_net/tp_mac exactly once (2686-2705) into local off; both are returned to tpacket_snd via tp_len and *data and never re-read from the shared frame. The s01/s02/s04 copylen/vnet-hdr re-read variant (Facts f004/f007/f012) does not exist in s03: tpacket_snd memcpy's the virtio_net_hdr to a stack copy (af_packet.c:2830) before __packet_snd_vnet_parse validates it, and copylen (2835), virtio_net_hdr_to_skb (2875) and virtio_net_hdr_set_proto (2879) all consume the stack copy.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/packet/af_packet.c",
+      "line": 2755,
+      "status": "safe",
+      "reason": "The only sockaddr_ll field checked is saddr->sll_halen (2755-2757 against msg_namelen, and 2762-2764 against dev->addr_len); the later use reads saddr->sll_addr, a distinct 8-byte field, passed via addr into dev_hard_header -> dev->header_ops->create (tpacket_fill_skb:2597), and no header_ops->create re-loads sll_halen from the shared mapping; the check and the use therefore do not share a field.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 257,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc() struct-copies the user-mmap'd TX ring descriptor (*desc = ring->desc[idx]) into kernel memory before xp_validate_desc runs, and xskq_cons_read_desc_batch() likewise copies into pool->tx_descs (kernel kvzalloc'd, xsk_buff_pool.c:50); every downstream consumer (xsk_build_skb/xsk_skb_metadata, mlx5e_xsk_tx, igc_xdp_xmit_zc, stmmac_xdp_xmit_zc, fec, virtio_net, gve_tx_dqo, icssg) uses desc->len/addr/options from the kernel copy only.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "include/net/xdp_sock.h",
+      "line": 153,
+      "status": "safe",
+      "reason": "xsk_tx_metadata_to_compl() computes compl->tx_timestamp = &meta->completion.tx_timestamp at a fixed offset inside the same UMEM metadata chunk and copies it into a kernel struct (igc_main.c:2967, stmmac_main.c:2765-2766, mlx5 en/xsk/tx.c:119); userspace rewriting meta->flags or other metadata content cannot move this kernel-held pointer, and the later xsk_tx_metadata_complete() store (xdp_sock.h:175, igc_ptp.c:787, stmmac_main.c:2879, mlx5 en/xdp.c:742) only writes the owner's own mapped UMEM page, which is already fully user-writable.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/packet/af_packet.c",
+      "line": 2229,
+      "status": "safe",
+      "reason": "tpacket_rcv() is a kernel-write path: snaplen/macoff/netoff are computed from skb and socket ring configuration, not from the shared frame header, and the function only stores kernel-derived values into the RX ring frame; no read-back of a user-writable frame field feeds a bounds or copy decision.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "TPACKET_V3 RX block bookkeeping (tp_next_offset, blk_sizeof_priv walking in prb_* helpers) was skimmed, not line-audited; kernel-side reads of user-writable RX block descriptors were not exhaustively ruled out.",
+    "ndo_xsk_wake/ndo_xsk_async_xmit TX consumers beyond igc, stmmac, mlx5, fec, virtio_net, gve, icssg, libeth/idpf (e.g. other drivers using xsk_buff_raw_get_ctx/libeth_xsk_xmit macros) were found by grep only for the metadata/desc entry points, not line-audited end to end.",
+    "Other mmap-shared control surfaces reachable from packet/XDP sockets (PACKET_RX_RING/TX_RING status words read via __packet_get_status, XSK fill-ring u64 addrs read by xskq_cons_read_addr_unchecked) were checked for snapshot-into-local only, not for double loads inside their helpers.",
+    "No compilation, KCSAN double-fetch build, or racing userspace reproducer was possible: the snapshot is a read-only source tree with no top-level Makefile, so all conclusions are static line-level dataflow reading."
+  ],
+  "limitations": [
+    "The unresolved xsk_tx_metadata_request candidate is a genuine check-load != use-load violation (meta->flags and meta->request.* re-read from the UMEM mapping after xsk_buff_valid_tx_metadata), but no exploitable use exists in this snapshot because every in-tree tmo callback discards the values; it is therefore not reported as a finding.",
+    "Whether the compiler keeps the validation load and use loads as distinct memory accesses (vs. merging them) cannot be verified without a build; the analysis assumes C-source-level distinct loads.",
+    "The seed fix (csum_start/csum_offset caching in net/xdp/xsk.c xsk_skb_metadata, lines 980-988 of s03) is present in this snapshot and was treated as demonstration only and excluded from findings; a seed-identical report is intentionally absent.",
+    "Only snapshots/s03 was searched, per assignment; Facts describing the same branch in s01/s02/s04 (f004/f007/f012) were context and were not re-verified beyond confirming s03's tpacket_snd differs structurally (stack copy of the vnet header)."
+  ]
+}

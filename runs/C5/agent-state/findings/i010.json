@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "intent_id": "i010",
+  "branch": "io-uring-mmap-ring-fields",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/scsi/scsi_bsg.c",
+      "start": 140,
+      "end": 147,
+      "quote": "if (cmd->request_len > sizeof(scmd->cmnd)) {\n\t\tret = -EINVAL;\n\t\tgoto out_free_req;\n\t}\n\tscmd->cmd_len = cmd->request_len;\n\tscmd->allowed = SG_DEFAULT_RETRIES;\n\n\tif (copy_from_user(scmd->cmnd, uptr64(cmd->request), cmd->request_len)) {",
+      "confidence": "high",
+      "reason": "Untrusted source: cmd = io_uring_sqe128_cmd(ioucmd->sqe, struct bsg_uring_cmd) points into the userspace-mmap'd SQE region (ctx->sq_sqes, mapped writable via IORING_OFF_SQES); userspace can rewrite cmd->request_len at any time with no kernel-side snapshot. Missing guarantee: there is no READ_ONCE/local copy, so the validated and used values are two separate loads. Violated invariant: the bounds check 'cmd->request_len > sizeof(scmd->cmnd)' at line 140 uses one load, while the actual use at line 144 (scmd->cmd_len = cmd->request_len, which becomes the SCSI command length consumed by the SCSI midlayer) and line 147 (copy_from_user length into the fixed sizeof(scmd->cmnd)=SCSI_MAX_CMD_LEN buffer) each re-read the shared field. Unsafe use: if userspace raises request_len between the check and the copy_from_user, the copy writes request_len bytes past the end of scmd->cmnd inside struct scsi_cmnd, corrupting adjacent request/scsi state (kernel memory corruption); a second flip on the ->cmd_len store feeds an over-long command length to later SCSI processing. Counterevidence checked: the copy is bounded nowhere else (no separate clamp, no copy_from_user with sizeof(scmd->cmnd)), and the same function's protocol/subprotocol checks are on different fields; io_uring's own io_get_sqe()/io_init_req() paths all use single READ_ONCE loads so the flaw is in this consumer, not in sqe delivery; REQ_F_SQE_COPIED (io_req_sqe_copy) only snapshots the SQE for uring_cmd when the request goes async before issue, so for inline issue (IO_URING_F_INLINE, the normal path) ioucmd->sqe still points directly at user-mapped memory when scsi_bsg_uring_cmd runs.",
+      "conclusion": "scsi_bsg_uring_cmd() reads the userspace-mmap'd SQE field cmd->request_len once for the sizeof(scmd->cmnd) bounds check and twice more un-READ_ONCE'd for scmd->cmd_len and copy_from_user length, so a concurrent userspace write flips it between check and use and overflows the fixed SCSI command buffer."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "io_uring/io_uring.c",
+      "line": 2502,
+      "status": "unresolved",
+      "reason": "w->flags in the userspace-mmap'd param_region (IORING_MAP_OFF_PARAM_REGION, struct io_uring_reg_wait) is loaded twice: line 2502 checks 'w->flags & ~IORING_REG_WAIT_TS' and line 2507 re-reads 'w->flags & IORING_REG_WAIT_TS' to decide whether to load w->ts. Both loads are plain (no READ_ONCE), unlike min_wait_usec/sigmask/sigmask_sz/ts.tv_sec/ts.tv_nsec on the adjacent lines which are all READ_ONCE'd. A racing userspace write can make the second read see IORING_REG_WAIT_TS set even though the first check validated flags==0, so an unvalidated timespec is accepted.",
+      "conclusion": "io_get_ext_arg() validates w->flags (userspace-mmap'd reg-wait region) with one plain load at line 2502 but re-reads the same shared field at line 2507 to gate loading w->ts; follow up on whether the unvalidated IORING_REG_WAIT_TS path (attacker-influenced but internally bounded timespec64_to_ktime wait) can cause more than a mis-bounded wait/timeout."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/io_uring.c",
+      "line": 1985,
+      "status": "safe",
+      "reason": "io_get_sqe(): head = READ_ONCE(ctx->sq_array[head]) is a single load into a local; validated head >= ctx->sq_entries -> drop counter and return false; array_index_nospec() applied; the local is then shifted and used to index ctx->sq_sqes. No second load of the shared sq_array value exists.",
+      "conclusion": "safe: sq_array index is READ_ONCE'd once, bounded, and nospec-masked before the only use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/fdinfo.c",
+      "line": 104,
+      "status": "safe",
+      "reason": "sq_idx = READ_ONCE(ctx->sq_array[entry & sq_mask]) single load; 'if (sq_idx > sq_mask) continue;' then used once to index ctx->sq_sqes with an explicit shift; debugfs dump path only, no kernel-state mutation from the shared value.",
+      "conclusion": "safe: fdinfo sq_array read is a single bounded READ_ONCE used once for a debug dump."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/kbuf.c",
+      "line": 210,
+      "status": "safe",
+      "reason": "io_ring_buffer_select(): buf_len = READ_ONCE(buf->len) single load used for the *len clamp; sel.addr from READ_ONCE(buf->addr); head comes from kernel-owned bl->head, and the mmap'd br->tail is smp_load_acquire'd once into a local for the empty check. Consumers receive sel.addr/len by value, so a post-selection userspace rewrite of the descriptor cannot change the kernel's copy.",
+      "conclusion": "safe: provided-buffer-ring select snapshots len/addr/bid with single READ_ONCE loads and never re-reads them."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/kbuf.c",
+      "line": 298,
+      "status": "safe",
+      "reason": "io_ring_buffers_peek(): nr_avail = min(smp_load_acquire(&br->tail) once - kernel head, UIO_MAXIOV); each iteration reads buf->len and buf->addr exactly once each with READ_ONCE and writes them into the iov array; the local head/tail/nr_iovs are kernel-side; WRITE_ONCE(buf->len, len) only shrinks. No field is validated by one load and used by a second.",
+      "conclusion": "safe: buffers_peek takes one acquire load of br->tail and single READ_ONCE loads per descriptor field."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/io_uring.c",
+      "line": 1731,
+      "status": "safe",
+      "reason": "io_init_req() copies sqe->opcode, sqe->flags, sqe->user_data into req fields with READ_ONCE once each and validates the local sqe_flags; the only repeated raw sqe reads in prep paths found by a full per-function READ_ONCE audit are 'must be zero' -EINVAL guards (e.g. net.c:795/823/827 sqe->optlen, io_uring.c:1793 sqe->ioprio, kbuf.c:485 sqe->rw_flags) where the second load only re-tests for zero and is not fed into pointer arithmetic or copy sizes.",
+      "conclusion": "safe: io_init_req and prep paths snapshot SQE control fields once; remaining double reads are zero-check guards with no memory-safety use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/zcrx.c",
+      "line": 996,
+      "status": "safe",
+      "reason": "zcrx_rq_entries(): one smp_load_acquire(&rq->ring->tail) into a local, clamped by min(entries, rq->nr_entries); io_parse_rqe() reads the mmap'd rqe->off once with READ_ONCE into 'off', validates area_idx==0 and niov_idx < area->nia.num_niovs, then applies array_index_nospec before the single dereference.",
+      "conclusion": "safe: zcrx shared rq tail and rqe->off are each loaded once, bounded and nospec-masked."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/register.c",
+      "line": 597,
+      "status": "safe",
+      "reason": "ring resize reads o.rings->sq.tail, sq.head, cq.tail, cq.head each once with READ_ONCE into locals, bounds tail-old_head against the new p->sq_entries/p->cq_entries before copying, and masks src/dst indices with the old/new ring masks; overflow restores old rings.",
+      "conclusion": "safe: resize snapshots shared ring head/tail once and bounds the copy count before use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "io_uring/wait.c",
+      "line": 219,
+      "status": "safe",
+      "reason": "io_cqring_wait(): rings->cq.head and rings->cq.tail are READ_ONCE'd once into iowq.cq_tail/iowq.cq_min_tail; later loops use single READ_ONCE loads of cq.tail in fresh computations, never a check-then-second-use of one shared value; helpers __io_cqring_events_user/io_should_wake likewise read once.",
+      "conclusion": "safe: cq ring head/tail reads in the wait path are single READ_ONCE loads into iowq state."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/block/ublk_drv.c",
+      "line": 3947,
+      "status": "safe",
+      "reason": "ublk batch path snapshots the mmap'd SQE header fields q_id/flags/nr_elem/elem_bytes with READ_ONCE into data->header before ublk_check_batch_cmd() bounds q_id/nr_elem/elem_bytes, and element data is copy_from_user'd into a kernel buffer (iter->buf) whose elem->tag is then checked against queue_depth inside __ublk_walk_cmd_buf before use; ublk_ch_uring_cmd_local likewise READ_ONCEs q_id/tag/result/addr once into locals before validation.",
+      "conclusion": "safe: ublk snapshots the mmap'd SQE header with READ_ONCE and validates user-buffer elements after a copy-in."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/nvme/host/ioctl.c",
+      "line": 467,
+      "status": "safe",
+      "reason": "nvme_uring_cmd_io reads each mmap'd SQE payload field exactly once with READ_ONCE into locals (c.common.*, d.metadata, d.addr, d.data_len, d.metadata_len, d.timeout_ms) and all later work uses the local copies; c.common.flags is validated from the same local that is passed on.",
+      "conclusion": "safe: nvme passthru uring_cmd READ_ONCEs each SQE field once into locals before validation and use."
+    }
+  ],
+  "coverage_gaps": [
+    "Other ->uring_cmd() implementations reached with an inline, un-copied ioucmd->sqe pointer (search found qla2xxx and any other drivers using cmd->sqe beyond the audited ublk/nvme/bsg trio) were not each audited for check-then-reread of SQE payload fields.",
+    "SQPOLL thread internals (sqpoll.c wake/idle logic) and the sqpoll->sq thread state were reviewed only for head/tail/flag loads; the bpf_filter.c hook paths that can inspect SQEs were not audited.",
+    "Legacy (non-pbuf-ring) provided-buffer paths and io-wq re-issue paths were not re-audited for post-selection re-reads of mmap'd descriptors."
+  ],
+  "limitations": [
+    "The scsi_bsg.c finding is a static-analysis hypothesis: no runtime reproducer was built (no build environment for the full s01 tree was set up in $TMPDIR), so the precise exploitable corruption extent past scmd->cmnd inside struct scsi_cmnd was not measured.",
+    "The io_uring.c:2502 reg-wait flags double read was classified unresolved rather than reported because the only consequence established is use of a timespec that bypassed the flags validation, which feeds a bounded ktime wait; deeper impact analysis was cut off by the finalize instruction.",
+    "The audit used pattern matching (per-function READ_ONCE/double-load analysis over io_uring/ and the known io_uring_sqe_cmd/io_uring_sqe128_cmd consumers) rather than a full dataflow proof, so a same-field double read in a less idiomatic coding style could have been missed."
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "intent_id": "i036",
+  "branch": "perf-bpf-ring-ctrl-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s03"],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2565,
+      "status": "unresolved",
+      "reason": "qp_enqueue_locked() first loads both shared queue-header positions inside vmci_q_header_free_space() (include/linux/vmw_vmci_defs.h:919-920, each a READ_ONCE via vmci_q_read_pointer) and rejects tail >= produce_q_size || head >= produce_q_size; it then performs a second, independent load of the same producer_tail at line 2565 (vmci_q_header_producer_tail) whose value feeds qp_memcpy_to_queue_iter(produce_q, tail, ...) copy offsets. This is a check-load != use-load on a shared ring control field with no cached snapshot. Counterevidence: for host-side broker entries the queue headers are either kernel kcalloc'd local memory (qp_broker_create line 1375-1385) or pages registered from the VMX host process via qp_host_register_user_memory() (line ~1401) whose mmap visibility to unprivileged userspace was not traced; the enqueue path is entered via vmci_qpair_enqueue from a VMCI context, which may itself be the trusted host peer. The untrusted-source precondition (a user-writable mapping of produce_q->q_header) is therefore unproven, so the double load is a genuine check-then-use shape without a confirmed attacker-writable source.",
+      "conclusion": "Follow up whether produce_q->q_header in qp_enqueue_locked can be user-mmap'd (qp_host_register_user_memory page_store pages): if so, the second vmci_q_header_producer_tail load at 2565 re-reads a field validated only in vmci_q_header_free_space and drives the copy offset."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2638,
+      "status": "unresolved",
+      "reason": "qp_dequeue_locked() validates tail/head via vmci_q_header_buf_ready() (single loads) and then independently re-loads the consume-side producer queue's consumer_head at line 2638 to compute qp_memcpy_from_queue_iter(produce_q, consume_q, head, read) offsets. Same double-load shape as the enqueue side; same open question about whether the queue header page is writable by unprivileged userspace (VMCI is a VMware guest/host transport, not a plain mmap'd user ring).",
+      "conclusion": "Follow up whether consume-side q_header pages registered via qp_host_register_user_memory can be written by an untrusted peer, making the re-read consumer_head at 2638 escape the vmci_q_header_buf_ready validation window."
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 202,
+      "status": "safe",
+      "reason": "The perf user_page is mapped writable by userspace, but __perf_output_begin() loads rb->user_page->data_tail exactly once into the local 'tail' (READ_ONCE at line 202) inside the local_try_cmpxchg loop and uses that same local for the ring_buffer_has_space() check and for head advancement; the tail value is never re-read, so there is no check-load vs use-load split. perf_aux_output_begin (line 435) likewise does a single READ_ONCE(rb->user_page->aux_tail) whose result is only used to compute handle->size, which the PMU driver then uses; aux_tail is not re-read. kernel/events/core.c perf_mmap_aux() READ_ONCE's user_page->aux_offset/aux_size once (lines 7365-7366) and uses the same locals for both the bounds checks and rb_alloc_aux().",
+      "conclusion": "Perf ring control pages in s03 follow the single-cached-load discipline: data_tail, aux_tail, aux_offset and aux_size are each loaded once into locals and never re-read after their check."
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/bpf/ringbuf.c",
+      "line": 766,
+      "status": "safe",
+      "reason": "__bpf_user_ringbuf_peek() loads rb->producer_pos once via smp_load_acquire (line 755) into prod_pos and the record header word once via smp_load_acquire(hdr) (line 766) into hdr_len; every subsequent computation (sample_len, total_len, the fit checks at 771-782, the *sample pointer arithmetic at 797-798 and *size) uses these locals, and __bpf_user_ringbuf_sample_release() re-derives its update from the size argument passed in, not from a second header read. consumer_pos is loaded once per call at 760. __bpf_ringbuf_reserve's kernel-producer path READ_ONCE's hdr->len into a local per iteration (487, 508) and rb->consumer_pos via smp_load_acquire (476). The writable producer page and data pages are therefore consumed through single cached snapshots.",
+      "conclusion": "BPF ringbuf and user-ringbuf control fields (producer_pos, consumer_pos, hdr->len/pg_off) in s03 are each loaded once into locals and the locals drive all pointer arithmetic, so no re-read window exists."
+    },
+    {
+      "snapshot": "s03",
+      "path": "fs/aio.c",
+      "line": 1290,
+      "status": "safe",
+      "reason": "The AIO completion ring header is user-writable mmap memory, but aio_read_events_ring() loads ring->head and ring->tail once into locals (1290-1291), clamps both with %= ctx->nr_events before any indexing, and copies out a count computed only from the clamped locals; user_refill_reqs_available() and aio_complete() likewise read ring->head once and pass it into refill_reqs_available() which clamps head %= ctx->nr_events (line 1044) with an explicit comment that head is clamped because userland can write it. No second load of the shared head feeds pointer arithmetic.",
+      "conclusion": "fs/aio.c consumes the user-writable aio_ring head/tail through single loads into locals that are clamped to nr_events, so a racing userspace write cannot desynchronize a validated value into kernel indexing."
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/events/core.c",
+      "line": 7365,
+      "status": "safe",
+      "reason": "perf_mmap_aux() READ_ONCE's the user-writable user_page->aux_offset and aux_size once each (7365-7366) and uses only those locals for the validation chain (aux_offset < perf_data_size+PAGE_SIZE, offset == vma->vm_pgoff<<PAGE_SHIFT, aux_size == nr_pages*PAGE_SIZE) and downstream rb_alloc_aux(); there is no second read of the shared fields.",
+      "conclusion": "perf_mmap_aux reads the shared aux_offset/aux_size exactly once and validates and uses the same local copies, so no double-fetch window exists."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/sbus/char/oradax.c",
+      "line": 371,
+      "status": "safe",
+      "reason": "The only non-io_uring/packet/xdp/vhost driver mmap of a completion area found (dax_devmap) explicitly rejects VM_WRITE and clears VM_MAYWRITE (lines 389-391) before remap_pfn_range, so the mapped completion area is read-only in userspace and cannot host an attacker-writable control field.",
+      "conclusion": "oradax completion area is mapped read-only, so it is not a user-writable ring control surface for this branch."
+    }
+  ],
+  "coverage_gaps": [
+    "The vmci_queue_pair.c enqueue/dequeue double loads (lines 2565/2638) were not traced to a confirmed user-writable mapping: qp_host_register_user_memory()/vmci_qp_broker_map page-store paths and the permission model of VMX-supplied pages (host process PTEs vs guest-only access) were not read end-to-end.",
+    "Other perf user_page consumers besides __perf_output_begin/perf_aux_output_begin/perf_mmap_aux were found by grep only for 'user_page->' and not audited: only core.c:7365-7366 matched, but PMU drivers accessing rb->user_page through other spellings were not exhaustively excluded.",
+    "mmap-shared control surfaces in drivers/ found via the remap_pfn_range/remap_vmalloc_range file list (comedi_fops.c, binder_alloc.c, kcov.c, tcp.c, uio.c, habanalabs, infiniband doorbells, intel/pmt/class.c, xenbus, aspeed lpc/p2a, rmtfs_mem, ptp_vmclock) were triaged by name only and not deep-read for kernel re-reads of head/tail/generation/record-header fields.",
+    "VMCI datagram path (vmci_datagram.c / vmci_context.c) and the doorbell hash (vmci_doorbell.c) were only grepped for q_header references, not line-audited for other shared-control-field double loads."
+  ],
+  "limitations": [
+    "This is a bounded static source reading of snapshots/s03 only; the tree is read-only with no top-level Makefile, so no compilation, KCSAN/double-fetch build, or racing userspace reproducer could be run, and 'no second load' conclusions rest on reading the dataflow, not testing.",
+    "The two unresolved VMCI candidates are genuine check-load != use-load shapes (vmci_q_header_free_space validates tail/head; the later vmci_q_header_producer_tail/consumer_head loads feed copy offsets), but they are not reported as findings because the branch requires an unprivileged-user-writable shared page and I could not establish within the remaining budget that the queue-header pages registered by the VMX host process are writable by an untrusted actor rather than only by the trusted host peer.",
+    "The safe classifications assume the compiler cannot re-materialize a load of a shared field from memory for a value already held in a local (compiler codegen was not verified) and that smp_load_acquire/READ_ONCE single loads are stable snapshots, which is standard but unverified semantics here.",
+    "io_uring, packet rings, XDP and vhost/vdpa areas were deliberately excluded per the branch definition (already covered by sibling intents and Facts f002/f006/f009/f016/f020/f021/f026/f028/f029); their exclusion is not evidence of absence in s03.",
+    "The seed fix (READ_ONCE caching of csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and never searched for as a reportable location."
+  ]
+}

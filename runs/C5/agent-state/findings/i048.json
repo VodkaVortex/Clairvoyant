@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "intent_id": "i048",
+  "branch": "vmci-misc-mmap-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s03"
+  ],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "start": 2555,
+      "end": 2567,
+      "quote": "\tfree_space = vmci_q_header_free_space(produce_q->q_header,\n\t\t\t\t\t      consume_q->q_header,\n\t\t\t\t\t      produce_q_size);\n\tif (free_space == 0)\n\t\treturn VMCI_ERROR_QUEUEPAIR_NOSPACE;\n\n\tif (free_space < VMCI_SUCCESS)\n\t\treturn (ssize_t) free_space;\n\n\twritten = (size_t) (free_space > buf_size ? buf_size : free_space);\n\ttail = vmci_q_header_producer_tail(produce_q->q_header);\n\tif (likely(tail + written < produce_q_size)) {",
+      "confidence": "medium",
+      "reason": "Untrusted source: produce_q->q_header points at header pages that qp_host_register_user_memory/qp_host_get_user_memory (vmci_queue_pair.c:696-712, 650-689) pin from a userspace-supplied UVA with get_user_pages_fast(FOLL_WRITE) and that qp_host_map_queues (743-777) vmap()s, i.e. concurrently user-writable mmap'd memory, reachable from the world-writable /dev/vmci miscdevice (vmci_host.c:979-983, no .mode and no capability check in vmci_host_open/init_context) via IOCTL_VMCI_QUEUEPAIR_ALLOC with a ppn_va page_store (vmci_host.c:495-501) or SET_PAGE_STORE (605). Violated invariant: vmci_q_header_free_space (include/linux/vmw_vmci_defs.h:911-933) loads producer_tail and consumer_head and validates both against produce_q_size, but qp_enqueue_locked re-loads producer_tail at line 2565 as a separate READ_ONCE (vmci_q_read_pointer, vmw_vmci_defs.h:804-807) after the check; the validated value is not cached. Unsafe use: the re-read tail directly drives queue_offset for qp_memcpy_to_queue_iter (2567/2573), whose page_index = offset/PAGE_SIZE indexes kernel_if->u.h.page[] (pinned user pages, kmap_local_page) with no re-validation, so a racing write of producer_tail >= produce_q_size between 2555 and 2565 walks the page array out of bounds. Counterevidence checked: guest-alloc'd queues use dma_alloc_coherent pages not user memory (vmci_queue_pair.c:296-321), so only the broker user-memory paths qualify; the peer-supplied guest-mem variant (vmci_qp_broker_map:2258, qp_broker_attach:1638) has the same shape with the guest/VMX as the concurrent writer; no single cached snapshot exists anywhere in the function.",
+      "conclusion": "VMCI qp_enqueue_locked validates producer_tail/consumer_head via vmci_q_header_free_space but re-loads producer_tail (line 2565) to index pinned user-owned queue pages for the copy, so a racing write to the mmap'd queue header between check and use drives an out-of-bounds page walk in qp_memcpy_t."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "start": 2622,
+      "end": 2640,
+      "quote": "\tbuf_ready = vmci_q_header_buf_ready(consume_q->q_header,\n\t\t\t\t\t    produce_q->q_header,\n\t\t\t\t\t    consume_q_size);\n\tif (buf_ready == 0)\n\t\treturn VMCI_ERROR_QUEUEPAIR_NODATA;\n\n\tif (buf_ready < VMCI_SUCCESS)\n\t\treturn (ssize_t) buf_ready;\n\n\t/*\n\t * This virt_rmb() ensures that data from the queue will be read\n\t * after we have determined how much is ready to be consumed.\n\t */\n\tvirt_rmb();\n\n\tread = (size_t) (buf_ready > buf_size ? buf_size : buf_ready);\n\thead = vmci_q_header_consumer_head(produce_q->q_header);\n\tif (likely(head + read < consume_q_size)) {\n\t\tresult = qp_memcpy_from_queue_iter(to, consume_q, head, read);",
+      "confidence": "medium",
+      "reason": "Same trust boundary: consume_q->q_header/produce_q->q_header are user-owned pinned pages (FOLL_WRITE) whenever the queue pair was created/attached with a page_store (vmci_host.c:470-501, 605, vmci_queue_pair.c:1391/1638/2258). Violated invariant: vmci_q_header_buf_ready -> vmci_q_header_free_space loads and validates consumer_head/producer_tail < consume_q_size at 2622, then qp_dequeue_locked independently re-loads consumer_head at 2638 (second READ_ONCE through vmci_q_header_consumer_head) to compute the copy offset; the virt_rmb() at 2635 orders data reads against the decision but provides no atomicity between the two header loads. Unsafe use: the re-read head is passed as queue_offset to qp_memcpy_from_queue_iter (2640/2646/2648), whose page_index indexes kernel_if->u.h.page[page_index] past num_pages if head is inflated, copying kernel-mapped memory to the receiver's iov (info disclosure) after validation passed. Counterevidence checked: in-kernel callers are only vsock vmci_transport.c (peek/enquev/dequev wrappers at 3049/3090/3132, guarded by the queue mutex which does not serialize the userspace writer of the shared header page); no clamp of head against consume_q_size exists between 2638 and the copy.",
+      "conclusion": "VMCI qp_dequeue_locked validates consumer_head via vmci_q_header_buf_ready but re-loads it (line 2638) to compute the qp_memcpy_from_queue_iter offset over pinned user-owned queue pages, so a racing header write after validation yields an out-of-bounds kernel-to-user copy."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 2258,
+      "status": "unresolved",
+      "reason": "vmci_qp_broker_map registers guest memory (guest_mem UVA supplied via IOCTL_VMCI_QUEUEPAIR_SETVA) with qp_host_register_user_memory, so the same qp_enqueue_locked/qp_dequeue_locked double loads read pages whose writer is the VMX-owned mapping of guest RAM rather than the ioctl caller's own process; reachability by an unprivileged guest /dev/vmci client was not traced to a conclusion.",
+      "conclusion": "Follow up whether a guest process (via /dev/vmci guest personality or a VMX-exposed mapping) can concurrently write the queue-header pages registered at vmci_qp_broker_map line 2258, which would make the two reported double loads guest-triggerable rather than only host-process-triggerable."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_host.c",
+      "line": 256,
+      "status": "safe",
+      "reason": "vmci_host_setup_notify pins a user page (FOLL_WRITE) and kmap()s it as context->notify, but every kernel use is a single byte store (*context->notify = true/false in vmci_context.c ctx_signal_notify/ctx_clear_notify) with no preceding validation load of the same byte, so no check-then-reread pair exists.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 296,
+      "status": "safe",
+      "reason": "Guest-side queue allocation (qp_alloc_queue) backs headers and payload with dma_alloc_coherent kernel pages, and q_header = vas[0] is kernel memory, so the qp_enqueue_locked/qp_dequeue_locked re-loads there are re-reads of kernel-private memory (hypervisor writes them via the device, outside the unprivileged-userspace-mmap trust boundary this branch requires).",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_queue_pair.c",
+      "line": 320,
+      "status": "safe",
+      "reason": "VMCIQPB local queue pairs use kcalloc'd entry->local_mem (vmci_queue_pair.c:1355-1367) for both headers, which is kernel-allocated and never mapped to userspace in this tree, so the double loads operate on non-shared memory for that variant.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/misc/vmw_vmci/vmci_context.c",
+      "line": 180,
+      "status": "safe",
+      "reason": "vmci_ctx_create/destroy and the vmci_datagram/vmci_doorbell control structures copy datagrams and doorbell entries into kernel-allocated lists (vmci_ctx_enqueue_datagram, vmci_doorbell) via single copy_from_user/msg copies; grep found no queue-header-style shared-page field that is loaded once for validation and re-loaded for use.",
+      "conclusion": null
+    }
+  ],
+  "coverage_gaps": [
+    "The guest-side variant of the queue-header double loads (vmci_qp_broker_map line 2258 registering guest_mem) was not driven to a conclusion on whether an unprivileged guest /dev/vmci client or the VMX can concurrently write those pinned header pages.",
+    "Other misc devices named by the branch (hpilo FIFO control blocks, genwqe, fastrpc, ivshmem, fpga/dfl, firewire amdtp iso rings, uio clients beyond tcmu) were only listed as present in s03 (drivers/misc/hpilo.c, drivers/misc/genwqe, drivers/misc/fastrpc.c exist) and not line-audited within budget.",
+    "vmci_datagram.c/vmci_context.c/vmci_doorbell.c were grepped for q_header/shared-page control reads and their datagram/doorbell queues checked for single-copy semantics, but not exhaustively line-audited for other double-load shapes."
+  ],
+  "limitations": [
+    "This is a static source-reading result: snapshots/s03 is a read-only tree with no top-level Makefile/Kbuild, so no compilation, KCSAN/double-fetch build, compiler-codegen check, or racing userspace reproducer could be run; the two loads are distinct C-source READ_ONCE calls (vmci_q_read_pointer, vmw_vmci_defs.h:804-807) which by construction cannot be merged by the compiler, but the race window is not demonstrated.",
+    "Both findings assume the page_store-backed host broker path is reachable by an unprivileged process: /dev/vmci is registered without a .mode override (misc default) and vmci_host_open/vmci_host_do_init_context contain no capability check, but distro udev permissions and the VMCI_HOST_CONTEXT_ID special-casing in qp_broker_create/qp_broker_attach (only the host context may create non-local host QPs with page_store) mean the strongest in-tree writer is the ioctl-calling process itself pinning its own mmap'd pages, which is still within the branch's unprivileged-userspace-writer definition; a guest peer variant remains unresolved.",
+    "The out-of-bounds consequence is argued from qp_memcpy_to/from_queue_iter's page_index = (queue_offset + bytes_copied)/PAGE_SIZE indexing kernel_if->u.h.page[page_index] with no clamp (vmci_queue_pair.c:337-347/384-397): an inflated tail/head past num_pages reads/writes past the pinned page array, i.e. kernel-memory corruption or disclosure; no KASAN run or page-array-overflow PoC was possible.",
+    "The vmci_q_header_add_producer_tail/add_consumer_head updates after the copy use vmci_qp_add_pointer's own re-read, which can corrupt the ring bookkeeping under the same race; this secondary effect was not analyzed further.",
+    "The seed fix (READ_ONCE caching of csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and never searched for or reported under this branch."
+  ]
+}

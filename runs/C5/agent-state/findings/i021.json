@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "intent_id": "i021",
+  "branch": "iotlb-invalidate-copy-race",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/vhost/vringh.c",
+      "start": 1136,
+      "end": 1165,
+      "quote": "\tspin_unlock(vrh->iotlb_lock);\n\n\tif (translated)\n\t\t*translated = min(len, s);\n\n\treturn ret;\n}",
+      "confidence": "medium",
+      "reason": "Untrusted source: the vringh iotlb page mapping is the userspace-controlled translated-memory state of a vDPA device, mutated from userspace by writing a VHOST_IOTLB_INVALIDATE message to /dev/vhost-vdpa (vhost_vdpa_chr_write_iter -> vhost_vdpa_process_iotlb_msg, drivers/vhost/vdpa.c:1104-1105 -> vhost_vdpa_unmap -> vhost_vdpa_pa_unmap/va_unmap -> vhost_vdpa_general_unmap ops->dma_unmap). Violated invariant: iotlb_translate() resolves the user VA to struct pages (bvec_set_page at 1129) while holding vrh->iotlb_lock, then releases the lock at 1136 BEFORE the consumer dereferences the pages; there is no pin, no re-translation and no revalidation between the check (map present, perm OK, inside range) and the use, so the validated mapping and the used mapping are not the same stable snapshot. Unsafe use: copy_from_iotlb()/copy_to_iotlb() build a bvec iov_iter and run copy_from_iter/copy_to_iter (1163-1165, 1196-1198) on the stale captured pages after the lock is dropped, in a loop that can translate up to 16 bvecs at a time. Reachable consumer in s04: vdpasim net/blk data path (drivers/vdpa/vdpa_sim/vdpa_sim_net.c:220-250, vdpa_sim_blk.c:92-272) which holds only vdpasim->lock (not iommu_lock) across vringh_getdesc_iotlb/vringh_iov_pull_iotlb/vringh_iov_push_iotlb, while vdpasim_dma_unmap (drivers/vdpa/vdpa_sim/vdpa_sim.c:590-592) deletes the very same iotlb ranges holding only vdpasim->iommu_lock, and the parent vhost_vdpa_pa_unmap (drivers/vhost/vdpa.c:744-750) unpin_user_page()s the pages backing the captured bvec. Consequence: a racing INVALIDATE from another thread of the same vhost-vdpa fd owner frees/unpins the pages inside the translate-to-copy window, so copy_from_iter/copy_to_iter operate on freed or reallocated pages (use-after-free read/write, cross-buffer data corruption or info disclosure), exactly the mapping-lifetime TOCTOU of this branch. Counterevidence checked: mlx5 cvq kick handler (mlx5_vnet.c:1899) takes ndev->reslock write and every prune_iotlb/destroy_mr path (mlx5_vdpa_set_map 2672-2683, change_map, reset, err_setup) also runs under reslock, so the mlx5 vringh iotlb copy path is serialized; vhost net/scsi core translate_desc paths are serialized against VHOST_IOTLB_INVALIDATE by vhost_dev_lock_vqs taking every vq mutex (vhost.c:997-1004,1095,1115-1123), and that protection does not extend to vdpasim because its copies execute in a device workqueue outside the vhost vq mutexes. The vhost-vdpa control path requires the owner mm (vhost_dev_check_owner), so the attacker is the same process (or a thread sharing its mm) that owns the datapath, which is the standard threat model for vhost/vdpa TOCTOU.",
+      "conclusion": "vringh iotlb_translate() drops vrh->iotlb_lock at vringh.c:1136 before copy_from_iter/copy_to_iter (1165/1198) consume the captured pages, so a racing VHOST_IOTLB_INVALIDATE via vdpasim_dma_unmap (pa_unmap unpin) can free/unpin them mid-copy, giving a use-after-free/corrupt copy in the vdpasim datapath."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/vdpa/vdpa_sim/vdpa_sim.c",
+      "line": 591,
+      "status": "reported",
+      "reason": "vdpasim_dma_unmap takes only vdpasim->iommu_lock when deleting iotlb ranges for VHOST_IOTLB_INVALIDATE, while the net/blk worker copy loops (vdpa_sim_net.c:206-266, vdpa_sim_blk.c:295-324) hold vdpasim->lock and re-enter iotlb_translate per bvec chunk; this is the concrete racing invalidation endpoint of the reported finding, and vhost_vdpa_pa_unmap additionally unpins the pages (vdpa.c:744-750).",
+      "conclusion": "Reported as the reachable consumer of the vringh.c translate-then-copy race: INVALIDATE on the control fd races the vdpasim worker's copy_to/from_iter window because the two paths share no common lock."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/vdpa/mlx5/net/mlx5_vnet.c",
+      "line": 1911,
+      "status": "safe",
+      "reason": "The only vringh iotlb consumer outside vdpasim is the mlx5 control vq; its kick handler takes ndev->reslock for write (1899) and every path that prunes cvq.iotlb (mlx5_vdpa_set_map 2672-2683, mlx5_vdpa_change_map 2424, reset/set_status err paths 2581/2607, all under reslock) is serialized against it, so no translate-to-copy window can overlap an invalidation.",
+      "conclusion": "mlx5 cvq vringh iotlb copies are serialized against all iotlb invalidation/destroy paths by ndev->reslock, so no invalidate-copy race exists here."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/vdpa/vdpa_user/iova_domain.c",
+      "line": 96,
+      "status": "safe",
+      "reason": "vduse does not use vringh iotlb_translate for its data path; its map/unmap and bounce copies (vduse_domain_bounce at 160-187, unmap_page at 409-422) run under domain->bounce_lock, and umem page removal (vduse_domain_remove_user_bounce_pages at 286) takes write_lock while copies take read_lock, so no equivalent translate-then-copy-outside-lock window was found.",
+      "conclusion": "vduse software-iommu bounce copies are protected by bounce_lock, so this snapshot has no vduse mapping-lifetime TOCTOU in the audited copy paths."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2050,
+      "status": "safe",
+      "reason": "translate_desc fills iovecs without holding iotlb_lock, but the VHOST_IOTLB_INVALIDATE path for vhost net/scsi style devices (vhost_process_iotlb_msg at 1087-1125) holds dev->mutex plus every vq mutex via vhost_dev_lock_vqs (997-1004), and the vhost data path performs its copy_to/from_iter while holding vq->mutex, so translate and copy cannot be interleaved with del_range.",
+      "conclusion": "vhost net/scsi iotlb translate-then-copy is serialized against VHOST_IOTLB_INVALIDATE by vq mutexes held across both, so this path is not racy."
+    }
+  ],
+  "coverage_gaps": [
+    "Hardware-backed vdpa drivers (ifcvf, pds/solidrun snet, vp_vdpa, alibaba eni_vdpa) were only skimmed for vringh/iotlb data-path usage; none use vringh iotlb_translate, but their set_map/dma_map callback internals were not line-audited for translate-then-copy windows.",
+    "The vduse bounce-buffer lifecycle (VDUSE_IOTLB_REG_UMEM/DEREG_UMEM racing in-flight bounce copies via bounce_lock read vs write) was checked only for the vringh iotlb branch invariant, not exhaustively for a page-lifetime race of its own."
+  ],
+  "limitations": [
+    "This is a static source review of one snapshot; no runtime race reproducer or race-window measurement was built, so the translate-to-copy overlap (1136 unlock to 1165/1198 copy completion) is proven by code structure, not by execution.",
+    "Impact depends on vhost_vdpa_pa_unmap unpinning pages that the captured bvec still references; whether the page can actually be freed and reallocated inside the window (vs. only dirtied metadata) was not verified at the page-allocator level, so the reported confidence is medium.",
+    "The seed fix (caching csum_start/csum_offset into locals in xsk_skb_metadata) was treated as demonstration only; no XSK-style field-reread location was searched for or reported under this branch.",
+    "Exploitability requires the attacker to be the vhost-vdpa fd owner issuing VHOST_IOTLB_INVALIDATE concurrently with device kicks on a vdpasim device; access control and required capabilities (e.g. vdpa device creation privileges) were not audited."
+  ]
+}

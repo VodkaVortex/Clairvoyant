@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "intent_id": "i022",
+  "branch": "vnet-hdr-consumer-reread",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s01"
+  ],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/tun.c",
+      "line": 1737,
+      "status": "safe",
+      "reason": "tun_get_user() copies the header once with copy_from_iter_full() into the stack struct virtio_net_hdr_v1_hash_tunnel hdr (drivers/net/tun_vnet.h:131), __tun_vnet_hdr_get() validates hdr_len against iov_iter_count on that snapshot (tun_vnet.h:141), and every later use reads the same stack local: copylen/linear sizing at tun.c:1760/1781 and tun_vnet_hdr_tnl_to_skb(tun->flags, features, skb, &hdr) at tun.c:1816; tun_build_skb()/tun_xdp_one() also consume the same &hdr object (tun.c:2457, 2402). No second load of user memory for header fields exists anywhere in tun.c.",
+      "conclusion": "tun_get_user holds a single stack snapshot of the vnet header; validated and used values cannot diverge."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/tap.c",
+      "line": 593,
+      "status": "safe",
+      "reason": "tap_get_user() uses tun_vnet_hdr_get() (copy_from_iter_full into stack struct virtio_net_hdr vnet_hdr, tun_vnet.h:131, validated at tun_vnet.h:141) and then feeds the same stack local to copylen/linear at tap.c:609/619 and tun_vnet_hdr_to_skb(q->flags, skb, &vnet_hdr) at tap.c:651. tap_get_user_xdp() (tap.c:1075) reads gso = xdp->data_hard_start, which for the vhost_net XDP producer is the kernel page-frag filled by copy_from_iter at drivers/vhost/net.c:712, not a userspace mapping; macvtap has no vnet code of its own (delegates to tap.c).",
+      "conclusion": "tap/macvtap consume one copy_from_iter snapshot of the vnet header; no re-fetch between check and use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/packet/af_packet.c",
+      "line": 2997,
+      "status": "safe",
+      "reason": "The non-ring packet_snd msg_control path calls packet_snd_vnet_parse() which does copy_from_iter_full(vnet_hdr, sizeof(*vnet_hdr), &msg->msg_iter) into the stack local at af_packet.c:2555 and validates it via __packet_snd_vnet_parse() at 2558; the linear skb sizing at 3018 and virtio_net_hdr_to_skb(skb, &vnet_hdr, vio_le()) at 3070 both read the same stack local. There is no re-read of msg memory for vnet fields. The genuinely racy tpacket_snd ring path (vnet_hdr = data straight from the mmap'd TX ring, af_packet.c:2822-2831 and 2868-2873) belongs to branch packet-ring-header-reread (facts f004/f007/f012) and is out of this branch's carrier scope.",
+      "conclusion": "packet_snd snapshots the vnet header into a stack local once; validated and used values are the same object."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/net.c",
+      "line": 712,
+      "status": "safe",
+      "reason": "vhost_net_build_xdp() copies guest-shared data with copy_from_iter(buf + pad - sock_hlen, len, from) into a kernel page_frag at net.c:712; every subsequent gso->flags/csum_start/csum_offset/hdr_len access (net.c:724-738, including the csum_start+csum_offset+2 > hdr_len check and the memcpy(buf, buf + pad - sock_hlen, sock_hlen) handoff) operates on that kernel copy. handle_tx_copy/handle_tx_zerocopy never touch vnet header fields directly; the RX side (net.c:1146, 1243-1256) synthesizes a stack struct virtio_net_hdr hdr and copy_to_iter's it plus a locally computed num_buffers, with no read-back of guest memory.",
+      "conclusion": "vhost_net TX validates and consumes vnet fields only from a kernel copy_from_iter snapshot; no guest-memory double fetch."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2878,
+      "status": "safe",
+      "reason": "vhost_get_vq_desc_n() copies each guest descriptor into the stack local `desc` via vhost_get_desc() at vhost.c:2878 and translate_desc() (vhost.c:2902-2903) uses vhost64_to_cpu(vq, desc.addr)/vhost32_to_cpu(vq, desc.len) from that local; the log write at 2917 re-reads only the local. get_indirect() (vhost.c:2761-2775) likewise works on its copied desc. The similar-looking `len != vringh32_to_cpu(vrh, desc.len)` checks in vringh.c:347/412 compare the local snapshot against itself after iotlb range clamping, not a second load of guest memory.",
+      "conclusion": "vhost/vringh descriptor walks snapshot each desc into a kernel local before checks and iovec use; no descriptor-field double fetch."
+    },
+    {
+      "snapshot": "s01",
+      "path": "arch/um/drivers/vector_transports.c",
+      "line": 212,
+      "status": "safe",
+      "reason": "raw_verify_header() (vector_transports.c:199-214) calls virtio_net_hdr_to_skb(skb, vheader, ...) where vheader points into vp->header_rxbuffer / the iovec buffer, which is a kernel-allocated buffer filled by uml_vector_recvmsg() (arch/um/drivers/vector_kern.c:843-880, 975-1010) - not a userspace mapping - and is read once in a single pass; no validation load precedes it on the same memory.",
+      "conclusion": "uml vector raw transport reads the vnet header once from a kernel receive buffer; no check-then-reread of user-mapped memory."
+    },
+    {
+      "snapshot": "s01",
+      "path": "include/linux/virtio_net.h",
+      "line": 97,
+      "status": "safe",
+      "reason": "__virtio_net_hdr_to_skb() reads csum_start/csum_offset (virtio_net.h:97-98) into locals start/off, bounds them with pskb_may_pull(skb, needed) and delegates to skb_partial_csum_set() (net/core/skbuff.c:5772-5788), which re-validates csum_start+csum_offset+2 against skb_headlen(skb) at the point of use, so even a caller passing unstable memory gets an atomically re-checked assignment; no path in this snapshot passes user-mapped memory to it outside tpacket_snd (other branch).",
+      "conclusion": "The shared helper re-derives and re-validates csum fields against the skb at use time; helper itself adds no double fetch."
+    }
+  ],
+  "coverage_gaps": [
+    "virtio_net.c device-RX paths (receive_bigbuf, mergeable num_buffers handling, XDP linearize) were only skimmed for num_buffers/hdr semantics, not line-audited for a second device-memory fetch between check and use.",
+    "vhost backends other than net (drivers/vhost/scsi.c, vsock.c) and vdpa_sim_net were only checked for absence of virtio_net_hdr/csum_start consumers, not fully line-audited for other guest-shared field double loads.",
+    "tun/tap TUNSETVNETHDRSZ/vnet_hdr_sz config races (multiple concurrent READ_ONCE(q->vnet_hdr_sz) in one sendmsg) were noted but not audited as a TOCTOU class, since vnet_hdr_sz is kernel-only state, not userspace-writable memory.",
+    "The mmap'd TPACKET ring path (af_packet.c tpacket_snd, 2821-2873) was intentionally excluded per the branch definition (other branch: packet-ring-header-reread, covered by facts f004/f007/f012) and was not re-verified here beyond confirming it reads vnet_hdr straight from the shared ring."
+  ],
+  "limitations": [
+    "This is a static source-reading result; the s01 snapshot has no top-level Makefile/Kbuild and is read-only, so no compilation, KCSAN/double-fetch detector, or race reproducer could be run to empirically confirm single-fetch behavior.",
+    "Safe conclusions rely on standard copy_from_iter_full/copy_from_user semantics producing a stable kernel snapshot; iovec-backed iters were assumed not to be re-read inside later copy calls, which was not empirically verified.",
+    "grep-based enumeration of virtio_net_hdr/csum_start/gso_size consumers could miss a same-field double load written without those identifiers (e.g. opaque pointer arithmetic on a shared mapping), though all direct call sites of the named helpers were read.",
+    "No finding in this branch means only that no non-ring virtio_net_hdr consumer in s01 re-fetches the header from userspace-writable memory between validation and use; it does not extend to the TPACKET ring path, which is known racy under other branches."
+  ]
+}

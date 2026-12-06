@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "intent_id": "i013",
+  "branch": "io-uring-mmap-ring-fields",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "io_uring/io_uring.c",
+      "line": 2405,
+      "status": "safe",
+      "reason": "io_get_sqe() reads the userspace-mmap'd sq_array entry with a single READ_ONCE into local 'head' at 2405, bounds-checks the local (head < ctx->sq_entries, 2406) and derives *sqe from that same local (2408-2410); the validated value is never re-fetched from shared memory, so a racing userspace write cannot make the used index diverge from the checked one. The file header (io_uring.c:34-37) documents the required READ_ONCE discipline for exactly this reason."
+    },
+    {
+      "snapshot": "s04",
+      "path": "io_uring/kbuf.c",
+      "line": 148,
+      "status": "safe",
+      "reason": "io_ring_buffer_select() touches the user-mmap'd provided-buffer ring (br->tail via smp_load_acquire at 136, buf->len at 148, buf->bid at 152) with exactly one load per field; buf->len is consumed immediately to clamp *len and buf->bid to set req->buf_index, and no field is validated with one load then re-read for the real use, so there is no check/use divergence point."
+    },
+    {
+      "snapshot": "s04",
+      "path": "io_uring/io_uring.c",
+      "line": 2157,
+      "status": "safe",
+      "reason": "io_init_req() copies every mmap'd SQE field it later consumes into req-locals with one READ_ONCE each (opcode 2162, flags 2163, user_data 2164, buf_group 2181, fd 2234, personality 2238); the only plain sqe-> load is the reject-zero ioprio check at 2213 which is a single load feeding a single decision; all ~60 opcode prep handlers follow the same one-load-into-cmd-struct pattern (verified in rw.c, net.c, openclose.c, poll.c, timeout.c, msg_ring.c, splice.c, fs.c, xattr.c, sync.c, advise.c, statx.c, cancel.c, epoll.c, kbuf.c, rsrc.c, uring_cmd.c)."
+    },
+    {
+      "snapshot": "s04",
+      "path": "io_uring/sqpoll.c",
+      "line": 172,
+      "status": "safe",
+      "reason": "SQPOLL state is kernel-internal (sqd->state via test_bit/READ_ONCE, 164/210/218/242/266); the only userspace-shared SQ-ring fields it reads are via io_sqring_entries() (smp_load_acquire of sq.tail, io_uring.h:262-268, single load per call) and io_sqring_full() (single READ_ONCE of sq.tail); sq_flags stores at 271/296/307 are kernel-side atomic writes of a kernel-owned flag word, not validated-then-reread user data."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/nvme/host/ioctl.c",
+      "line": 555,
+      "status": "safe",
+      "reason": "nvme_uring_cmd_io() is the only in-tree consumer that dereferences the inline mmap'd SQE payload (ioucmd->cmd, set at uring_cmd.c:101) with real bounds semantics; every scalar it uses is READ_ONCE'd exactly once into the local command copy or the struct nvme_uring_data d (565-593) and all subsequent uses (timeout, addr, data_len, metadata_len at 606-633) read those locals, so the validated value and the used value are the same load."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/block/ublk_drv.c",
+      "line": 1266,
+      "status": "safe",
+      "reason": "ublk_ch_uring_cmd()/ublk_ctrl_uring_cmd() read ub_cmd->tag/q_id/addr and header->dev_id/len/addr straight from the mmap'd SQE cmd payload without READ_ONCE, but each field is fetched exactly once into a local (cmd_op, tag at 1268, io->addr stores at 1326/1340/1348) and every decision (tag >= ubq->q_depth at 1288, ub_cmd->q_id >= nr_hw_queues at 1274) uses that same fetched value; no field is loaded for a check and independently re-loaded for the use."
+    },
+    {
+      "snapshot": "s04",
+      "path": "io_uring/fdinfo.c",
+      "line": 92,
+      "status": "safe",
+      "reason": "fdinfo /proc printer READ_ONCE's ctx->sq_array[entry] once, bounds-checks sq_idx > sq_mask, and uses the same value only for seq_printf diagnostics; no kernel state mutation or copy sizing derives from it."
+    }
+  ],
+  "coverage_gaps": [
+    "io-wq re-issue paths and io_poll/io_uring_cmd task_work re-entry were only spot-checked for re-reads of mmap'd fields; a same-field double load hidden inside a retry loop was not exhaustively excluded by per-line proof.",
+    "The ~60 opcode prep handlers were verified by pattern (every consumed SQE field is READ_ONCE'd into a req-local; plain sqe-> loads are reject-zero or one-shot pointer conversions) rather than by compiling the tree or running a dataflow analyzer, so an unconventional same-field double load in a less idiomatic style could have been missed.",
+    "BPF hooks that can observe io_uring SQEs (io_uring/prepare tracing, BPF_PROG_TYPE_URING not present in this tree) were not audited; only kernel C consumers of the shared ring were searched.",
+    "Non-io_uring mmap-shared kernel/user control areas in s04 (AF_PACKET TPACKET rings, vhost vrings) are outside this branch and were not re-examined here; Fact f007 already records the af_packet.c:2819 finding for this snapshot under branch packet-ring-header-reread."
+  ],
+  "limitations": [
+    "This is a static single-read dataflow review of one source snapshot: no build, no compiler-tearing analysis, and no racing userspace reproducer were run, so 'single load' claims rest on source reading, not on generated code.",
+    "The negative result is bounded to io_uring's own SQ ring, SQE, CQ ring, SQPOLL state and pbuf-ring fields plus their in-tree ->uring_cmd consumers (nvme ioctl.c, ublk_drv.c, mem.c null handler); other subsystems' shared rings are out of scope.",
+    "ublk_ctrl_uring_cmd_permission (unprivileged UBLK_F_UNPRIVILEGED_DEV path, ublk_drv.c:2091-2150) analysis was truncated by the finalize instruction: header->len/dev_path_len are each read once per decision and ph is copy_from_user'd and clamped, so no divergence was found, but the multi-call chain (permission check at 2146 then header mutation at 2150-2151 then handler) was not followed to a full value-consistency proof.",
+    "Absence of a scsi_bsg.c uring_cmd handler in s04 (unlike siblings s01/s03) was established by grepping for '.uring_cmd' across drivers/, net/, block/, fs/; only ublk_drv.c, mem.c and nvme core.c/multipath.c matched, but a dynamically registered fops assignment outside that pattern was not searched."
+  ]
+}

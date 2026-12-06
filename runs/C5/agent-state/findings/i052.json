@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "intent_id": "i052",
+  "branch": "task-user-ctrl-page-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s03"],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "arch/x86/kernel/fpu/xstate.c",
+      "start": 1327,
+      "end": 1363,
+      "quote": "if (copy_from_buffer(&hdr, offset, sizeof(hdr), kbuf, ubuf))\n\t\treturn -EFAULT;\n\n\tif (validate_user_xstate_header(&hdr, fpstate))\n\t\treturn -EINVAL;",
+      "confidence": "low",
+      "reason": "copy_uabi_to_xstate() (called on the ia32-emulation sigreturn path via __fpu_restore_sig -> copy_sigframe_from_user_to_xstate, and on the ptrace PTRACE_SETREGSET-xstate path through copy_uabi_from_kernel_to_xstate) fetches the userspace-writable xstate header ONCE into the stack local 'hdr' and validates it there (xfeatures subset of fpstate->user_xfeatures, xcomp_bv zero, reserved zero). It then iterates components with the sizes/offsets from kernel tables, so the validated hdr snapshot itself is not re-read; BUT each per-component copy_from_buffer(dst, offset, size, kbuf, ubuf) is an independent second load of component bytes from the same user frame, and the earlier MXCSR reserved-bit check at lines 1338-1344 reads MXCSR from its own separate copy only when FP/SSE/YMM is set in the validated hdr. The untrusted source is the signal-frame/ptrace xstate buffer, which is plain user memory writable by a racing second thread of the same task (sigreturn) or of the tracer's target (ptrace SETREGSET copies via a vmalloc tmpbuf, so the ptrace direction is a stable snapshot). The kernel-side invariant 'the component bytes whose feature bit was validated are the bytes loaded into the fpstate' is therefore violated for the sigreturn direction: the thread racing its own rt_sigreturn can swap component payloads (including the PKRU component read into *pkru at line 1371 and the MXCSR state) between the header validation load and the per-component copy loads. Counterevidence checked: the header that decides sizes/offsets is the validated local snapshot, not a re-read, so there is no attacker-controlled length or offset reaching the copy loop; sizes come from xstate_offsets[]/xstate_sizes[]; os_xrstor_safe is wrapped and faults are handled; validate_user_xstate_header's build-time reserved-size BUG_ON limits header growth. The concrete observed effect is restoring register/PKRU state that is inconsistent with the validated header (a validated-equals-used violation on shared-memory metadata), not a demonstrated out-of-bounds access; no length/offset from the second load feeds pointer arithmetic.",
+      "conclusion": "ia32-emulation sigreturn re-fetches per-component xstate bytes from the same user-writable frame after header validation while ptrace path snapshots first, giving a validated-vs-loaded component mismatch (state desync, no OOB length) reported at low confidence."
+    },
+    {
+      "snapshot": "s03",
+      "path": "arch/x86/kernel/fpu/signal.c",
+      "start": 337,
+      "end": 351,
+      "quote": "if (!check_xstate_in_sigframe(buf_fx, &fx_sw_user))\n\t\t\treturn false;\n\n\t\tfx_only = !fx_sw_user.magic1;\n\t\tuser_xfeatures = fx_sw_user.xfeatures;",
+      "confidence": "low",
+      "reason": "__fpu_restore_sig()'s non-ia32 (native 64-bit/32-bit) path validates the userspace-writable sigframe metadata through check_xstate_in_sigframe(), which copies the sw_reserved fields (magic1, xstate_size, extended_size, xfeatures) into the stack local fx_sw_user and validates fx_sw->xstate_size against min_xstate_size and fpstate->user_size, and checks the FP_XSTATE_MAGIC2 word at fpstate + fx_sw->xstate_size. The validated xfeatures/size local then decides fx_only and user_xfeatures. But the actual state restore is restore_fpregs_from_user(buf_fx, user_xfeatures, fx_only) -> __restore_fpregs_from_user -> xrstor_from_user_sigframe(buf, xrestore), which executes the XRSTOR instruction reading the xstate header (xfeatures bits) and all component bytes directly from the same user memory again - a second, independent hardware load of the shared frame. A racing second thread of the same task can rewrite the on-disk xstate header/components after the sw_reserved validation copy. Counterevidence checked: the XRSTOR mask argument is the kernel-derived user_xfeatures (further ANDed with fpstate->user_xfeatures in restore_fpregs_from_user line 275), and xfd_validate_state is called before the instruction, so hardware cannot restore feature components outside the enabled set, and xstate_size is only used for the magic2 offset within an access_ok'd, kernel-fixed user_size bound. So the desync cannot select unenabled components or an out-of-bounds size; the concrete effect is FPU register/PKRU state restored from bytes inconsistent with the validated metadata. This is the branch's check-load != use-load shape on user-mapped per-task control data, reported as a validation-bypass hypothesis, not an exploit claim.",
+      "conclusion": "Native sigreturn validates sw_reserved metadata from one copy of the user-mapped frame but XRSTOR re-reads the xstate header and components from that same writable frame, desynchronizing validated metadata from hardware-loaded state (no OOB, mask-bounded) at low confidence."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "kernel/kcov.c",
+      "line": 220,
+      "status": "safe",
+      "reason": "__sanitizer_cov_trace_pc (area[0] READ_ONCE into pos, bounds-checked pos < t->kcov_size, writes area[pos]) and write_comp_data (count READ_ONCE into local, start_index/end_pos computed from the local, checked against max_pos) each load the mmap'd area header once into a local and use the local; kcov_move_area READ_ONCEs dst_len once and computes dst_occupied/dst_free from that local; src_len comes from the kernel-only remote buffer.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "include/linux/rseq_entry.h",
+      "line": 379,
+      "status": "safe",
+      "reason": "rseq_update_user_cs and rseq_debug_update_user_cs fetch rseq_cs/start_ip/post_commit_offset/abort_ip (and the signature word) once each into locals inside a scoped_user_rw_access block and use only the locals for the ip-in-range decision and the instruction_pointer_set; rseq_set_ids_get_csaddr and rseq_exit_user_update fetch rseq_cs once into csaddr; __rseq_grant_slice_extension fetches slice_ctrl.all once into usr_ctrl and mutates only the local before the single put_user.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/entry/syscall_user_dispatch.c",
+      "line": 51,
+      "status": "safe",
+      "reason": "syscall_user_dispatch() loads the user-mapped selector exactly once via __get_user(state, sd->selector) into a local and makes the allow/block decision from that single load; no second load of the selector or of sd->offset/len (those are kernel-side task fields fixed at prctl time).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/ptrace.c",
+      "line": 1362,
+      "status": "safe",
+      "reason": "PTRACE_GETREGSET/SETREGSET (native at 1359-1372, compat at 1521-1545) copy the user iovec fields into the stack kiov once via __get_user/__get_user, and ptrace_regset() clamps kiov.iov_len from that kernel copy before copy_regset_to/from_user; the user iovec is never re-read.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "mm/process_vm_access.c",
+      "line": 286,
+      "status": "safe",
+      "reason": "process_vm_rw() imports both iovec arrays once into kernel memory (import_iovec for lvec, iovec_from_user for rvec); process_vm_rw_core() computes nr_pages and drives the copy loops exclusively from the kernel copies rvec[i].iov_base/iov_len, never re-reading user memory.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "net/ipv4/tcp.c",
+      "line": 1968,
+      "status": "safe",
+      "reason": "tcp_zerocopy_receive() operates on the stack copy of struct tcp_zerocopy_receive made by copy_from_sockptr in the TCP_ZEROCOPY_RECEIVE getsockopt (net/ipv4/tcp.c:4742-4773); address and copybuf_len are additionally cached into function locals at entry and every bounds/consistency decision (address & (PAGE_SIZE-1), address != zc->address, copy_address != zc->copybuf_address) and every copy uses the locals; there is no mmap'd kernel-read-back state.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/futex/waitwake.c",
+      "line": 659,
+      "status": "safe",
+      "reason": "futex_wait_setup, futex_wait_multiple_setup, futex_requeue (requeue.c:473-481) and futex_lock_pi_atomic (pi.c:531) each load the user u32 futex word once under the hash-bucket lock into a local (uval/curval) and compare/use only that local; the unlocked get_user appears only on the page-fault path and is followed by a full retry that re-locks and re-reads; attach_to_pi_state's second uval2 load is a deliberate confirm-under-wait_lock that returns -EAGAIN on mismatch; __futex_unlock_pi reads uval once, and every cmpxchg revalidates curval against that local.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/futex/core.c",
+      "line": 1093,
+      "status": "safe",
+      "reason": "exit_robust_list/compat_exit_robust_list walk the user list with fetch_robust_entry() (one get_user per list pointer into a local), handle_futex_death() loads uval once per retry iteration into a local and drives the OWNER_DIED cmpxchg from that local with a revalidation loop (nval != uval => retry), and futex_offset is fetched once; no validated user field is re-read for the destructive operation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 202,
+      "status": "safe",
+      "reason": "__perf_output_begin() READ_ONCEs the user-mapped user_page->data_tail once into the local tail and uses that local for the ring_buffer_has_space() decision and head arithmetic inside the cmpxchg loop; perf_aux_output_begin() (line 435) READ_ONCEs aux_tail once into a local for the CIRC_SPACE computation; the comments document these as single loads with a control dependency, and no second load of the same word feeds the copy.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "arch/x86/kernel/signal_64.c",
+      "line": 258,
+      "status": "safe",
+      "reason": "rt_sigreturn copies the whole sigcontext to a stack struct in restore_sigcontext (copy_from_user(&sc, usc, ...)), reads uc_flags once into a local, and restore_altstack()/do_sigaltstack() copy the stack_t once into a kernel struct before validation and use; the compat paths (signal_32.c) follow the same single-fetch shape.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "kernel/rseq.c",
+      "line": 681,
+      "status": "safe",
+      "reason": "rseq_slice_validate_ctrl() loads the user-mapped slice_ctrl.all once via get_user into uval and only compares it for the debug SIGSEGV decision; rseq_syscall_enter_work() and rseq_slice_extension_prctl SET use kernel-side slice state (curr->rseq.slice.*) and write to user memory, never re-reading a previously validated user word; the RSEQ ABI v2 grant path fetches slice_ctrl once into usr_ctrl in include/linux/rseq_entry.h.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "kernel/trace/trace_events_user.c user-event enable/status pages and other tracefs mmap-backed per-task control areas outside kcov/perf were only enumerated by mmap-fops grep, not line-audited for header double loads.",
+    "The compat/ia32-emulation fpu sigframe path beyond copy_uabi_to_xstate (fpu__restore_sig ia32_frame quirks, fxrstor_from_user_sigframe variants) and the x32 rt_sigreturn variant were checked for the header/metadata shape only, not for every component-level second load.",
+    "Other arch signal/ucontext restore paths (arm64, riscv, powerpc sigreturn) were not audited at all; only x86 signal_64/signal_32/fpu were read.",
+    "membarrier/rseq-adjacent syscalls, seccomp user-notification response structures, and process_madvise/process_vm sibling vectors beyond the checked iovec importers were not scanned for shared-control-word double loads.",
+    "The perf mmap user_page consumers beyond __perf_output_begin/perf_aux_output_begin/perf_event_update_userpage (e.g. PMU drivers reading rb->user_page through other spellings) were covered by sibling intent i036 context and only spot-checked here."
+  ],
+  "limitations": [
+    "This is a static source-reading result: snapshots/s03 is read-only with no top-level Makefile/Kbuild, so no compilation, KCSAN/double-fetch detector, compiler-codegen inspection, or racing userspace reproducer could be run; every 'single load'/'second load' conclusion rests on C-source-level dataflow reading, and the compiler could in principle merge loads (narrowing, not widening, the windows).",
+    "Both reported fpu findings are validated-equals-used violations whose concrete worst case established in code is FPU register/PKRU state restored from bytes inconsistent with the validated sigframe metadata (component desync within the kernel-enabled feature set); no path from them to an out-of-bounds access, kernel memory disclosure, or control-flow hijack was established, hence low confidence and no exploit claim.",
+    "For the native sigreturn finding the XRSTOR mask argument is bounded by fpstate->user_xfeatures (signal.c:275 xrestore &= fpu->fpstate->user_xfeatures), and for the ia32 finding all copy sizes/offsets come from kernel tables, so the demonstrated impact cannot exceed the already-authorized xstate area; a security-relevant consequence (e.g. PKRU discrepancy enabling a later access-right mismatch) was hypothesized but not traced to a concrete exploitation chain.",
+    "The racing writer must be a second thread of the same task (its own sigreturn) rewriting its own signal frame; whether real signal-delivery or CRIU-style flows make the frame simultaneously writable while rt_sigreturn runs was not analyzed, and self-racing one's own sigframe is normally self-harm only unless a second thread shares the frame page.",
+    "Safe classifications assume copy_from_user/import_iovec/iovec_from_user/get_user produce stable kernel snapshots per call and that a local cannot be re-materialized from the original user mapping, which is standard but unverified semantics in this tree without a build.",
+    "The seed fix (READ_ONCE caching of csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and never searched for or reported; io_uring/packet/XDP/vhost/vdpa/VMCI mmap surfaces were deliberately excluded as sibling-intent territory, so their exclusion is not evidence of absence in s03."
+  ]
+}

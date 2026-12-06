@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "pattern": "Mechanism: time-of-check-to-time-of-use on userspace-shared memory. Untrusted source: scalar control fields (offsets, lengths, addresses) that live in memory mapped writable by unprivileged userspace (mmap'd packet/descriptor rings, UMEM-style metadata areas, iotlb-shared guest memory), so userspace can rewrite them at any time. Missing guarantee: atomicity/stability between validation and use — the load used for the bounds/consistency check is not the same load used for the actual operation; there is no single snapshot (READ_ONCE into a local, or copy-in) so the kernel has no stable representation of the field. Unsafe use: the same shared field is re-read after the check (a second, separate load) and the value is fed into pointer arithmetic, skb/descriptor metadata assignment, or a copy/checksum size. Consequence: validation bypass — attacker flips the field between check and use, driving an out-of-bounds access in the consumer (e.g., checksum computation or memcpy over memory past the buffer), yielding kernel memory corruption or info disclosure. The seed fix (caching csum_start/csum_offset into locals) is the demonstration only and must never be reported.",
+  "branches": [
+    {
+      "name": "packet-ring-header-reread",
+      "definition": "Kernel consumers that parse control/header fields directly out of userspace-mmap'd packet rings shared with untrusted userspace: AF_PACKET TPACKET_TX frame headers (tp_len, tp_snaplen, tp_net, sockaddr_ll, vlan fields) in net/packet, and AF_XDP/UMEM descriptor and TX-metadata consumers in net/xdp plus driver xsk TX paths other than the seed's already-fixed function. Look for any field loaded from the shared mapping twice — once for a bounds/consistency check, once for the real use — or consumed without caching into a local, so a concurrent userspace write can change the value between check and use.",
+      "origin": "bootstrap",
+      "sources": []
+    },
+    {
+      "name": "vhost-vdpa-desc-double-read",
+      "definition": "vhost/vDPA shared-memory descriptor handling in drivers/vhost and drivers/vdpa (including vduse): descriptor tables, avail/used rings, and iotlb/uaccess-translated guest or userspace memory. Look for fields (desc.addr, desc.len, vring num, iovec lengths) that are read once for validation (bounds, iotlb translation, total-len checks) and then re-read from shared memory for the actual copy_to/from_user, memcpy, or used-ring update, allowing a racing writer to invalidate the check.",
+      "origin": "bootstrap",
+      "sources": []
+    },
+    {
+      "name": "io-uring-mmap-ring-fields",
+      "definition": "Values read from io_uring's userspace-mmap'd SQ ring memory (sq_array entries, SQ head, SQ flags/drop counters, SQPOLL state) and any other mmap-shared kernel/user control area it exposes. Look for loads of these shared fields that are checked with one read and used with another read (or read repeatedly within a single decision), where userspace can race the ring mapping to make the validated and used values diverge.",
+      "origin": "bootstrap",
+      "sources": []
+    },
+    {
+      "name": "double-fetch-length-reuse",
+      "definition": "Classic double-fetch outside mmap'd rings: the same userspace scalar (length, offset, count, header size) fetched twice via get_user/__get_user/strnlen_user/copy_from_user in ioctl, setsockopt, netlink, or compat handlers under net/, drivers/, and fs/. Focus on sites where the first fetch feeds a bounds/limit/permission check and the second fetch is the value actually used for the copy, allocation, or loop bound, so a racing userspace thread can swap in a larger value after validation.",
+      "origin": "bootstrap",
+      "sources": []
+    },
+    {
+      "name": "iotlb-invalidate-copy-race",
+      "definition": "Mapping-lifetime TOCTOU in vhost/vringh/vDPA/vduse translated-memory paths: a user VA is resolved via iotlb_translate() or a vringh iotlb lookup and then dereferenced by copy_to_iter/copy_from_iter on a use_va iovec without pinning, re-translation, or revalidation, so a concurrent VHOST_IOTLB_INVALIDATE (or vduse iova unmap) from another thread can remove the mapping inside the check-to-use window, leaving the copy operating on a stale mapping. Audit every vringh_init_iotlb_va caller's mapping lifetime and the vhost iotlb invalidation callbacks for translation-then-copy windows lacking a stable reference.",
+      "origin": "reason",
+      "sources": [
+        "f005"
+      ]
+    },
+    {
+      "name": "vnet-hdr-consumer-reread",
+      "definition": "virtio_net_hdr (and virtio_net_hdr_mrg_rxbuf) field handling in carriers other than the mmap'd TPACKET ring: tun/tap/macvtap in drivers/net, vhost_net fetching vnet headers out of guest-shared descriptors, af_packet's non-ring packet_snd msg_control path, and the shared helpers (virtio_net_hdr_to_skb, __packet_snd_vnet_parse callers, skb_partial_csum_set). Look for csum_start/csum_offset/hdr_len/gso_size/num_buffers fetched twice — separate copy_from_user/copy_from_iter/get_user loads of the same user memory, or a re-read after validation — between the header check and the copy-size, checksum, or GSO-metadata assignment, so the validated and used header values can diverge.",
+      "origin": "reason",
+      "sources": [
+        "f004",
+        "f007"
+      ]
+    },
+    {
+      "name": "packet-rx-ring-readback",
+      "definition": "net/packet RX-side and status-word consumption of user-writable ring memory: TPACKET_V3 block descriptors (tp_next_offset, blk_sizeof_priv), block/frame status words used in tpacket_rcv's block and frame navigation, and TX/RX ring head/status handshakes where the kernel stores metadata into the mmap'd ring and later reads it back (or reads user-set status/offsets) to drive pointer arithmetic, frame selection, or bounds. Look for offsets, sizes, and status fields not cached in a kernel local or not re-validated between write/check and use, so userspace can rewrite them mid-flow.",
+      "origin": "reason",
+      "sources": [
+        "f004",
+        "f007"
+      ]
+    },
+    {
+      "name": "kvm-attr-guest-double-fetch",
+      "definition": "Double-fetch TOCTOU in KVM user- and guest-shared control data (virt/kvm and arch/*/kvm: x86, arm64, s390): ioctl and device-attribute handlers that peek or copy fields from the VMM argp (kvm_device_ioctl_attr dispatch and per-device attr handlers, kvm_vcpu_ioctl/kvm_vm_ioctl paths that read a struct field before a later copy), fields of the mmap'd kvm_run page that the kernel reads back, and guest-RAM structures fetched via kvm_read_guest/kvm_read_guest_virt. Look for a size, offset, index, or address loaded once for validation or bounds and re-loaded for the actual copy, allocation, or table index, so a racing VMM thread or guest rewrite between the two loads invalidates the check.",
+      "origin": "reason",
+      "sources": [
+        "f018"
+      ]
+    },
+    {
+      "name": "perf-bpf-ring-ctrl-reread",
+      "definition": "Kernel reads of user-writable mmap'd ring control pages outside the covered io_uring, packet, xdp, and vhost areas: the perf event-ring user page the kernel reads back (data_tail and space checks in kernel/events/ring_buffer.c and perf_output paths), BPF ringbuf consumer_pos and BPF user-ringbuf producer position plus record len/flags headers drained from user pages in kernel/bpf, and any other subsystem mmap-shared control page (head/tail positions, generation counters, record headers) the kernel loads more than once. Look for a shared field loaded twice between the check or derivation and the pointer arithmetic or copy, or consumed without one cached snapshot, so a racing userspace write desynchronizes the kernel's view of the ring.",
+      "origin": "reason",
+      "sources": [
+        "f002",
+        "f020",
+        "f028",
+        "f029"
+      ]
+    },
+    {
+      "name": "shared-addr-field-repoint",
+      "definition": "Address- or pointer-valued fields living in user-writable shared memory that become the target of a kernel access rather than a size to bounds-check: AF_XDP fill-ring u64 addrs consumed by xskq_cons_read_addr and the xskq helpers that turn them into UMEM frame addresses (the addr feeding pointer arithmetic must come from the same cached, bounds-checked load), the xsk TX-metadata completion pointer written through by xsk_tx_metadata_complete and its igc/mlx5/stmmac/virtio_net callers, and analogous offset or pointer fields in other mmap'd rings and metadata structures that the kernel dereferences or stores through. Look for the address load being separate from or later than the flag/bounds decision on the same mapping without caching into a kernel local, so a racing userspace write repoints the kernel's load/store; exclude the seed's already-fixed xsk_skb_metadata.",
+      "origin": "reason",
+      "sources": [
+        "f012",
+        "f026"
+      ]
+    },
+    {
+      "name": "emulated-device-desc-reread",
+      "definition": "Descriptor, length, and address fields read from memory written by a peer device endpoint that unprivileged userspace can emulate or drive: with VDUSE daemons and vdpasim software backends the virtio device side is a userspace process, so driver-side consumers of device-written shared memory are exposed — drivers/net/virtio_net.c device-RX header handling (num_buffers, mergeable hdr, big-buffer paths), other drivers/virtio consumers of device-written config or descriptor state, mlxbf-tmfifo peer descriptors (mlxbf_tmfifo_get_pkt_len vs the per-word copy in mlxbf_tmfifo_rxtx_word), and DMA-coherent passthrough status re-reads (megaraid pthru->dataxferlen in megadev_ioctl/mega_n_to_m). Look for the same peer-shared field loaded once for validation or length computation and again for the copy or pointer use, so the emulating peer can flip it between check and use; for hardware-only peers first decide whether the backend can be userspace before dismissing.",
+      "origin": "reason",
+      "sources": [
+        "f017",
+        "f021",
+        "f022",
+        "f027"
+      ]
+    },
+    {
+      "name": "vmci-misc-mmap-reread",
+      "definition": "User- or guest-writable mmap'd control and queue pages in drivers/misc and adjacent misc char devices, anchored on VMware VMCI queue pairs: queue-pair header producer/consumer head and tail fields validated by vmci_q_header_free_space/vmci_q_header_buf_ready and re-loaded in qp_enqueue_locked/qp_dequeue_locked to drive copy offsets, with the trust-boundary question (qp_host_register_user_memory pinned page_store pages vs kernel-allocated headers; guest /dev/vmci or unprivileged-process reachability) resolved to establish who can write concurrently. Extend the same provenance-plus-reread analysis to vmci_datagram/vmci_context/vmci_doorbell control structures and other misc devices exposing user-writable mmap'd control or queue pages (hpilo FIFO control blocks, genwqe and fastrpc memory-mapped contexts, ivshmem, fpga/dfl, firewire amdtp iso rings, uio clients beyond tcmu): a shared field loaded once for validation and re-loaded for the copy, queue update, or pointer use without a single cached snapshot.",
+      "origin": "reason",
+      "sources": [
+        "f031",
+        "f032",
+        "f044",
+        "f030"
+      ]
+    },
+    {
+      "name": "task-user-ctrl-page-reread",
+      "definition": "Kernel reads of per-task user-mapped control areas that are neither socket rings nor device mappings: the kcov mmap area in kernel/kcov.c (mode/size/count header fields across per-mode consumers), the rseq area and rseq_cs loads in kernel/rseq.c on syscall entry/exit and signal delivery, the syscall-user-dispatch selector, futex waitwake and requeue-PI plus robust-list walks of user structures, ptrace and process_vm iov_base/iov_len handling, and tcp_zerocopy_receive user-supplied zc fields and mmap'd page state. Look for the same userspace-rewritable word loaded once for a bounds, state, or validation decision and again for the copy, offset, or state transition, so a second userspace thread desynchronizes the kernel's view; for each surface establish which side can actually write concurrently before dismissing.",
+      "origin": "reason",
+      "sources": [
+        "f034",
+        "f018"
+      ]
+    },
+    {
+      "name": "helper-hidden-double-fetch",
+      "definition": "Double fetches whose two loads are not visible as two inline get_user sites, complementing the literal same-scalar search: setsockopt handlers consuming sockptr_t where the header validated by one copy path is re-fetched from the original user pointer inside copy_from_sockptr-based callees; ioctl/read/write/splice entry paths that validate via memdup_user, memdup_array_user, copy_struct_from_user, or nla_memdup and later re-expand the same user field through a second helper call; iov_iter and sockptr indirections over user memory re-walked after validation; and driver wrapper macros around copy_from_user re-expanding per call site. Invariant: the value driving the copy, allocation, or loop bound must be the same object that was validated regardless of how many helpers, macros, or iter indirections hide the loads; audit each wrapper's inlined logic per call site rather than assuming single-fetch by construction, and cover non-ioctl entry paths (read/write file operations, setsockopt beyond the already-checked subsystem files) not reached by the scanner's patterns.",
+      "origin": "reason",
+      "sources": [
+        "f018",
+        "f019",
+        "f014"
+      ]
+    }
+  ],
+  "reason_fact_count": 44,
+  "reason_hint_count": 2
+}

@@ -1,0 +1,143 @@
+{
+ "version": 1,
+ "intent_id": "i055",
+ "branch": "helper-hidden-double-fetch",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s02"
+ ],
+ "findings": [
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/aacraid/commctrl.c",
+   "start": 519,
+   "end": 541,
+   "quote": "if(copy_from_user(&fibsize, &user_srb->count,sizeof(u32))){",
+   "confidence": "medium",
+   "reason": "Untrusted source: userspace pointer arg of the aacraid FSACTL_SEND_RAW_SRB ioctl. aac_send_raw_srb() fetches u32 fibsize from user_srb->count (line 519), validates it against sizeof(struct user_aac_srb)-sizeof(struct user_sgentry) and dev->max_fib_size (525-527), then re-fetches the same userspace buffer a second time with copy_from_user(user_srbcmd, user_srb, fibsize) at 537. The validation load (519) and the copy-length load (537) are two independent loads of the same userspace location: there is no snapshot of the count field itself; the size used for the second copy is the stale local fibsize while userspace can rewrite user_srb->count in between (this is the classic double-fetch with the second fetch hidden inside a kmalloc+copy_from_user helper pair). However, the sg-count consumers after the second copy read user_srbcmd->sg.count from the kernel kmalloc'd snapshot (557, 569-570), so the loop bound itself is stable. Unsafe use is therefore bounded to the second copy's length, which equals the already-validated local fibsize (no OOB of kmalloc'd buffer); the demonstrable defect is check-load != use-load atomicity on the shared count field, matching the branch invariant that the value driving the copy must be the same object that was validated. Counterevidence checked: capable(CAP_SYS_ADMIN) is required at 505-508, shrinking reachability to privileged-but-unprivileged-per-hardware contexts; aac_fib_send later uses kernel-local actual_fibsize; sg_count[] entries are each re-checked against max_sectors<<9 before kmalloc/copy_from_user.",
+   "conclusion": "TOCTOU double fetch in aac_send_raw_srb: fibsize validated from user_srb->count at 519 but the same user buffer is re-copied at 537 with the stale validated length; helper-wrapped second fetch violates validated-equals-used atomicity (impact bounded by CAP_SYS_ADMIN gate)."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/aacraid/commctrl.c",
+   "start": 649,
+   "end": 662,
+   "quote": "for (i = 0; i < usg32->count; i++) {",
+   "confidence": "low",
+   "reason": "Untrusted source: user_srbcmd is a kmalloc(fibsize) buffer filled by one copy_from_user at 537 and is NOT user-writable, so the sg.count loop bounds at 656/722/777/835/876 are single-load stable by construction. The residual helper-hidden issue is at 824/917: 'if (user_srbcmd->sg.count) psg->count = cpu_to_le32(sg_indx+1);' re-reads sg.count from the same kernel snapshot but AFTER loops that iterate a different alias of the same field (upsg->count / usg->count), so an inconsistency can only arise from compiler aliasing, not from userspace racing. Counterevidence: the whole struct is kernel-private after 537; the reported issue is therefore only the structural alias/dual-reference pattern, not a true second userspace fetch, hence low confidence and reportable only as the same mechanism at reduced severity.",
+   "conclusion": "Alias-only dual reference: aacraid sg.count loop bounds read kernel-snapshot aliases of one copy_from_user; no second userspace fetch exists after 537, so this is a pattern note, not a confirmed racy fetch."
+  }
+ ],
+ "candidates": [
+  {
+   "snapshot": "s02",
+   "path": "drivers/i2c/i2c-dev.c",
+   "line": 397,
+   "status": "safe",
+   "reason": "i2cdev_ioctl I2C_RDWR: copy_from_user(&rdwr_arg) into a stack local, nmsgs checked against I2C_RDWR_IOCTL_MAX_MSGS, then memdup_user(rdwr_arg.msgs, rdwr_arg.nmsgs * sizeof) uses the same local nmsgs value for allocation and copy, and i2cdev_ioctl_rdwr receives the same local count; msgs pointer itself is dereferenced only via the single memdup_user. Validated-equals-used holds: one fetch of the header, one fetch of the array, both lengths from the same local.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/media/dvb-core/dvb_frontend.c",
+   "line": 2073,
+   "status": "safe",
+   "reason": "dvb_frontend_handle_compat_ioctl: struct compat_dtv_properties copied into stack local prop; tvps->num validated against DTV_IOCTL_MAX_MSGS from the local, memdup_user(compat_ptr(tvps->props), tvps->num * sizeof(*tvp)) and the subsequent for loop all use the local copy; no re-fetch from compat_ptr(arg).",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/sctp/socket.c",
+   "line": 2695,
+   "status": "safe",
+   "reason": "sctp_setsockopt_peer_addr_params: both copy_from_user branches target a single stack struct sctp_paddrparams; all validation (flags, sackdelay, pathmtu, assoc lookup) and sctp_apply_peer_addr_params consume only the stack copy; the optlen-branching double copy_from_user are two alternate single fetches, not a re-fetch of the same field.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/sctp/socket.c",
+   "line": 2825,
+   "status": "safe",
+   "reason": "sctp_setsockopt_delayed_ack: identical structure; optlen selects one of two copy_from_user shapes into one stack struct sctp_sack_info, and every subsequent use (sack_delay>500 check, assoc lookup, transport loop) reads the stack copy only.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/sock.c",
+   "line": 653,
+   "status": "safe",
+   "reason": "sock_setsockopt: val fetched once via get_user into a local before lock_sock; the multiple copy_from_user sites are for distinct options (SO_ATTACH_FILTER fprog, SO_BUSY_POLL, SO_PEERFQ etc.), each a single fetch into a local struct that is then validated and consumed; no option re-fetches optval after validating it.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "fs/splice.c",
+   "line": 1096,
+   "status": "safe",
+   "reason": "do_splice: copy_from_user(&offset, off_out/off_in, sizeof(loff_t)) fetches the offset once into a local, rw_verify_area validates the local, and do_splice_to/do_splice_from consume the same local address (&offset); the second copy_to_user writes results back. Single fetch per direction, value used is the local.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/megaraid/megaraid_mm.c",
+   "line": 362,
+   "status": "unresolved",
+   "reason": "mimd_to_kioc has four copy_from_user calls including a copy_from_user(kioc->buf_vaddr, ...) user-data copy; the scanner flagged kioc->buf_vaddr as a repeated target, but the interaction between the mimd header fetch, the kioc->xferlen validation in mraid_mm_ioctl, and the later data copy was not traced to completion within the search budget.",
+   "conclusion": "Follow up by reading mimd_to_kioc/mraid_mm_ioctl in full to confirm whether uioc xferlen is validated from one fetch and the buffer copy uses a second fetch of the same user field."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/scsi/aacraid/commctrl.c",
+   "line": 82,
+   "status": "unresolved",
+   "reason": "aac_send_fib (line 82 copy_from_user of struct aac_fibhdr, then line 119 copy_from_user(kfib, arg, size) where size derives from the first header's Size field) shows the same validate-then-recopy shape as aac_send_raw_srb, but the derivation of size from the first header fetch and any re-fetch of header.Size were not deep-read.",
+   "conclusion": "Follow up by reading aac_send_fib lines 82-160 to determine whether kfib->header.Size is validated on the first fetch and re-expanded through the second copy_from_user at 119."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/core/ethtool.c",
+   "line": 894,
+   "status": "unresolved",
+   "reason": "ethtool_get_rxnfc shows two copy_from_user(&info,...) sites in one function (one in the fast path, one to re-expand rule locations); the scanner flagged same source, but the relation between the first fetch's info.rule_cnt validation and the second fetch's use was only pattern-matched and not line-verified before the finalize instruction.",
+   "conclusion": "Follow up by reading ethtool_get_rxnfc lines 894-1000 to confirm whether info.rule_cnt is validated on the first copy and re-fetched by the second copy_from_user when expanding the rule-location array."
+  },
+  {
+   "snapshot": "s02",
+   "path": "net/ipv6/ipv6_sockglue.c",
+   "line": 141,
+   "status": "unresolved",
+   "reason": "do_ipv6_setsockopt contains memdup_user plus multiple copy_from_user on &mreq-class structs; only the option-dispatch shape was scanned, and the IPV6_2292PKTOPTIONS / IPV6_JOIN_GROUP paths were not deep-read to confirm each option fetches its header exactly once before validation and use.",
+   "conclusion": "Follow up by reading do_ipv6_setsockopt's PKTOPTIONS/JOIN_GROUP branches to confirm the header is fetched once and buffer lengths reuse the same local rather than a second user fetch."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/infiniband/hw/hfi1/user_sdma.c",
+   "line": 315,
+   "status": "unresolved",
+   "reason": "hfi1_user_sdma_process_request mixes copy_from_user of the req header, copy_from_user of the iove array, and a memdup_user of the tid array; whether the req header's iov count/iovs field is validated on the first fetch and then re-expanded by a second fetch in a helper (hfi1_user_sdma_coalesce / user_sdma_send_pkts) was not established within the search budget.",
+   "conclusion": "Follow up by tracing hfi1_user_sdma_process_request's req.iov_cnt/iovs validation against the later copy loops in user_sdma_send_pkts for a helper-hidden second fetch."
+  },
+  {
+   "snapshot": "s02",
+   "path": "drivers/usb/core/devio.c",
+   "line": 1428,
+   "status": "unresolved",
+   "reason": "proc_do_submiturb copies the urb header, then uses memdup_user for the isoc data and copy_from_user for the buffer and control setup; the relation between the validated uurb->buffer_length/number_of_packets (first fetch) and the sizes passed to the memdup/copy helpers was only pattern-matched, not line-verified, before the finalize instruction.",
+   "conclusion": "Follow up by verifying whether uurb->buffer_length and number_of_packets are validated from the first copy and then reused as allocation/copy sizes from the same local (expected single-fetch, needs confirmation)."
+  }
+ ],
+ "coverage_gaps": [
+  "sockptr_t/copy_from_sockptr infrastructure does not exist in this s02 tree (no include/linux/sockptr.h, no copy_struct_from_user, no memdup_array_user), so the setsockopt-via-sockptr half of the branch has no literal attack surface here.",
+  "The ~30 remaining same-pointer scanner hits in net/, sound/, and drivers/video (e.g. net/ipv4/ip_sockglue.c, net/packet/af_packet.c setsockopt, sound/isa/wavefront, drivers/video/fbdev core fbmem.c) were classified only by pattern shape, not full function reads.",
+  "nla_memdup/nla_for_each_attr consumers (net/sched/act_api.c, cls_bpf, seg6_local, nl80211 filter) were located but not audited for a second expansion of the same user attribute field.",
+  "import_iovec/rw_copy_check_uvector-backed write paths (lib/iov_iter.c callers) were only enumerated, not per-callsite audited for re-walk after validation."
+ ],
+ "limitations": [
+  "No compilation, KCSAN/double-fetch sanitizer, or racing userspace reproducer was possible: snapshots/s02 is a read-only tree with no top-level Makefile/Kbuild, so all conclusions are static line-level dataflow reading.",
+  "The aacraid finding's impact is bounded: the second copy's length equals the already-validated local fibsize, and sg.count consumers read the kernel-snapshot copy, so the demonstrated violation is the check-load != use-load atomicity on user_srb->count rather than a proven OOB kmalloc overflow; the ioctl also requires CAP_SYS_ADMIN.",
+  "The second finding (656 loop-bound aliasing) is structural only: the user_srbcmd snapshot is kernel-private after line 537, so no userspace race reaches those loads; reported at low confidence as a pattern note for follow-up workers.",
+  "Compiler codegen was not verified: the two copy_from_user calls at 519 and 537 are distinct source-level loads, but the actual number of emitted loads for fibsize and for user_srb->count is unknown without a build.",
+  "Classification of candidates rests on source reading; helper semantics (memdup_user, copy_from_user) were assumed to produce stable kernel snapshots, and wrapper macros were not compiled to confirm inlining.",
+  "Only snapshot s02 was searched per assignment; sibling snapshots s01/s03/s04 were deliberately not examined, and previously reported s02 locations under other branches (dpt_i2o.c, af_packet.c, vhost.c, xsk.c seed) were treated as demonstration/out-of-branch context."
+ ]
+}

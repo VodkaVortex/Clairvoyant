@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "intent_id": "i002",
+  "branch": "packet-ring-header-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "net/packet/af_packet.c",
+      "start": 2830,
+      "end": 2831,
+      "quote": "copylen = __virtio16_to_cpu(vio_le(),\n\t\t\t\t\t    vnet_hdr->hdr_len);",
+      "confidence": "medium",
+      "reason": "vnet_hdr points directly into the frame returned by packet_current_frame() on the userspace-mmap'd TPACKET_TX ring (packet_mmap inserts these pages with vm_insert_page at af_packet.c:4622), so userspace can rewrite vnet_hdr->hdr_len concurrently. At 2826 __packet_snd_vnet_parse() validates hdr_len (af_packet.c:2530-2544: needs_csum implies hdr_len >= csum_start+csum_offset+2, and hdr_len <= tp_len after 2824's tp_len -= vnet_hdr_sz). At 2830-2831 tpacket_snd performs a second, independent load of vnet_hdr->hdr_len into copylen, which sizes the skb allocation at 2834-2837 (hlen+tlen+sizeof(sockaddr_ll)+(copylen-dev->hard_header_len)) and is passed to tpacket_fill_skb where 2601-2605 do skb_put(skb, copylen - dev->hard_header_len) and skb_store_bits(skb, 0, data, hdrlen= min(copylen, tp_len)). No READ_ONCE or local caching exists between the validation load and this use load, so a racing write changes the value in between: validated 200-byte hdr_len can become e.g. 6000 for the use. I modeled the flow in $TMPDIR/i002/check_tpacket.c: because copylen is a single local used consistently by both alloc and fill, a direct heap overflow of the skb does not follow; the demonstrated consequences are (a) skb sized/shaped by a value that was never validated, (b) hdrlen bytes copied from the shared frame window beyond what the check authorized, and (c) skb length/linear-vs-paged split inconsistent with tp_len, driving downstream consumers off the validated frame window.",
+      "conclusion": "tpacket_snd re-reads vnet_hdr->hdr_len from the mmap'd TX ring into copylen after __packet_snd_vnet_parse validated it, so a racing userspace write desynchronizes check and use and feeds an unvalidated size into skb allocation, skb_put and skb_store_bits."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/packet/af_packet.c",
+      "start": 2868,
+      "end": 2873,
+      "quote": "if (vnet_hdr_sz) {\n\t\t\tif (virtio_net_hdr_to_skb(skb, vnet_hdr, vio_le())) {\n\t\t\t\ttp_len = -EINVAL;\n\t\t\t\tgoto tpacket_error;\n\t\t\t}\n\t\t\tvirtio_net_hdr_set_proto(skb, vnet_hdr);",
+      "confidence": "medium",
+      "reason": "Third independent read of the same shared virtio_net_hdr: after __packet_snd_vnet_parse (2826) and the copylen load (2830-2831), tpacket_fill_skb has already built and sized the skb, and at 2869 virtio_net_hdr_to_skb() re-reads hdr->csum_start, hdr->csum_offset, hdr->gso_size, hdr->gso_type and hdr->flags straight from the mmap'd frame (include/linux/virtio_net.h:203 -> __virtio_net_hdr_to_skb at :50, which feeds pskb_may_pull(needed = start + max(thlen, off+2)) and skb_partial_csum_set(skb, start, off), and gso_size/gso_type into skb_shinfo). All these values can be rewritten by userspace between the 2826 validation and this use, installing csum/GSO state inconsistent with the header that was checked and with the skb that was built. Counterevidence: within __virtio_net_hdr_to_skb the re-read start/off are re-checked via pskb_may_pull/skb_partial_csum_set (net/core/skbuff.c:5772) against the actual skb, which bounds direct OOB checksum access, so the violated invariant is the check-load != use-load atomicity itself (same class as the seed), not a proven memory corruption.",
+      "conclusion": "virtio_net_hdr_to_skb re-reads every field of the mmap'd virtio_net_hdr (csum_start/csum_offset/gso_size/gso_type) a third time after validation and after the skb was built, so a racing userspace write can install skb csum/GSO metadata inconsistent with the checked header."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk.c",
+      "line": 775,
+      "status": "safe",
+      "reason": "xsk_skb_metadata() (761-798) contains the seed-identical pattern (csum_start/csum_offset loaded at 775-777 for the desc->len bounds check and re-loaded at 780-781 for skb->csum_start/csum_offset) and the seed fix is NOT present in s01. It is the seed demonstration location itself, so per instructions it is excluded from findings. For impact only: the re-read values are partially re-constrained downstream - skb_checksum_help() (net/core/dev.c:3568-3621) re-checks offset >= skb_headlen and offset+2 > skb_headlen and WARNs/returns -EINVAL before any write, and the un-raced hardware-consumer path passes the values only to drivers that ignore them, which is why the upstream fix treats the invariant violation, not a proven OOB, as the bug.",
+      "conclusion": "Seed-identical location confirmed present and unfixed in s01 at xsk.c:775-781; excluded from reporting as the seed demonstration, impact bounded by skb_checksum_help's own headlen re-checks."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/packet/af_packet.c",
+      "line": 2649,
+      "status": "safe",
+      "reason": "tpacket_parse_header() reads ph.h1/h2/h3->tp_len once into a local (2664-2672), range-checks it against size_max (2673-2676), and the PACKET_SOCK_TX_HAS_OFF path likewise reads tp_net/tp_mac once into a local off that is range-checked against off_min/off_max (2679-2705). Neither the shared tp_len nor the shared offset is re-read after its check; all later uses in tpacket_snd/tpacket_fill_skb flow through the cached locals tp_len/off.",
+      "conclusion": "tp_len/tp_net/tp_mac are each read exactly once into locals and validated before use; no reread pattern in tpacket_parse_header."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 246,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc (238-251) copies the shared ring descriptor into the kernel-local *desc (line 246) and then validates that copy via xskq_cons_is_valid_desc -> xp_validate_desc (215-219, xp_aligned_validate_desc 148-176 / xp_unaligned_validate_desc 180-214); xskq_cons_read_desc_batch (267+) likewise copies into pool->tx_descs and parses the copies. Every consumer (xsk_build_skb_zerocopy, xsk_build_skb, libeth bulk path, igc/mlx5/stmmac/gve/nfp/ixgbe/icssg drivers) uses the validated kernel copy (addr/len/options), never re-reads the shared descriptor.",
+      "conclusion": "XSK TX descriptors are snapshotted into kernel locals before validation and only the validated copy is used; no shared-descriptor reread in s01."
+    },
+    {
+      "snapshot": "s01",
+      "path": "include/net/xdp_sock.h",
+      "line": 162,
+      "status": "safe",
+      "reason": "xsk_tx_metadata_request() reads meta->flags multiple times (per-op) and reads csum_start/csum_offset/launch_time directly from the UMEM mapping without re-validation - structurally a reread. However every consumer in s01 drops the values: mlx5e_xsk_request_checksum (mlx5 en/xdp.c:298-304) only sets cs_flags and ignores both offsets; libeth_xsktmo_req_csum (include/net/libeth/xsk.h:167-171) only sets LIBETH_XDP_TX_CSUM; igc (igc_main.c:3031-3035) and stmmac (stmmac_main.c:2684-2688) implement only timestamp/launch_time, whose values feed descriptor scheduling parameters, not pointer arithmetic. No bounds-relevant use, so classification is safe-with-note rather than reportable.",
+      "conclusion": "xsk_tx_metadata_request re-reads unvalidated UMEM metadata fields, but every s01 driver consumer ignores the csum offsets or uses launch_time only for scheduling, so no bounds-relevant unsafe use exists."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/packet/af_packet.c",
+      "line": 476,
+      "status": "unresolved",
+      "reason": "The RX/tx-completion side writes kernel-produced values back into the shared ring: tpacket_destruct_skb (2509-2527) and __packet_set_timestamp/__packet_set_status write status and timestamps into the mmap'd frame, and xsk_tx_metadata_to_compl stores &meta->completion.tx_timestamp - a kernel pointer into the user-writable UMEM mapping - which xsk_tx_metadata_complete later dereferences for a store. This is the write-back direction (kernel writing into shared memory and, for XSK, dereferencing a pointer that lives in user-writable memory) rather than the branch's check-then-reread of a control field, and it was only skimmed before the finalize instruction.",
+      "conclusion": "Follow up whether xsk_tx_metadata_complete's completion write through the user-writable meta->completion.tx_timestamp pointer (igc_ptp.c:786-788, mlx5/stmmac completions) lets userspace repoint a kernel store, and whether RX-side ring writes are reread by the kernel."
+    }
+  ],
+  "coverage_gaps": [
+    "TPACKET_V3 RX block descriptors (tp_next_offset, blk_sizeof_priv) and the tpacket_rcv RX header-write path were only skimmed; kernel-side writes to shared RX headers were not audited for read-back-after-write races.",
+    "Driver ndo_xsk_wake/xsk TX consumers beyond igc, mlx5, stmmac, libeth/idpf (gve gve_tx.c:954/gve_tx_dqo.c:1104, nfp nfd3/xsk.c:346, ixgbe ixgbe_xsk.c:410, icssg icssg_common.c:122) were checked for metadata use only, not line-audited for other shared-field double loads.",
+    "Other mmap-shared control surfaces reachable from packet sockets (PACKET_TX_RING/RX_RING status words and TP_STATUS writes in __packet_set_status at af_packet.c:399-446) were not audited for kernel rereads of status fields.",
+    "No compilation or runtime reproducer was possible: the snapshot has no top-level Makefile/Kbuild, so all reasoning is static line-level analysis; a small C model of the copylen flow was written under $TMPDIR/i002/ but does not exercise the actual race."
+  ],
+  "limitations": [
+    "Exploit impact of the tpacket_snd copylen finding is not fully proven: copylen is a single local used consistently by both the skb allocation (2834-2837) and tpacket_fill_skb's skb_put/skb_store_bits (2601-2605), so a direct heap overflow does not follow from the race; the demonstrated effect is an unvalidated size shaping the skb and hdrlen = min(copylen, tp_len) bytes copied from the frame, with consequences limited to OOB read of the shared mapping and skb metadata/length inconsistency.",
+    "For the virtio_net_hdr_to_skb finding the re-read csum_start/csum_offset are re-validated inside __virtio_net_hdr_to_skb via pskb_may_pull/skb_partial_csum_set (net/core/skbuff.c:5772-5788) against the skb's actual headlen, which bounds direct checksum OOB; the reported violation is the check-load != use-load invariant itself, matching the branch mechanism and the seed's own framing.",
+    "Both findings are compiler-sensitive: nothing forces the validation load in __packet_snd_vnet_parse and the use loads at 2830/2869 to remain distinct loads, but nothing prevents merging either; the analysis assumes C-source-level distinct memory accesses.",
+    "The seed-identical location net/xdp/xsk.c:775-781 is confirmed present and unfixed in s01 but was treated as the demonstration only and excluded from findings, so a seed-identical report is intentionally absent.",
+    "Only snapshots/s01 was searched, per assignment; facts f004 (s02) and f007 (s04) describing the same tpacket_snd site in other trees are context and were not re-verified here."
+  ]
+}

@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "intent_id": "i015",
+  "branch": "double-fetch-length-reuse",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/dpt_i2o.c",
+      "start": 1832,
+      "end": 1888,
+      "quote": "// re-acquire the original message to handle correctly the sg copy operation\n\t\tmemset(&msg, 0, MAX_MESSAGE_SIZE*4); \n\t\t// get user msg size in u32s \n\t\tif(get_user(size, &user_msg[0])){\n\t\t\trcode = -EFAULT; \n\t\t\tgoto cleanup; \n\t\t}\n\t\tsize = size>>16;\n\t\tsize *= 4;\n\t\tif (size > MAX_MESSAGE_SIZE) {\n\t\t\trcode = -EINVAL;\n\t\t\tgoto cleanup;\n\t\t}\n\t\t/* Copy in the user's I2O command */\n\t\tif (copy_from_user (msg, user_msg, size)) {\n\t\t\trcode = -EFAULT;\n\t\t\tgoto cleanup;\n\t\t}\n\t\tsg_count = (size - sg_offset*4) / sizeof(struct sg_simple_element);",
+      "confidence": "medium",
+      "reason": "Untrusted source: the I2O passthru message word user_msg[0] lives in ordinary ioctl userspace memory (adpt_i2o_passthru via /dev/i2o/ctl, gated only by CAP_SYS_ADMIN-less default permissions on the char node; the ioctl itself performs no capability check before this point). Violated invariant: the SG-element count that governs the copy-out loop is derived from the SECOND, independent fetch of the same userspace word (line 1835 get_user) plus the second copy_from_user (line 1846), while the allocation/registration of SG buffers (sg_list entries, sizes and dma addresses) was governed by the FIRST fetch (lines 1721-1733 and the validated local msg copy at 1762-1795). A racing userspace thread can grow size>>16 between the two fetches so that sg_count at line 1850 exceeds the count for which sg_list[] entries were actually allocated (sg_index). Unsafe use: the loop at 1852-1862 dereferences sg_list[j] for j < sg_count; if the second fetch's sg_count > sg_index, sg_list[j] is read past the end of the kcalloc'd (pHba->sg_tablesize) array, and its contents are used as the kernel source pointer for copy_to_user. A second consequence: the cleanup loop at 1884-1893 re-reads sg[sg_index].flag_count and sg[sg_index].addr_bus from the REFETCHED msg buffer, so the user can also swap in a mismatched (size, addr_bus) pair and make dma_free_coherent free a size/address combination that was never allocated, corrupting the coherent DMA allocator. Counterevidence checked: the refetch is re-bounded by (size > MAX_MESSAGE_SIZE) so msg itself stays in bounds, and the cleanup sg index only walks sg_index entries, so the primary damage is the sg_list[j] OOB read plus the size/address desync on free, not an unchecked kernel write; exploit impact was not run (no buildable tree, snapshot has no top-level Makefile), so impact reasoning is static only.",
+      "conclusion": "adpt_i2o_passthru re-fetches the I2O message size from userspace for its SG copy-out loop, so a racing swap can make sg_count exceed the validated allocation count and drive OOB sg_list[] reads and mismatched dma_free_coherent size/address pairs."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/dpt_i2o.c",
+      "line": 1721,
+      "status": "reported",
+      "reason": "First get_user(size, &user_msg[0]) at 1721 feeds the MAX_MESSAGE_SIZE bound and the first copy_from_user/SG registration loop; the same word is refetched at 1835 for the copy-out loop. Covered by the reported finding above.",
+      "conclusion": "Primary fetch validated at 1721-1729; the reuse of an independent second fetch at 1835-1850 is the reported violation."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/aacraid/commctrl.c",
+      "line": 78,
+      "status": "safe",
+      "reason": "ioctl_send_fib double copy_from_user is explicitly guarded by the 'Sanity check the second copy' block: osize and SenderSize from the first header copy are re-compared against the second copy's header, so a racing swap fails with -EINVAL; all later use is from the kernel-local kfib.",
+      "conclusion": "Second copy is re-validated against the first; single-kernel-copy discipline holds."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/megaraid.c",
+      "line": 2982,
+      "status": "unresolved",
+      "reason": "megadev_ioctl builds uioc via one full copy_from_user in mega_m_to_n (line 3417) and later issues copy_from_user/copy_to_user with uioc.xferlen, uxferaddr and the kernel-local pthru copy; the pthru copy itself (line 3186) is a single snapshot used consistently, but no upper bound on uioc.xferlen / pthru->dataxferlen was located in this read, and mega_n_to_m re-reads the user signature (7 bytes) and umc->xferaddr pointer again after the command, so a swap of the signature branch between mega_m_to_n and mega_n_to_m cannot be fully excluded from the lines read.",
+      "conclusion": "Follow up on megaraid.c megadev_ioctl: confirm whether uioc.xferlen and the re-read user signature/xferaddr pointer in mega_n_to_m can be swapped between the initial snapshot and the status writeback."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/wireless/wext-core.c",
+      "line": 716,
+      "status": "safe",
+      "reason": "ioctl_standard_iw_point operates on a kernel-copy iw_point taken from the single copy_from_user of struct iwreq in wext_handle_ioctl/compat_wext_handle_ioctl; the two copy_from_user calls use the kernel-local iwp->length and iwp->pointer, and the GET path re-checks user_length against the kernel value; no second fetch of the same userspace field feeds a use.",
+      "conclusion": "Both copies are driven by kernel-local iw_point fields; no check/use split across userspace fetches."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/usb/core/devio.c",
+      "line": 1428,
+      "reason": "proc_do_submiturb receives a kernel-local uurb snapshot (proc_submiturb copy_from_user at 1808 / get_urb32 at 1990); the intra-function copy_from_user(dr, uurb->buffer, 8) reads the setup packet once into a kernel local, and wLength from that local is validated against the local buffer_length before use; copy_to_user in processcompl uses kernel-recorded values.",
+      "status": "safe",
+      "conclusion": "uurb and setup packet are single kernel snapshots; validated length equals used length."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/md/dm-ioctl.c",
+      "line": 1722,
+      "status": "safe",
+      "reason": "copy_params fetches the header once, allocates from param_kernel->data_size, then performs the second copy_from_user and explicitly aborts with 'data size modified while processing parameters' if dmi->data_size != param_kernel->data_size; DM_SECURE_DATA_FLAG also triggers clear_user. Defense-in-depth check present.",
+      "conclusion": "Second copy explicitly re-validated against first copy's data_size; double-fetch is defended."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/infiniband/hw/qib/qib_user_sdma.c",
+      "line": 806,
+      "status": "safe",
+      "reason": "qib_user_sdma_queue_pkts reads the iovec array, which is an in-kernel iov_iter copy (qib_write_iter passes from->iov, not a __user pointer), so the two copy_from_user calls both operate on kernel-resident iovec data; the payload itself is copied once into the allocated header.",
+      "conclusion": "iov array is kernel-resident via iov_iter; payload length check and copy use the same kernel values."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/nvdimm/bus.c",
+      "line": 918,
+      "status": "safe",
+      "reason": "__nd_ioctl copies the ND_CMD_CALL pkg and the in/out envelope pieces into kernel stack buffers and then does one final copy_from_user(buf, p, buf_len) with buf_len computed entirely from kernel-side descriptor sizes and the kernel-side in_env/out_env; the envelope pieces are copied into locals, not re-read from userspace for sizing.",
+      "conclusion": "Sizing comes from kernel-side descriptors and local envelope copies; single final copy is bounded by buf_len."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/media/v4l2-core/v4l2-compat-ioctl32.c",
+      "line": 166,
+      "status": "safe",
+      "reason": "get_v4l2_window32 fetches clipcount once via get_user, checks clipcount > 2048, then put_user's the same local value into the 64-bit compat buffer and uses the same local to bound the copy_in_user loop of clips into an aux buffer; the aux buffer size is pre-checked with aux_space < clipcount * sizeof(*kclips).",
+      "conclusion": "clipcount fetched once into a local and used for both the bound check and the copy loop."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/char/dsp56k.c",
+      "line": 316,
+      "status": "safe",
+      "reason": "DSP56K_UPLOAD fetches len and bin once each via get_user, validates len (0 < len <= DSP56K_MAX_BINARY_LENGTH) and passes the local len to dsp56k_upload; the upload loop re-fetches only data bytes through get_user into the MMIO host interface, which is a data leak at worst to a device register, not a length reuse; no bounds check depends on a second fetch.",
+      "conclusion": "len validated and used from one local; the per-byte get_user loop is bounded by that local."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/compat.c",
+      "line": 138,
+      "status": "safe",
+      "reason": "cmsghdr_from_user_compat_to_kern re-fetches ucmlen in the second loop but re-runs CMSG_COMPAT_OK and additionally enforces that each message fits inside the first loop's kcmlen total, with a final (kcmsg - kcmsg_base) == kcmlen equality check; any shrink/grow by a racer makes the copy fail instead of overflowing.",
+      "conclusion": "Second pass fully re-validated against first-pass totals; classic defended double-fetch."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/tty/vt/keyboard.c",
+      "line": 1745,
+      "status": "safe",
+      "reason": "vt_do_diacrit KDSKBDIACR/KDSKBDIACRUC fetch kb_cnt once via get_user, reject ct >= MAX_DIACR, and then memdup_user/copy_from_user with the same local ct; the s390 twin drivers/s390/char/keyboard.c KDSKBDIACR (line ~516) likewise reads ct once and copies ct elements from userspace with the local count.",
+      "conclusion": "kb_cnt fetched once and used for both the MAX_DIACR check and the element copy count."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/tun.c",
+      "line": 2968,
+      "status": "safe",
+      "reason": "__tun_chr_ioctl copies struct ifreq once into a stack local for TUNSETIFF/TUNSETQUEUE/SOCK_IOC_TYPE commands and all TUNSETSNDBUF/TUNSETVNETHDRSZ/etc. paths fetch their scalar once via a single copy_from_user/get_user into a local that is checked and then used; no path re-reads the same userspace field after a check.",
+      "conclusion": "Single-copy/get_user discipline throughout the tun ioctl dispatch."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/tap.c",
+      "line": 976,
+      "status": "safe",
+      "reason": "tap_ioctl fetches ifr_flags / int scalars once per command with get_user into locals, validates against TAP_IFFEATURES / sizeof(struct virtio_net_hdr) / s <= 0 and stores the same local; the scanner's 'CFU+GU &ifr->ifr_flags' hits are just the two TUNSETIFF/TUNSETQUEUE get_user sites, not a copy_from_user+get_user pair on one object.",
+      "conclusion": "Each command fetches its scalar once and uses the validated local."
+    },
+    {
+      "snapshot": "s02",
+      "path": "net/core/ethtool.c",
+      "line": 894,
+      "status": "safe",
+      "reason": "ethtool_get_rxnfc/ethtool_set_features/ethtool_get_features copy the user struct once into a kernel local (info/cmd/copy_size) and derive allocations and copies from that local; the ETHTOOL_GRXFH re-copy after FLOW_RSS detection is followed by an explicit re-check that FLOW_RSS is still set; net/socket.c compat ethtool_ioctl additionally re-checks actual_rule_cnt < rule_cnt before copying rule_locs, with an explicit 'Mallory might change the rule count' comment.",
+      "conclusion": "All ethtool paths snapshot the header first and use locals; compat rule_cnt re-fetch is explicitly re-bounded."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/sg.c",
+      "line": 743,
+      "status": "safe",
+      "reason": "sg_new_write copies the whole sg_io_hdr into the kernel srp->header once; the later __copy_from_user(cmnd, hp->cmdp, hp->cmd_len) and access_ok(VERIFY_READ, hp->cmdp, hp->cmd_len) both operate on the kernel-local copy (hp = &srp->header), so no userspace field is fetched twice; sg_write similarly snapshots old_hdr and opcode before sizing.",
+      "conclusion": "cmd_len/cmdp are used from a single kernel-side header copy; validated and used values are the same copy."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/misc/genwqe/card_dev.c",
+      "line": 1047,
+      "status": "safe",
+      "reason": "genwqe_ioctl copies struct genwqe_reg_io / genwqe_mem / genwqe_ddcb_cmd once into kernel locals, validates reg_offs against cd->mmio_len from the local, and passes the local struct to ddcb_cmd_fixups; the scanner hits were separate switch cases, not repeated fetches of one field.",
+      "conclusion": "Register offsets and DDCB fields validated and used from single kernel copies."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/scsi/ch.c",
+      "line": 741,
+      "status": "safe",
+      "reason": "All ch_ioctl paths copy the request struct once into a stack local, validate ces_type/cp_type/cge_type with the local, and pass the local plus the snapshot's userspace data pointer to ch_gstatus; ch_gstatus only writes put_user bytes bounded by kernel ch->counts[type].",
+      "conclusion": "Element type and unit validated from single stack copies; writes bounded by kernel table sizes."
+    },
+    {
+      "snapshot": "s02",
+      "path": "fs/coda/psdev.c",
+      "line": 97,
+      "status": "safe",
+      "reason": "coda_psdev_write peeks the header once, then clamps nbytes (write count, a kernel syscall argument, not userspace memory) to the allocation size before the second copy; the opcode used for coda_downcall is from the first snapshot and the downcall is reached with the clamped kernel-local nbytes.",
+      "conclusion": "Second copy length is a syscall argument clamped in kernel space; opcode comes from the first snapshot."
+    }
+  ],
+  "coverage_gaps": [
+    "s02 double-fetch triage used a regex function-level scanner plus manual deep reads of the top ~19 candidates; drivers outside the scanner's 173 same-address and 499 same-source hits (e.g. media, staging, tty, misc char drivers beyond those listed) were not individually reviewed.",
+    "The ~30 remaining unreviewed CFU-X2/CFU+GU scanner hits in net/ (e.g. net/sctp/socket.c, net/packet/af_packet.c setsockopt, net/x25/af_x25.c, net/ipv6/sit.c) were classified only by the spot-checks of their subsystem siblings, not by full function reads.",
+    "Mmap-shared control areas (vhost vring, TPACKET rings, AF_XDP UMEM) were deliberately excluded per the branch definition, which targets classic copy-based double fetches; those areas are covered by sibling intents f002/f003/f007."
+  ],
+  "limitations": [
+    "s02 has no top-level Makefile/Kbuild and is read-only, so no compile, KCSAN/double-fetch sanitizer, or race reproducer could be run; the dpt_i2o.c finding is a static line-level hypothesis and its exploitability (sg_tablesize vs sg_count relationship and the ability to hit the copy-out path) was not empirically confirmed.",
+    "The dpt_i2o.c impact is bounded: the refetched size is re-bounded by MAX_MESSAGE_SIZE, so the demonstrated violation is the sg_count/sg_list[] index desync and the dma_free_coherent size/address desync read from the refetched msg buffer, not a directly unchecked kernel write; a full proof of a controlled OOB read length or allocator corruption was not completed.",
+    "The megaraid.c candidate was left unresolved because the full megadev_ioctl/mega_n_to_m interaction and the absence of an upper bound on uioc.xferlen were not traced to completion within the search budget.",
+    "Only the assigned snapshot s02 was searched; no cross-snapshot comparison was performed."
+  ]
+}

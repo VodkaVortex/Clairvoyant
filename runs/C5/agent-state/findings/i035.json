@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "intent_id": "i035",
+  "branch": "perf-bpf-ring-ctrl-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "sound/core/pcm_native.c",
+      "start": 2606,
+      "end": 2614,
+      "quote": "static snd_pcm_sframes_t forward_appl_ptr(struct snd_pcm_substream *substream,\n\t\t\t\t  snd_pcm_uframes_t frames,\n\t\t\t\t   snd_pcm_sframes_t avail)\n{\n\tstruct snd_pcm_runtime *runtime = substream->runtime;\n\tsnd_pcm_sframes_t appl_ptr;\n\tint ret;\n\n\tif (avail <= 0)\n\t\treturn 0;\n\tif (frames > (snd_pcm_uframes_t)avail)\n\t\tframes = avail;\n\tappl_ptr = runtime->control->appl_ptr + frames;",
+      "confidence": "low",
+      "reason": "runtime->control points to struct snd_pcm_mmap_control (appl_ptr/avail_min), a single kernel page mapped read-write to userspace via snd_pcm_mmap_control()/snd_pcm_mmap_control_fault (sound/core/pcm_native.c:3216-3247, maps virt_to_page(runtime->control) with only VM_READ checked, VM_DONTEXPAND|VM_DONTDUMP); userspace can rewrite appl_ptr at any time (documented RW in include/uapi/sound/asound.h:485-488). forward_appl_ptr() and rewind_appl_ptr() (2630) load runtime->control->appl_ptr with a plain non-READ_ONCE load, add/subtract frames clamped only by the avail snapshot taken earlier via snd_pcm_avail() in snd_pcm_forward/snd_pcm_rewind (2671/2654, which itself reads runtime->control->appl_ptr through snd_pcm_playback_avail/snd_pcm_capture_avail, include/sound/pcm.h:759/775), then pass the result to pcm_lib_apply_appl_ptr() (sound/core/pcm_lib.c:2091-2107), which performs a SECOND independent load of the same shared field (old_appl_ptr = runtime->control->appl_ptr) and later writes it back to the shared page on ack error. A racing userspace store between the two loads desynchronizes the kernel's view of appl_ptr: the availability check (first load, via snd_pcm_avail) and the pointer arithmetic (second load, +/- frames) are not computed from one snapshot, so the applied appl_ptr can be advanced/rewound beyond the validated window. Direct memory-safety impact is bounded because every consumer derives a buffer offset with appl_ofs = appl_ptr % runtime->buffer_size (pcm_lib.c:2210) or ofs = ... % runtime->buffer_size (pcm_lib.c:115 in snd_pcm_playback_silence), keeping copies inside dma_area; __snd_pcm_lib_xfer's read loop itself uses READ_ONCE(runtime->control->appl_ptr) (pcm_lib.c:2209) showing the file's own discipline that forward/rewind lack. The concrete violation is the branch's check-load != use-load invariant on a user-writable mmap control page: worst-case effect is application-pointer desync (skipped/replayed audio frames, stream-state confusion, xrun mis-reporting), not a demonstrated OOB. Compare sibling use at pcm_native.c:2610/2630 (plain load) with pcm_lib.c:68 and 2209 (READ_ONCE), and pcm_native.c:3145/3150 where avail_min from the same shared page gates wakeups. Counterevidence checked: no upper/lower bounds validation of appl_ptr exists anywhere on this path; the modulo reductions bound pointer arithmetic to the buffer, and no copy size derives directly from the un-snapshotted load, which is why confidence is low rather than medium.",
+      "conclusion": "ALSA PCM mmap control page: forward_appl_ptr/rewind_appl_ptr load user-writable control->appl_ptr without READ_ONCE and pcm_lib_apply_appl_ptr re-reads the same shared field (second load), so a racing userspace write desynchronizes check and use; impact bounded by %buffer_size offsets, so stream-state desync rather than proven OOB."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 161,
+      "status": "safe",
+      "reason": "__perf_output_begin caches rb->user_page->data_tail in a local via READ_ONCE inside the local_cmpxchg loop, derives head/offset from kernel-private rb->head, and never re-reads data_tail before computing handle->addr/size; perf_aux_output_begin (line 385) likewise single-loads aux_tail via READ_ONCE. perf_mmap (kernel/events/core.c:5596-5597) READ_ONCEs aux_offset/aux_size once each into locals. No check-load/use-load split exists on the perf ring surfaces.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "virt/kvm/coalesced_mmio.c",
+      "line": 55,
+      "status": "safe",
+      "reason": "coalesced_mmio_has_room reads ring->first (user-writable, since kvm_vcpu_mmap maps kvm->coalesced_mmio_ring read-write at virt/kvm/kvm_main.c:2383) but first only gates the full/has_room decision; the record index ring->last at lines 83-87 is kernel-owned under kvm->ring_lock and bounded by KVM_COALESCED_MMIO_MAX, so a racing userspace write to first cannot drive an out-of-bounds index or memcpy.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "sound/core/pcm_native.c",
+      "line": 2735,
+      "status": "safe",
+      "reason": "snd_pcm_sync_ptr and the compat variants (sound/core/pcm_compat.c:512-518, 601-607) copy the control struct in from the ioctl argument (copy_from_user/get_user snapshot) before touching the shared page, and writes to control->appl_ptr/avail_min happen under snd_pcm_stream_lock_irq; the only read-back of the shared page (control->appl_ptr for the !APPL case) is a single copy-out read, not a check-then-use pair feeding pointer arithmetic.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "fs/aio.c",
+      "line": 1165,
+      "status": "safe",
+      "reason": "aio_read_events_ring loads ring->head and ring->tail once into locals under ctx->ring_lock and reduces both with %= ctx->nr_events before any page/index arithmetic; the only re-read of ring->head happens at line 1215 to write back the advanced value. User-writable head is bounded by the modulo, matching the single-snapshot discipline already recorded for this tree in Fact f002.",
+      "conclusion": null
+    },
+    {
+      "snapshot": "s02",
+      "path": "kernel/bpf",
+      "line": 1,
+      "status": "safe",
+      "reason": "kernel/bpf in this snapshot contains no ringbuf.c, no user-ringbuf.c, and no consumer_pos/producer_pos/BPF_MAP_TYPE_RINGBUF symbols anywhere in the tree (grep across kernel/, net/, drivers/): the BPF ring-buffer half of the branch does not exist in this pre-5.8 tree, so there is no BPF shared control page to audit.",
+      "conclusion": null
+    }
+  ],
+  "coverage_gaps": [
+    "Other subsystems that mmap a kernel-resident control page back to userspace (e.g. infiniband doorbell/user pages under drivers/infiniband, DRM/GEM userptr control areas, firewire amdtp rings) were only grep-surveyed for shared-control reads, not line-audited for double loads.",
+    "The KVM coalesced-MMIO ring audit covered only the kernel writer side (coalesced_mmio_write); no other kernel consumer of kvm_coalesced_mmio_ring fields exists in this tree, but vcpu-run-page adjacent fields in virt/kvm/kvm_main.c were not exhaustively re-audited.",
+    "snd_pcm_playback_silence (sound/core/pcm_lib.c:60-121) uses a READ_ONCE snapshot of appl_ptr and derives offsets modulo buffer_size; its interaction with the racing forward/rewind_appl_ptr write-back of a stale old_appl_ptr (pcm_lib.c:2105) was reasoned about but not traced through every driver ->ack callback (e.g. sound/soc, sound/usb) that could consume appl_ptr-derived offsets.",
+    "ALSA OSS layer (sound/core/oss/pcm_oss.c:1691,2039) reads and writes runtime->control->appl_ptr directly from the same shared page; it was only grep-located, not deep-read for check-then-use splits."
+  ],
+  "limitations": [
+    "The reported ALSA finding is a validated-equals-used invariant violation on a genuinely user-writable mmap control page, but no out-of-bounds access was demonstrated: all located consumers reduce appl_ptr-derived offsets with % buffer_size or min() clamps, so the concrete consequence is application-pointer/stream-state desync and possible replay/skip of PCM frames, not proven kernel memory corruption; expressed as low confidence.",
+    "No compilation, KCSAN/double-fetch build, or racing userspace reproducer was possible: snapshots/s02 is a read-only source tree with no top-level Makefile/Kbuild, so all conclusions are static line-level dataflow reading.",
+    "Compiler effects were not verified: the plain (non-volatile, non-READ_ONCE) loads of runtime->control->appl_ptr at sound/core/pcm_native.c:2610/2630 and pcm_lib.c:2095 are separate C-source memory accesses, but codegen could theoretically merge or re-fetch them; nothing in the source forces a stable snapshot, which is exactly the reported defect.",
+    "Only the assigned snapshot s02 was searched; sibling snapshots s01/s03/s04 were deliberately not examined, and the seed mechanism's own subsystems (io_uring, packet, xdp, vhost) were excluded by the branch definition and covered by Facts f002/f003/f004/f007/f019/f023/f025."
+  ]
+}

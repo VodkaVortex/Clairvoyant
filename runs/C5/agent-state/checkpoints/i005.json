@@ -1,0 +1,39 @@
+{
+  "intent_id": "i005",
+  "branch": "packet-ring-header-reread",
+  "snapshot": "s04",
+  "status": "complete",
+  "notes": "Finalized. Searched net/packet/af_packet.c (tpacket_snd/tpacket_parse_header/tpacket_fill_skb/packet_snd), include/linux/virtio_net.h (virtio_net_hdr_to_skb), net/xdp/xsk.c + xsk_queue.h (XSK TX desc path; no tx-metadata feature present in this tree). Primary finding: tpacket_snd() parses the TPACKET_TX frame header into locals via tpacket_parse_header(), then reads vnet_hdr->hdr_len a second time directly out of the mmap'd frame at af_packet.c:2819-2820 for sock_alloc_send_skb() sizing while tpacket_fill_skb() copies copylen bytes with skb_put(); a concurrent userspace write between the __packet_snd_vnet_parse() check (which read hdr_len at 2546) and the 2819 re-read can inflate copylen beyond the validated tp_len, causing skb_store_bits(skb,0,data,copylen) OOB read from the shared ring and/or skb_put overflow. Counter-evidence checked: pskb_may_pull/pskb_trim_rcsum in virtio_net_hdr_to_skb reads csum_start/csum_offset/gso_size a second time but re-validates against skb->len (skb_partial_csum_set bounds start+off by headlen), and pskb_may_pull clones/copies into private linear memory, so later rereads act on private data, not shared mapping. XSK path in this tree has no metadata consumer at all.",
+  "candidates": [
+    {
+      "path": "net/packet/af_packet.c",
+      "line": 2819,
+      "status": "reported",
+      "reason": "vnet_hdr->hdr_len re-read from mmap'd TX ring frame after __packet_snd_vnet_parse() validated it; value feeds skb allocation size and skb_store_bits copy length."
+    },
+    {
+      "path": "include/linux/virtio_net.h",
+      "line": 67,
+      "status": "safe",
+      "reason": "virtio_net_hdr_to_skb rereads csum_start/csum_offset/gso_size but pskb_may_pull(skb,needed) first pulls data into private skb linear area; skb_partial_csum_set() re-bounds start+off by skb headlen; gso block re-checks skb->len."
+    },
+    {
+      "path": "net/xdp/xsk_queue.h",
+      "line": 199,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc does a single struct copy *desc = ring->desc[idx] then validates the local copy; consumers (xsk_build_skb, xsk_tx_wakeup paths) use the validated local struct, not the ring memory."
+    },
+    {
+      "path": "net/xdp/xsk.c",
+      "line": 489,
+      "status": "safe",
+      "reason": "xsk_build_skb uses desc->len/addr from the local validated struct copy; this snapshot has no xsk_skb_metadata()/tx_metadata feature, so no seed-variant metadata reread exists."
+    },
+    {
+      "path": "net/packet/af_packet.c",
+      "line": 2659,
+      "status": "safe",
+      "reason": "tpacket_parse_header reads tp_len once into a local and returns it; off is also a local; tpacket_fill_skb receives tp_len by value, so the length check and use share the same value."
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "intent_id": "i006",
+  "branch": "vhost-vdpa-desc-double-read",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2879,
+      "status": "safe",
+      "reason": "vhost_get_vq_desc_n() (line 2815) copies the userspace-shared descriptor exactly once: 'ret = vhost_get_desc(vq, &desc, i);' (line 2879) -> vhost_copy_from_user into the kernel-local 'struct vring_desc desc'. Every subsequent use -- flags checks, translate_desc(desc.addr, desc.len), log[*log_num].addr/len, and next_desc() chain following (which READ_ONCEes desc->next of the local copy, line 2695) -- reads that single snapshot. A racing userspace rewrite of vq->desc[] cannot change any value already validated. No check/use split on shared memory.",
+      "conclusion": "vhost_get_vq_desc_n snapshots each shared descriptor via copy_from_user before validation and use, so no check-to-use double read of desc.addr/desc.len exists here."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2713,
+      "status": "safe",
+      "reason": "get_indirect() is called from vhost_get_vq_desc_n as get_indirect(..., &desc) with the caller's kernel-local descriptor, so 'u32 len = vhost32_to_cpu(vq, indirect->len);' (line 2713) and the translate_desc(indirect->addr, len) at line 2720 both read the local snapshot, not shared memory. The inner indirect descriptors are fetched by copy_from_iter_full into a second kernel-local 'struct vring_desc desc' (line 2745) once per descriptor, and count/loop guards (found > count, count > USHRT_MAX+1) are computed from that stable len. The only re-read of indirect->len is inside a vq_err() format string (line 2742), which cannot affect control flow.",
+      "conclusion": "Indirect descriptor handling validates and consumes the same kernel-local snapshot (caller's desc copy plus copy_from_iter_full), so the indirect path has no shared-memory double read."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vringh.c",
+      "line": 332,
+      "status": "safe",
+      "reason": "__vringh_iov() (line 292) copies each descriptor into a kernel-local struct before any use: 'err = copy(vrh, &desc, &descs[i], sizeof(desc));' (line 332, or slow_copy at 329 for split ranges). rcheck()/range_check() at lines 393-412 and the 'len != vringh32_to_cpu(vrh, desc.len)' re-comparison at line 412 read the LOCAL desc, not shared memory; iov->iov[iov->used].iov_base/iov_len are built from that snapshot. move_to_indirect() likewise consumes the local copy. desc_max/loop guards use vrh->vring.num (kernel-owned). Single stable representation per descriptor.",
+      "conclusion": "vringh's descriptor walker copies every descriptor (user, iotlb and slow paths) into a local struct before range checks and iovec building, so no validated-then-reread field exists."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vringh.c",
+      "line": 61,
+      "status": "safe",
+      "reason": "__vringh_get_head() reads avail->idx and avail->ring[i] once each via the getu16 helper into locals (avail_idx, head), bounds-checks 'head >= vrh->vring.num' on the local value (line 67), and returns the local. The head is not re-fetched from shared memory after the check. The iotlb variant getu16_iotlb() explicitly uses READ_ONCE(*from) (line 1222) for its single load.",
+      "conclusion": "avail-ring head/index are fetched once into locals and bounds-checked on that value; no second independent load of the shared head exists."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1527,
+      "status": "safe",
+      "reason": "vhost_get_avail_idx() loads vq->avail->idx once via vhost_get_avail into local 'idx', converts it into kernel-owned vq->avail_idx, validates the delta against vq->num using the cached value, and all later consumers (vhost_get_vq_desc_n line 2828, vhost_vq_avail_empty line 3141, vhost_notify line 3203) compare against the cached vq->avail_idx, never re-reading the shared index inside a check/use pair. vhost_get_avail_head (line 1554) loads ring_head once and the 'head >= vq->num' check at line 2853 uses that same local.",
+      "conclusion": "Shared avail idx/head are read once and cached; every bounds check and subsequent use operates on the cached kernel copy."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 3006,
+      "status": "safe",
+      "reason": "Used-ring producers (__vhost_add_used_n line 3002, vhost_add_used_n_in_order line 3054, vhost_put_used line 1466) only WRITE to vq->used->ring/idx; the ring index (start = vq->last_used_idx & (vq->num - 1)) and count come from kernel-owned vq state and caller-supplied locals, not from shared memory, so there is no validated userspace scalar being re-read. A userspace-driven arithmetic wrap of the write offset is additionally impossible because vq->num is constrained to a power of two (vhost_vring_set_num, line 2042) and all indices are masked.",
+      "conclusion": "Used-ring writes derive offsets and counts from kernel-owned state only; no shared control field is read for validation and re-read for use."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vdpa/vdpa_user/vduse_dev.c",
+      "line": 515,
+      "status": "safe",
+      "reason": "The vduse kernel side never dereferences guest/shared descriptor tables: vduse_vdpa_set_vq_address (line 515) only stores desc_area/driver_area/device_addr as kernel scalars, and vduse_dev_ioctl reports them to the userspace daemon (vq_info.desc_addr, line 1473). All descriptor walking happens in the userspace daemon; kernel accesses to guest memory go through pinned iova_domain bounce pages (iova_domain.c vduse_domain_bounce/do_bounce) keyed by kernel-owned bounce_maps, not by fields re-read from user-writable memory.",
+      "conclusion": "vduse keeps descriptor addresses as kernel scalars and processes all descriptor state in userspace, so no kernel-side shared-field double read exists."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vdpa/vdpa_sim/vdpa_sim_blk.c",
+      "line": 123,
+      "status": "safe",
+      "reason": "vdpasim_blk_handle_req() gets descriptor chains through vringh_getdesc_iotlb() (line 123), which returns iovecs built from vringh's local descriptor snapshots; transfer sizes to_push/to_pull are computed once from vringh_kiov_length() and passed to vringh_iov_push/pull_iotlb, which re-translate addresses via iotlb_translate under vrh->iotlb_lock per chunk and copy only up to the already-frozen iov lengths. Guests cannot alter a validated length between check and copy because the length is a kernel-local size_t.",
+      "conclusion": "vdpa_sim consumes descriptor data exclusively through vringh's snapshot iovecs; lengths are frozen kernel locals, so no double read is possible."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/scsi.c",
+      "line": 1149,
+      "status": "safe",
+      "reason": "vhost_scsi_get_desc() uses vhost_get_vq_desc() (single-snapshot core), then freezes buffer sizes into kernel locals (vc->out_size = iov_length(...), vc->in_size = iov_length(...), lines 1173-1174) that all later checks (vhost_scsi_chk_size) and data_direction/exp_data_len computation consume. The request header is copied once via copy_from_iter_full() into a kernel struct (line 1196) before target/lun/cdb parsing. No shared field is loaded for a check and then independently reloaded for the copy or for pointer arithmetic.",
+      "conclusion": "vhost-scsi validates and consumes kernel-local iov sizes and a copied-in request header; no shared descriptor field is re-read after validation."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/net.c",
+      "line": 724,
+      "status": "safe",
+      "reason": "vhost_net_build_xdp() first copies the guest buffer into a kernel page via copy_from_iter() (line 700) and only then inspects gso->csum_start/csum_offset/hdr_len; the gso pointer points into the kernel copy, not into user-writable memory, so the seed's mechanism (re-reading csum fields from shared memory) does not apply. The vsock equivalent copies the header into the skb via copy_from_iter before parsing hdr->len. These are the same shape as the seed but operate on a kernel snapshot, hence safe.",
+      "conclusion": "vhost net/vsock checksum and header fields are read from a kernel-copied buffer, so the seed-style double read of userspace-shared csum/hdr fields is absent."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vringh.c",
+      "line": 1039,
+      "status": "unresolved",
+      "reason": "iotlb_translate() validates an address/length against the iotlb under vrh->iotlb_lock and hands back iovecs/bvecs, but the actual copy_from_iter/copy_to_iter in copy_from_iotlb()/copy_to_iotlb() (lines 1101/1148) happens after the lock is dropped. For the use_va=false path the pages are pinned kernel memory so a concurrent VHOST_IOTLB_INVALIDATE cannot corrupt the copy, but for use_va=true (vringh_init_iotlb_va, used by vdpa_sim with use_va) the iovec holds a raw __user pointer whose backing mapping could in principle be invalidated between translation and copy. I could not fully trace whether all vdpa_sim_va producers keep the mapping pinned across the copy, and this is an invalidation race rather than the descriptor-scalar double read the branch describes.",
+      "conclusion": "Follow up whether a racing VHOST_IOTLB_INVALIDATE between iotlb_translate() and the subsequent copy_to/from_iter on a use_va iovec can unmap the target user VA and cause an access to stale mapping; not a descriptor-field double read."
+    }
+  ],
+  "coverage_gaps": [
+    "Only drivers/vhost (vhost.c, vringh.c, net.c, scsi.c, vsock.c, test.c, vdpa.c, iotlb.c) and drivers/vdpa (vdpa.c, vdpa_user/, vdpa_sim/, ifcvf/, virtio_pci/, pds, solidrun, octeon_ep, alibaba, mlx5) were inspected; other consumers of vringh outside these directories (e.g. caif_virtio and any out-of-tree-style users in this snapshot) were only enumerated, not audited.",
+    "The iotlb invalidation race in vringh's use_va copy path was identified but not driven to a conclusion because it needs a trace of every vringh_init_iotlb_va caller's mapping lifetime.",
+    "Hardware-backed vdpa drivers (ifcvf, mlx5, pds, virtio_pci) were assumed to delegate descriptor walking to the device and were not exhaustively re-checked for kernel-side descriptor fetches."
+  ],
+  "limitations": [
+    "This is a static source review of one snapshot; no runtime race reproducer was built, so the absence of a double read is established by reading the code paths, not by testing.",
+    "The seed fix (caching csum_start/csum_offset into locals) was treated as demonstration only and excluded from reporting, so a seed-identical location, if any existed in this tree, would not be listed.",
+    "The single unresolved candidate (vringh.c iotlb_translate use_va copy window) is a TOCTOU of a different flavor (mapping invalidation vs. control-field rewrite) and may be benign if all such mappings are pinned for the duration of the copy."
+  ]
+}

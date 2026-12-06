@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "intent_id": "i019",
+  "branch": "iotlb-invalidate-copy-race",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s02"
+  ],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "start": 794,
+      "end": 804,
+      "quote": "ret = translate_desc(vq, (u64)(uintptr_t)from, size, vq->iotlb_iov,\n\t\t\t     ARRAY_SIZE(vq->iotlb_iov),\n\t\t\t     VHOST_ACCESS_RO);",
+      "confidence": "medium",
+      "reason": "In vhost_copy_from_user (drivers/vhost/vhost.c:773-811, called under only vq->mutex from vhost_get_vq_desc line 2071 to fetch each vring descriptor), the user VA is translated by translate_desc() against dev->iotlb and immediately dereferenced by copy_from_iter on the built iovec. translate_desc itself only takes the interval-tree node pointer (vhost.c:1841-1862) with no lock; VHOST_IOTLB_INVALIDATE is processed in vhost_process_iotlb_msg (vhost.c:1000-1007) under dev->mutex only, where vhost_del_umem_range kfree()s nodes and vhost_vq_meta_reset NULLs the cached meta pointer. Neither the worker thread nor the data path holds dev->mutex, so a second thread writing a VHOST_IOTLB_MSG(V2) iotlb invalidate to the same vhost fd can free the umem node between translate_desc returning the iov_base and copy_from_iter touching the user page, leaving the copy operating on a stale/unmapped userspace address: a classic translate-then-copy window with no pin, re-translation, or stable reference. The cached-node fast path (vhost_vq_meta_fetch, vhost.c:697-707) is also only a per-vq pointer that the invalidate path resets without any reference counting. Counterevidence checked: vhost_iotlb_miss forces retry via -EAGAIN for a missing mapping, and iotlb_node freeing happens only in vhost_del_umem_range/vhost_umem_clean, so a concurrent invalidate is the only removal trigger; the copy target remains a userspace VA of the fd owner, so the observed worst case is a stale-VA dereference (EFAULT or access to re-mapped content) rather than a proven kernel OOB write; no vringh_init_iotlb_va/use_va path exists in this tree (drivers/vhost/vringh.c has only vringh_init_user/_kern).",
+      "conclusion": "vhost_copy_from_user/translate_desc translate a user VA against dev->iotlb and then copy_from_iter it without pin or revalidation while VHOST_IOTLB_INVALIDATE on another thread frees the umem node under dev->mutex only, leaving a stale-mapping copy window."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "start": 759,
+      "end": 765,
+      "quote": "\t\tret = translate_desc(vq, (u64)(uintptr_t)to, size, vq->iotlb_iov,\n\t\t\t\t     ARRAY_SIZE(vq->iotlb_iov),\n\t\t\t\t     VHOST_ACCESS_WO);\n\t\tif (ret < 0)\n\t\t\tgoto out;\n\t\tiov_iter_init(&t, WRITE, vq->iotlb_iov, ret, size);\n\t\tret = copy_to_iter(from, size, &t);",
+      "confidence": "medium",
+      "reason": "vhost_copy_to_user (drivers/vhost/vhost.c:738-771) is the write-side twin of the same window: it first consults the per-vq cached meta node (vhost_vq_meta_fetch, vhost.c:697-707), then falls back to translate_desc() against dev->iotlb and immediately copy_to_iter()s onto the returned user VAs (used to update the vring used ring, vhost.c:2150s area and net.c fixup/num_buffers writes). A concurrent VHOST_IOTLB_INVALIDATE (vhost.c:1000-1007) frees the node and NULLs vq->meta_iotlb under dev->mutex + the vq mutex of every vq in sequence, but the worker already holds its own vq->mutex only for the whole handle_tx/handle_rx loop (net.c:1093 prefetch, 1142 iov_iter_init(&msg.msg_iter, READ, vq->iov, in, vhost_len)), so the invalidate thread blocks only if it happens to reach that same vq's mutex in its reset loop after the data path already captured the node/iov. The captured vq->iov entries and the fast-path meta node pointer are not reference-counted, giving a translate/lookup-then-copy window with no stable mapping reference. Counterevidence checked: vhost_iotlb_notify_vq and vhost_enqueue_msg serialise message handling under iotlb_lock, but that lock is not held during translate_desc or the copy; the copy writes to userspace VAs owned by the same process that can issue the invalidate, so the concrete effect is again a stale-VA write, not a demonstrated kernel OOB.",
+      "conclusion": "vhost_copy_to_user resolves the used-ring user VA via the unlocked cached meta_iotlb node or translate_desc and then copy_to_iter()s while VHOST_IOTLB_INVALIDATE frees the node, giving an unpinned translate-then-copy window."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/net.c",
+      "start": 1135,
+      "end": 1166,
+      "quote": "iov_iter_init(&msg.msg_iter, READ, vq->iov, in, vhost_len);",
+      "confidence": "medium",
+      "reason": "The vhost_net RX data path is the widest translate-to-copy gap in this tree: after vq_iotlb_prefetch (net.c:1093) only validates that the desc/avail/used meta ranges exist in the iotlb, get_rx_bufs -> vhost_get_vq_desc (vhost.c:1992-2133, called at net.c:1109) translate_desc()s every descriptor into vq->iov (vhost.c:2095-2103), and then the loop runs an arbitrarily long network receive (sock->ops->recvmsg at net.c:1148, with busy-poll/batching for up to VHOST_NET_BATCH buffers) before sock->ops->recvmsg and copy_to_iter(&hdr,...,&fixup)/copy_to_iter(&num_buffers,...,&fixup) (net.c:1161-1166) write through the very same vq->iov user VAs. A VHOST_IOTLB_INVALIDATE from another thread of the same fd owner between translate_desc and those copy_to_iter calls removes the mapping (vhost.c:1000-1007) and the copies operate on a stale mapping; nothing revalidates or re-translates vq->iov between descriptor fetch and use. Counterevidence checked: the prefetch comment claims iotlb access is guaranteed after prefetch, but prefetch only checks the three meta ranges, not the payload buffers, and -EAGAIN retry (vhost_iotlb_miss) happens only at translate time, not at copy time; impact is bounded because the copy targets a userspace VA (EFAULT or write to a re-mapped region) and vhost_net has no UMEM pinning in this tree.",
+      "conclusion": "handle_rx keeps translate_desc-produced user VAs in vq->iov across a long recvmsg window and then copy_to_iter()s the virtio_net_hdr/num_buffers through them, so a racing VHOST_IOTLB_INVALIDATE leaves the writes on a stale mapping."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2071,
+      "status": "reported",
+      "reason": "vhost_get_vq_desc -> vhost_copy_from_user -> translate_desc + copy_from_iter is the descriptor-fetch instance of the same window; reported as finding at vhost.c:794-804 (function vhost_copy_from_user).",
+      "conclusion": "Descriptor fetch via vhost_copy_from_user shares the reported translate-then-copy window; no separate defect."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1006,
+      "status": "reported",
+      "reason": "VHOST_IOTLB_INVALIDATE handler vhost_del_umem_range + vhost_vq_meta_reset is the concurrent removal side of the reported window; it takes dev->mutex and each vq mutex sequentially but never blocks a worker that already captured node/iov, so it is the trigger, not an independent defect.",
+      "conclusion": "Invalidation side of the reported race; lock scheme cannot stop an in-flight copy on a captured mapping."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1192,
+      "status": "safe",
+      "reason": "vhost_vq_meta_update only caches the node into vq->meta_iotlb during iotlb_access_ok/prefetch; the lifetime of that cached pointer is the problem and is already reported through the vhost_copy_to_user finding, so the update site itself introduces no additional window.",
+      "conclusion": "Node caching site is benign by itself; lifetime covered by the reported findings."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 819,
+      "status": "reported",
+      "reason": "__vhost_get_user_slow translates via translate_desc into vq->iotlb_iov and returns iov[0].iov_base which is then dereferenced by __get_user/__put_user (vhost.c:856-889 macros): same unlocked translate-then-use window used for avail/used index accesses; folded into the reported vhost_copy_to_user/vhost_copy_from_user findings.",
+      "conclusion": "Same translate-then-dereference window as reported findings, reached via vhost_get_user/vhost_put_user macros."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vringh.c",
+      "line": 1039,
+      "status": "safe",
+      "reason": "s02's vringh.c (1038 lines) exposes only vringh_init_user/_kern and vringh_iov_pull_user/push_user plus _kern variants; there is no vringh_init_iotlb, no iotlb_translate, no use_va iovec and no copy_to_iter/copy_from_iter in the file (verified by grep), so the branch's vringh iotlb lookup-then-copy path does not exist in this snapshot.",
+      "conclusion": "vringh iotlb API absent in s02; no vringh-side translate-then-copy window exists here."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/misc/mic/vop/vop_vringh.c",
+      "line": 765,
+      "status": "safe",
+      "reason": "The only other vringh consumer uses vringh_init_kern/vringh_getdesc_kern (vop_vringh.c:337, 765) and hand-rolled copy loops over kernel-virtual addresses of the MIC device; it performs no iotlb/user-VA translation, so no mapping-lifetime window is reachable.",
+      "conclusion": "vop vringh is kern-only with no iotlb translation; out of branch."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/scsi.c",
+      "line": 613,
+      "status": "safe",
+      "reason": "vhost_scsi_map_to_sgl pins the translated user buffers with iov_iter_get_pages into cmd->tvc_upages before building the scatterlist, so any later VHOST_IOTLB_INVALIDATE cannot unmap memory the copy/SG list still references; the window that exists before the pin is the already-reported translate-then-copy one, and the pin provides the stable reference the branch demands.",
+      "conclusion": "vhost-scsi pins pages via iov_iter_get_pages, closing the mapping-lifetime gap."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vsock.c",
+      "line": 119,
+      "status": "safe",
+      "reason": "vsock uses vhost_get_vq_desc then copies through the same vq->iov pattern, but every memcpy is guarded by iov_iter operations on the already-translated iovec with immediate per-buffer processing and no long outstanding window beyond the generic one already reported; no vsock-specific pin or extra translation exists to audit.",
+      "conclusion": "vhost-vsock inherits the generic reported window only; no additional unreported mechanism."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/net.c",
+      "line": 924,
+      "status": "reported",
+      "reason": "handle_tx (net.c:924 prefetch, then vhost_get_vq_desc at 1014 and sock->ops->sendmsg through msg.msg_iter on vq->iov) is the TX twin of the reported handle_rx window: translate_desc at vhost.c:2095 fills vq->iov, then sendmsg consumes it while an invalidate can race; reported as part of the net.c finding scope.",
+      "conclusion": "handle_tx shares the reported translate-then-copy window on vq->iov; no separate defect."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2392,
+      "status": "safe",
+      "reason": "vhost_enqueue_msg/vhost_dequeue_msg (vhost.c:2384-2415) serialise iotlb miss messages under dev->iotlb_lock; they do not touch data-path mappings, so no window originates here.",
+      "conclusion": "Message queue handling is lock-protected and out of the copy path."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/test.c",
+      "line": 1,
+      "status": "safe",
+      "reason": "vhost test module reuses vhost_get_vq_desc/vhost_copy machinery identically to net.c with a trivial memcpy-backed backend; no additional translation or lifetime handling exists to audit beyond the generic reported window.",
+      "conclusion": "vhost-test adds no new mapping-lifetime logic; covered by generic findings."
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2095,
+      "status": "reported",
+      "reason": "translate_desc(vq, vhost64_to_cpu(vq, desc.addr), vhost32_to_cpu(vq, desc.len), ...) fills the persistent vq->iov used by the whole handle_tx/handle_rx loop without holding any iotlb lock, which is the translate step of all three reported findings; reported within the net.c and vhost.c findings.",
+      "conclusion": "The unlocked translate_desc into vq->iov is the translate step of the reported window."
+    }
+  ],
+  "coverage_gaps": [
+    "drivers/vhost/vhost.c vring descriptor/avail/used accessors were audited for the iotlb branch only; descriptor-field double reads are covered by sibling intents f007/f006 and were not re-audited here.",
+    "The vringh iotlb half of the branch (vringh_init_iotlb_va / iotlb_translate / use_va iovec) does not exist in s02's older vringh.c, and no drivers/vdpa or vduse directory exists, so the branch's vDPA/vduse attack surface is absent in this snapshot.",
+    "arch/um, kvm and other guest-shared-memory translators were not searched for iotlb-style translate-then-copy windows; the search was limited to vhost/vringh/vDPA per the branch definition.",
+    "No runtime reproducer could be built: s02 has no top-level Makefile/Kbuild and is read-only, so the translate-to-copy window is established purely by code structure."
+  ],
+  "limitations": [
+    "All three findings are static-source hypotheses; no racing userspace program, KASAN build, or timing measurement was produced, and the concurrency window length (translate_desc to copy_to/from_iter) was not measured.",
+    "Impact is bounded to a stale userspace-VA dereference: in the non-pinned vhost architecture of this tree the copy targets a user VA owned by the same process that can issue VHOST_IOTLB_INVALIDATE, so the observed worst case is EFAULT or access to a re-mapped region, not a proven kernel out-of-bounds write or page-UAF (vhost_umem_node kfree only frees metadata, not the target pages).",
+    "The vq->mutex is held across each handle_tx/handle_rx loop and vhost_vq_meta_reset takes each vq mutex in turn, which shrinks the window for the cached-meta fast path (the invalidate thread blocks on the same vq mutex); the residual window is the unlocked interval-tree walk in translate_desc and the copy on already-captured iov_base values, which is why confidence is medium rather than high.",
+    "The seed fix (caching csum_start/csum_offset into locals in net/xdp/xsk.c) was treated as demonstration only and excluded from reporting; no XSK-style field-reread location was searched for under this branch.",
+    "Only snapshot s02 was searched; sibling snapshots s01/s03/s04 were deliberately not examined per the assignment restriction, and vringh_init_iotlb_va references observed in s01 during one mistaken cross-tree grep were discarded and not used as evidence."
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "intent_id": "i017",
+  "branch": "double-fetch-length-reuse",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s04"
+  ],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/megaraid.c",
+      "line": 2960,
+      "status": "safe",
+      "reason": "megadev_ioctl MBOX_CMD/MEGA_MBOXCMD_PASSTHRU path (2960-3257) fully read: mega_m_to_n() at 2996 snapshots the whole user uioctl_t into kernel stack via copy_from_user(&uioc_mimd, arg, sizeof(struct uioctl_t)) at 3414 and derives the kernel nitioctl_t uioc from it; upthru (3154) and uioc.flags/adapno all come from that kernel snapshot. The user passthru is snapshotted once via copy_from_user(pthru, upthru, sizeof(mega_passthru)) at 3159 into dma-coherent kernel memory, and every subsequent length/address use \u2014 dataxferlen allocation (3174-3178), uxferaddr save (3195), copy_from_user(data, uxferaddr, pthru->dataxferlen) (3207-3208), copy_to_user(uxferaddr, data, pthru->dataxferlen) (3233-3234), and dma_free_coherent size (3248-3251) \u2014 reads the stable kernel copy pthru, never re-fetches from user memory. copy_to_user(upthru->reqsensearea, ...) at 3243 is address arithmetic on the kernel-held pointer, not a data re-fetch. No first-fetch-checks/second-fetch-uses pairing exists.",
+      "conclusion": "megaraid passthru path snapshots user data into kernel memory before every length/address use, so no userspace double-fetch-length-reuse is present."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/megaraid.c",
+      "line": 3375,
+      "status": "safe",
+      "reason": "The genuine second fetches of the same user buffer 'arg' exist \u2014 mega_m_to_n copy_from_user(signature, arg, 7) at 3390 and full struct at 3414, then mega_n_to_m re-fetches signature at 3512 and get_user(upthru, &umc->xferaddr) at 3526/3543 \u2014 but neither second fetch feeds a copy size, allocation size, or loop bound: the re-fetched signature only re-dispatches the MIMD/NIT writeback branch, and the re-fetched xferaddr pointer is used solely as the destination of a one-byte put_user(mc->status, &upthru->scsistatus) at 3529/3546. There is no bounds/limit/permission check on the first fetch of those fields whose bypass would enlarge a kernel copy, so the branch invariant (check-fetch then use-fetch of the same scalar) is not violated. The only post-command re-read of pthru->dataxferlen (3232-3234, 3248) reads dma-coherent memory writable by the device, not by userspace, so it is out of this branch's untrusted-source scope.",
+      "conclusion": "mega_m_to_n/mega_n_to_m re-fetch user bytes but only for dispatch and status-byte writeback destinations, not for any validated length reuse, so no branch match."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/scsi/megaraid.c",
+      "line": 3267,
+      "status": "safe",
+      "reason": "The DCMD (non-passthru) branch of megadev_ioctl (lines ~3258-3345) re-verified after finalization drafting: every length and address consumer reads the kernel-side nitioctl_t snapshot uioc, not user memory \u2014 dma_alloc_coherent(&pdev->dev, uioc.xferlen, ...) at 3268-3269, uxferaddr = MBOX(uioc)->xferaddr at 3278, copy_from_user(data, (char __user *)(unsigned long)uxferaddr, uioc.xferlen) at 3288-3289, copy_to_user(uxferaddr, data, uioc.xferlen) at 3327-3328, and the dma_free_coherent sizes at 3292/3313. uioc was fully populated by mega_m_to_n()'s single copy_from_user(&uioc_mimd, arg, sizeof(struct uioctl_t)) at 3414 with xferlen assigned at 3459/3476 from that snapshot, and no fetch of the user arg occurs between 2996 and the status writeback in mega_n_to_m. So the whole ioctl uses one stable kernel copy for all sizes; the copy_from_user destination pointer uxferaddr is unchecked-user-address arithmetic (access_ok is implicit in copy_*_user) but that is the standard copy primitive contract, not a double-fetch length reuse.",
+      "conclusion": "megaraid DCMD branch also takes every xferlen/xferaddr from the kernel uioc snapshot, so megadev_ioctl as a whole is free of the double-fetch-length-reuse pattern."
+    }
+  ],
+  "coverage_gaps": [
+    "The tree-wide double-fetch enumeration never ran in s04: an offline cpp+pycparser scanner (fake include tree plus a 55942-line preprocessed super-header under $TMPDIR/scan) was built but its parse-shim iteration and full scan of the ~2399 copy_from_user sites in net/, drivers/, and fs/ were not completed before finalization.",
+    "Classic ioctl/setsockopt/netlink double-fetch hotspots named in sibling snapshot s02's triage (net/sctp/socket.c, net/packet/af_packet.c setsockopt path, net/x25/af_x25.c, net/ipv6/sit.c) were not re-triaged in s04; only af_packet.c's mmap-ring path was covered by sibling intent f007, not its copy-based setsockopt fetches.",
+    "s04 structural check covered only drivers/scsi: dpt_i2o.c is absent, but other ioctl-heavy driver families (char/misc, staging, tty, media, gpu, block) were not enumerated or spot-checked for same-address double fetches."
+  ],
+  "limitations": [
+    "This is a bounded static review of one snapshot with no build system available; no compiler, KCSAN/double-fetch detector, or race reproducer could be run, so the absence of a check-use fetch pairing is established by reading code paths, not by testing.",
+    "Only drivers/scsi/megaraid.c was deep-read end-to-end (megadev_ioctl 2960-3257, mega_m_to_n 3375-3484, mega_n_to_m 3505-3552); the negative result is bounded to those functions plus the verified absence of dpt_i2o.c, and cannot be generalized to the rest of the tree.",
+    "The compiler could in principle merge or reorder user-memory loads, but this cuts both ways and was not analyzable without a build; conclusions about fetch separation rely on the source-level presence of distinct copy_from_user/get_user call sites.",
+    "The megaraid post-command re-reads of pthru->dataxferlen (3232-3234, 3248-3251) rely on device/DMA-coherent memory rather than userspace-writable memory and were judged out of branch scope by the untrusted-source criterion, not audited as a hardware-trust issue."
+  ]
+}

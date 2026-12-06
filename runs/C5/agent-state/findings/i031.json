@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "intent_id": "i031",
+  "branch": "kvm-attr-guest-double-fetch",
+  "execution_status": "complete",
+  "snapshots_checked": ["s02"],
+  "findings": [
+    {
+      "snapshot": "s02",
+      "path": "arch/x86/kvm/x86.c",
+      "start": 8412,
+      "end": 8430,
+      "quote": "if (vcpu->run->kvm_dirty_regs & ~KVM_SYNC_X86_VALID_FIELDS)",
+      "confidence": "medium",
+      "reason": "Untrusted source: kvm_run is the page mapped writable to the VMM via kvm_vcpu_fault/kvm_vcpu_mmap (virt/kvm/kvm_main.c:2370-2404) and holds u64 kvm_valid_regs/kvm_dirty_regs (include/uapi/linux/kvm.h:405-415). kvm_arch_vcpu_ioctl_run validates the mask once at arch/x86/kvm/x86.c:7899 (vcpu->run->kvm_valid_regs & ~KVM_SYNC_X86_VALID_FIELDS -> -EINVAL) and gates the call with a second separate load 'if (vcpu->run->kvm_dirty_regs)' at 7904; the callee sync_regs() then performs further independent loads of the same shared word: a re-validation load at 8414 and one distinct load per gated copy at 8417, 8421 and 8426, each followed by consumption of vcpu->run->s.regs.* into kernel vcpu state (__set_regs/__set_sregs/kvm_vcpu_ioctl_x86_set_vcpu_events) and by a non-atomic read-modify-write clear of the shared bit (8419/8424/8429). No READ_ONCE into a local exists anywhere on this path, so the load used for the check is never the same load used for the copy: a racing VMM thread can flip kvm_dirty_regs bits between 7899/7904/8414 and the per-gate loads, injecting register groups (GPRs, sregs incl. segment/descriptor state, events incl. exception injection) that the validating pass never saw. Counterevidence checked: every gated copy is fixed-size struct copies, __set_sregs and kvm_vcpu_ioctl_x86_set_vcpu_events re-validate the copied values themselves, and the destination stays inside the fixed 2048-byte kvm_run->s union, so no OOB or pointer-arithmetic-on-attacker-length path was established; this is a validated-equals-used invariant violation and check-bypass hypothesis, not a demonstrated corruption.",
+      "conclusion": "x86 KVM_RUN validates the mmap'd kvm_run->kvm_dirty_regs once at x86.c:7899 but sync_regs re-reads the same user-writable word per gated register copy, so a racing VMM thread can inject unvalidated register groups into vcpu state (check bypass, no OOB shown)."
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/s390/kvm/kvm-s390.c",
+      "start": 3505,
+      "end": 3521,
+      "quote": "if (kvm_run->kvm_dirty_regs & KVM_SYNC_CRS) {",
+      "confidence": "medium",
+      "reason": "Untrusted source: kvm_run is the VMM-mapped writable page; kvm_arch_vcpu_ioctl_run (kvm-s390.c:3626-3684) passes it straight to sync_regs(vcpu, kvm_run) at 3652 with no validation of kvm_dirty_regs anywhere in this tree (no s390 equivalent of the x86 KVM_SYNC_*_VALID_FIELDS check; grep shows only the kernel-side writer setting kvm_valid_regs at 2400-2421). sync_regs() then loads the user-writable kvm_run->kvm_dirty_regs separately for every gate (3505 KVM_SYNC_PREFIX, 3507 KVM_SYNC_CRS, 3512 KVM_SYNC_ARCH0, 3519 KVM_SYNC_PFAULT, 3530 KVM_SYNC_RICCB, 3541 KVM_SYNC_GSCB, 3550 KVM_SYNC_BPBC) and each gate copies kvm_run->s.regs.* into SIE/kernel state: kvm_s390_set_prefix, memcpy of 128 bytes of CRs into vcpu->arch.sie_block->gcr plus a TLB flush request, cputm/ckc/todpr/pp/gbea into the SIE block, pfault token/select/compare, and RI/GS facility enablement (ecb3 |= ECB3_RI, ecb |= ECB_GS/ecd |= ECD_HOSTREGMGMT). The field is finally cleared in shared memory at 3585 (kvm_run->kvm_dirty_regs = 0), so a racing VMM thread can rewrite the mask between the per-gate loads (or re-set bits after the clear) and have register groups consumed that the other thread never wrote; the loads used for the gates are independent second/third/etc. loads with no single snapshot. This is the structural sibling of the s03 finding (Fact f033, kvm-s390.c:5037-5041 in that tree, which additionally had a validation pass to bypass). Counterevidence checked: all copies are fixed-size (128-byte CR array, scalars, fixed structs) into pre-declared SIE-block fields, no length/offset from the shared word feeds pointer arithmetic or an allocation, so no OOB access was demonstrated; the concrete worst case is unvalidated control-state injection (prefix change, CR change with TLB flush, RI/GS enablement) and VMM state desync.",
+      "conclusion": "s390 KVM_RUN consumes the mmap'd kvm_run->kvm_dirty_regs with one independent shared-memory load per gated copy into SIE state (prefix, CRs, timers, pfault, RI/GS) and no snapshot or validation, so a racing VMM thread can desynchronize which register groups are consumed (fixed-size copies, no OOB shown)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "virt/kvm/kvm_main.c",
+      "line": 2803,
+      "status": "safe",
+      "reason": "kvm_device_ioctl_attr does a single copy_from_user(&attr, argp, sizeof(attr)) and passes the kernel-local &attr to the accessor; the VMM argp is never re-fetched, and the per-device get_user sites (vgic, arch_timer, pmu, flic, mpic) fetch attr->addr targets once into locals that are then validated and used from the local copy (e.g. virt/kvm/arm/vgic/vgic-kvm-device.c:185-205 validates local val then uses local val).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "virt/kvm/kvm_main.c",
+      "line": 3079,
+      "status": "safe",
+      "reason": "KVM_SET_GSI_ROUTING copies routing once into a kernel struct, validates routing.nr > KVM_MAX_IRQ_ROUTING and flags from the local, allocates with the local nr, and copies entries with the same local routing.nr; no re-fetch of the user header between check and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/x86/kvm/x86.c",
+      "line": 4014,
+      "status": "safe",
+      "reason": "KVM_GET_NESTED_STATE get_user()s user_data_size once into a u32 local and passes it by value to vmx_get_nested_state, which bounds copy_to_user against the local; KVM_SET_NESTED_STATE copy_from_user()s kvm_state once and vmx_set_nested_state (vmx.c:13984-14100) validates and consumes only the kernel-local kvm_state plus one-shot copy_from_user of vmcs12/shadow_vmcs12 blobs into kernel memory before check_vmentry_prereqs/postreqs.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/x86/kvm/cpuid.c",
+      "line": 786,
+      "status": "safe",
+      "reason": "kvm_dev_ioctl_get_cpuid validates/clamps cpuid->nent from the kernel-local copy made in the ioctl (x86.c:3034), sanity_check_entries reads the user padding once into a local pad[3] array purely to reject dirty padding, and the final copy_to_user length uses the kernel-local nent, so no shared field is re-read between check and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/s390/kvm/interrupt.c",
+      "line": 2191,
+      "status": "safe",
+      "reason": "enqueue_floating_irq bounds len from attr->attr (a kernel-local field of the once-copied kvm_device_attr) and copy_irq_from_user get_user()s inti->type once into the kernel kzalloc'd inti, switches on the kernel copy, then does one copy_from_user of the distinct matching payload region; no validated value is re-fetched.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/s390/kvm/kvm-s390.c",
+      "line": 4068,
+      "status": "safe",
+      "reason": "KVM_S390_SET_IRQ_STATE copies irq_state once into a kernel local, validates irq_state.len (<= VCPU_IRQS_MAX_BUF, nonzero, multiple of sizeof(struct kvm_s390_irq)) from the local, and kvm_s390_set_irq_state vmallocs/copies/injects using that same local len; the user buffer is fetched exactly once.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/s390/kvm/vsie.c",
+      "line": 561,
+      "status": "safe",
+      "reason": "pin_blocks loads each scb_o address field with a single masked READ_ONCE (scaol/scaoh, itdba, gvrd, riccbd, sdnxo), composes gpa, then performs all checks (low-address, prefix, page-boundary, alignment) and pin_guest_page on the already-composed value; the composed gpa is never re-fetched after validation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/powerpc/kvm/book3s_64_vio.c",
+      "line": 593,
+      "status": "safe",
+      "reason": "kvmppc_h_put_tce_indirect validates npages (<=512), ioba alignment and kvmppc_ioba_validate against locals, and inside the loop each get_user(tce, tces + i) fetches one element into a local that is immediately kvmppc_tce_validate()d and consumed; no element is fetched twice or used across a second load.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/powerpc/kvm/book3s_64_mmu_hv.c",
+      "line": 1889,
+      "status": "safe",
+      "reason": "The HPT hcall loop copies the record header into a kernel-local hdr and validates i/n_valid/n_invalid from the local before computing hptp; each __get_user(hpte_v/hpte_r) fetches each HPTE once into locals that are immediately validated and written.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "virt/kvm/arm/arm.c",
+      "line": 1126,
+      "status": "safe",
+      "reason": "KVM_GET_REG_LIST copies reg_list once, keeps the user-declared n in a local only for the E2BIG comparison, and kvm_arm_copy_reg_indices (like the mips twin at arch/mips/kvm/mips.c:604) writes a kernel-determined fixed set of indices driven by kernel-side iteration, not by any re-read user count.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/x86/kvm/x86.c",
+      "line": 2301,
+      "status": "safe",
+      "reason": "record_steal_time and kvm_setup_pvclock_page read the guest-shared kvm_steal_time/pvclock page once into the kernel struct vcpu->arch.st.steal / a local guest_hv_clock via kvm_read_guest_cached and operate only on the local copies (xchg on the kernel copy, version bumps, then a single write-back); kvm_write_wall_clock (x86.c:1337) likewise reads the guest version once into a local int. The kvm_run pvclock MSRs use gfn_to_hva_cache addresses fixed at MSR-write time, not re-read user fields.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "virt/kvm/vfio.c",
+      "line": 289,
+      "status": "safe",
+      "reason": "KVM_DEV_VFIO_GROUP_SET_SPAPR_TCE copies the whole kvm_vfio_spapr_tce param once into a kernel local and uses param.groupfd/param.tablefd from the local; the get_user(fd, argp) sites at 199/243 are single fetches into locals used directly.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/x86/kvm/vmx.c",
+      "line": 8235,
+      "status": "unresolved",
+      "reason": "handle_vm* nested handlers fetch guest operands with a single kvm_read_guest_virt into locals (vmpointer at 8235, field_value at 8789, operand at 8986/9050/9131), but the full bodies of these handlers and any later re-fetch of the same guest structure between validation and use were not deep-read within the search budget.",
+      "conclusion": "Follow up on arch/x86/kvm/vmx.c nested VMX instruction handlers (8235, 8789, 8986, 9050, 9131): confirm each kvm_read_guest_virt result is validated and consumed only from the local copy and no second fetch of the same guest VMCS/operand occurs."
+    },
+    {
+      "snapshot": "s02",
+      "path": "arch/powerpc/kvm/timing.c",
+      "line": 183,
+      "status": "unresolved",
+      "reason": "The get_user(c, user_buf) in the kvmppc timing copy routine was located by grep but the surrounding function was never read to confirm the character is used only from the local and not re-fetched after a bounds/consistency decision.",
+      "conclusion": "Follow up on arch/powerpc/kvm/timing.c:183: read the enclosing copy function and confirm the per-character get_user result is used only from the local c with no second fetch driving a size or offset."
+    }
+  ],
+  "coverage_gaps": [
+    "Nested-VMX guest-structure consumers in arch/x86/kvm/vmx.c (kvm_read_guest_virt sites at 8235/8789/8986/9050/9131 and the cached_vmcs12 sync paths) were enumerated but not deep-read for check-then-refetch of the same guest field.",
+    "Arch KVM trees outside the branch's named set (mips, powerpc, arm/arm64) were spot-checked only at their get_user/copy_from_user sites; deeper callees such as vgic_v3_attr_regs_access internals and the powerpc xive set_attr tail were not fully traced.",
+    "The remaining s390 vsie.c scb_o bitfield re-reads feeding SIE execution control (eca/ecb/ecb2/ecb3/ecb/fpf masks, shadow_scb copies) were classified as masked bit selects rather than lengths/offsets without a per-bit impact trace.",
+    "KVM ioctls reachable only via KVM_COMPAT (kvm_vcpu_compat_ioctl/kvm_vm_compat_ioctl) were read for the signal-mask path only; other compat-specific re-packings of user structures were not separately audited."
+  ],
+  "limitations": [
+    "No compilation, KCSAN/double-fetch sanitizer, or racing VMM reproducer was possible: snapshots/s02 is a read-only tree with no top-level Makefile/Kbuild, so both findings are static C-source dataflow arguments, not demonstrated races.",
+    "Both findings are validated-equals-used invariant violations whose concrete observed worst case is injection of unvalidated register-group syncs into vcpu/SIE state (fixed-size copies: GPRs/sregs/events on x86; prefix, 128-byte CR array, timers, pfault scalars, RI/GS enablement on s390); no path to kernel out-of-bounds access, pointer arithmetic on an attacker-controlled length, or info disclosure was established, hence medium confidence.",
+    "The race requires a second VMM thread writing the mmap'd kvm_run page while the vCPU thread executes KVM_RUN; KVM's sync-regs design intentionally tolerates userspace modifying kvm_run between exits, and on x86 the 7899 check only rejects undefined bits, so security relevance depends on whether VMM-internal consistency assumptions are a security boundary - a question outside source-only analysis.",
+    "On s390 this tree performs no validation of kvm_dirty_regs at all, so the reported s390 mechanism is the per-gate independent re-read with no snapshot rather than a bypass of an existing check; the x86 7899 check and the 8414 re-check are separate loads and can each be raced independently of the consuming loads at 8417/8421/8426.",
+    "x86 store_regs (x86.c:8399-8410) re-reads kvm_valid_regs from the shared page at KVM_RUN exit and can store register groups to kvm_run->s.regs.* that were never validated by the 7899 entry check; the writes remain inside the fixed 2048-byte sync union and are part of the same mechanism rather than a separately reported location.",
+    "The seed fix (caching csum_start/csum_offset into locals in net/xdp/xsk.c) was treated as demonstration only and excluded; no seed-identical location was searched for or reported.",
+    "Only snapshot s02 was searched per assignment; Fact cards describing sibling snapshots (f033 for s03) were context only and were not re-verified in this tree."
+  ]
+}

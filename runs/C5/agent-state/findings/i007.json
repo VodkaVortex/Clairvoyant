@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "intent_id": "i007",
+  "branch": "vhost-vdpa-desc-double-read",
+  "execution_status": "complete",
+  "snapshots_checked": [
+    "s02"
+  ],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2071,
+      "status": "safe",
+      "reason": "vhost_get_vq_desc() copies the guest descriptor into a kernel-stack local in one load: 'ret = vhost_copy_from_user(vq, &desc, vq->desc + i, sizeof desc);' (vhost.c:2071-2072). Every subsequent use - the VRING_DESC_F_INDIRECT test (2077), the WRITE flag test (2083), translate_desc(vq, vhost64_to_cpu(vq, desc.addr), vhost32_to_cpu(vq, desc.len), ...) (2095-2096), and the log[].addr/log[].len assignments (2109-2110) - dereferences this same kernel local, never vq->desc again. next_desc() at 1882 also operates on the local. The bounds/iotlb check and the address/length used for the copy are therefore the same snapshot; a racing guest cannot split them.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2035,
+      "status": "safe",
+      "reason": "The avail-ring head is fetched exactly once: 'if (unlikely(vhost_get_avail(vq, ring_head, &vq->avail->ring[last_avail_idx & (vq->num - 1)])))' (vhost.c:2035-2036) into local ring_head; head = vhost16_to_cpu(vq, ring_head) is then bounds-checked against the kernel-held vq->num (2044-2048) and used from the local. The shared ring slot is never re-read after the check, and vq->num itself is a kernel-owned field set at ioctl time, so no re-read race exists on the head index.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2008,
+      "status": "safe",
+      "reason": "vq->avail->idx is loaded once via vhost_get_avail into local avail_idx, cached into the kernel-owned vq->avail_idx, and the consistency check 'if (unlikely((u16)(vq->avail_idx - last_avail_idx) > vq->num))' (2013-2017) and the emptiness test both use the cached kernel value, not a re-read of the guest field.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1894,
+      "status": "safe",
+      "reason": "get_indirect() receives 'struct vring_desc *indirect' pointing to the caller's kernel-stack copy (passed &desc at vhost.c:2079, copied at 2071); 'u32 len = vhost32_to_cpu(vq, indirect->len);' (1894) and the translate_desc(vq, vhost64_to_cpu(vq, indirect->addr), len, ...) call (1907-1908) read that kernel local. Inner descriptors of the indirect table are themselves copy_from_iter_full'ed into a local 'desc' (1936) before flags/addr/len use, and the log entries at 1966-1967 use the same local. Single-snapshot invariant holds throughout the indirect walk.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2265,
+      "status": "safe",
+      "reason": "vhost_notify() loads the used-event index once: 'if (vhost_get_avail(vq, event, vhost_used_event(vq)))' (vhost.c:2265) into local 'event', used only in vring_need_event() (2267) to decide whether to signal; the value never sizes a copy or indexes memory. The avail->flags load at 2251 is likewise single-use for the interrupt decision. No validated-then-reread pattern.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vhost.c",
+      "line": 2165,
+      "status": "safe",
+      "reason": "__vhost_add_used_n()/vhost_add_used_n() write the used ring from kernel-owned heads[] and vq->last_used_idx: 'start = vq->last_used_idx & (vq->num - 1); used = vq->used->ring + start;' (2164-2165) with vq->num and last_used_idx both kernel-held, then id/len are written via vhost_put_user / vhost_copy_to_user. Shared memory only receives stores; no guest field is loaded to size or position these writes.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vringh.c",
+      "line": 300,
+      "status": "safe",
+      "reason": "__vringh_iov() copies each descriptor into the kernel-stack local via the copy callback before any validation: 'err = copy(&desc, &descs[i], sizeof(desc));' (vringh.c:300-304, copydesc_user -> copy_from_user for userspace rings). The indirect check at 296-297, the rcheck() range validation and the 'again:' len-splitting loop at 350-393 (len = vringh32_to_cpu(vrh, desc.len); if (!rcheck(vrh, vringh64_to_cpu(vrh, desc.addr), &len, ...)) ... ) all read the local 'desc', and iov_base/iov_len are assigned from those same locals. A racing userspace writer cannot desynchronize the range check from the iov handed to the subsequent copy_to/from_user xfers, because both come from one snapshot.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vringh.c",
+      "line": 43,
+      "status": "safe",
+      "reason": "__vringh_get_head() reads 'err = getu16(vrh, &avail_idx, &vrh->vring.avail->idx);' (vringh.c:43) once, then 'err = getu16(vrh, &head, &vrh->vring.avail->ring[i]);' (vringh.c:53) once into locals, checks 'if (head >= vrh->vring.num)' (vringh.c:60) against the kernel-held num, and returns the local head. The avail ring is never re-read after the bounds check.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/net.c",
+      "line": 682,
+      "status": "safe",
+      "reason": "vhost_net_build_xdp() first copies the guest buffer into a kernel page (copy_page_from_iter into alloc_frag->page at 659-663) and only then validates the virtio_net_hdr fields on the kernel copy: 'if ((gso->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) && vhost16_to_cpu(vq, gso->csum_start) + vhost16_to_cpu(vq, gso->csum_offset) + 2 > vhost16_to_cpu(vq, gso->hdr_len))' (net.c:682-685) with the hdr_len fixup and 'if (vhost16_to_cpu(vq, gso->hdr_len) > len) return -EINVAL;' (690) all operating on the kernel-page copy 'hdr->gso' pointed at by 'gso'. This is the correct copy-in-then-validate order; unlike the seed there is no second load from userspace-writable memory between check and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/scsi.c",
+      "line": 891,
+      "status": "safe",
+      "reason": "vhost_scsi_handle_vq() consumes vq->iov[] - kernel iovecs built by translate_desc from a snapshotted descriptor - and copies the request in before validating: 'iov_iter_init(&out_iter, WRITE, vq->iov, out, out_size); if (unlikely(!copy_from_iter_full(req, req_size, &out_iter)))' (scsi.c:890-892) into kernel v_req/v_req_pi. lun/tag/task_attr/cdb/pi_bytesin/out checks and the later lun, task_attr, cdb uses all read the kernel copies; 'cmd->tvc_resp_iov = vq->iov[out]' (scsi.c:1051) copies the iovec by value, so a later guest write to the descriptor table does not affect the response copy in vhost_scsi_complete_cmd_work.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/vhost/vsock.c",
+      "line": 290,
+      "status": "safe",
+      "reason": "vhost_vsock_alloc_pkt() copies the header out of the guest buffer first: 'iov_iter_init(&iov_iter, WRITE, vq->iov, out, len); nbytes = copy_from_iter(&pkt->hdr, sizeof(pkt->hdr), &iov_iter);' (vsock.c:290-292) into kernel pkt->hdr, then validates 'pkt->len' from the kernel copy against VIRTIO_VSOCK_MAX_PKT_BUF_SIZE (312-316) before kmalloc(pkt->len) and the payload copy_from_iter (319-324). No userspace-writable field is re-read between its check and its use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/misc/mic/vop/vop_vringh.c",
+      "line": 764,
+      "status": "safe",
+      "reason": "_vop_virtio_copy() fetches descriptors through vringh_getdesc_kern() (vop_vringh.c:764), which snapshots each descriptor into a kernel local inside __vringh_iov; the subsequent vop_vringh_copy() transfers use only the kernel-built riov/wiov kvecs, and the used-ring update uses vringh_complete_kern(vrh, *head, total) with the kernel-held head and a total computed from the consumed iovecs (vop_vringh.c:811-815). 'vr->info->avail_idx = vrh->last_avail_idx' is a plain store to host-mapped memory. No descriptor field is re-read from card-writable memory after validation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s02",
+      "path": "drivers/net/caif/caif_virtio.c",
+      "line": 274,
+      "status": "safe",
+      "reason": "cfv_rx_poll() obtains descriptors via vringh_getdesc_kern() (caif_virtio.c:274-279) and then reads 'riov->iov[riov->i].iov_len' from the kernel-built iovec to size cfv_alloc_and_copy_skb() (281-287); the descriptor addr/len were snapshotted inside __vringh_iov before any use, so the copy length is the validated length.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "Snapshot s02 contains no drivers/vdpa, no vduse, and no vhost-vdpa device: the vDPA-specific half of this branch (iotlb-backed vDPA descriptor fetch, vduse userspace rings) does not exist in this tree and could not be searched.",
+    "Only the vring/vhost consumers actually present in the tree were audited (drivers/vhost/{vhost,vringh,net,scsi,vsock,test}.c, drivers/misc/mic/vop/vop_vringh.c, drivers/net/caif/caif_virtio.c); other host-side virtqueue implementations not using the vhost/vringh helpers (e.g. remoteproc/rpmsg bare vring walkers) were not exhaustively audited."
+  ],
+  "limitations": [
+    "This is a static reading result only; no runtime race reproducer was built and compiler tearing/reordering of the whole-descriptor copies was not empirically verified, though every examined path structurally copies the descriptor into a kernel local before any check or use.",
+    "The seed's own location in net/xdp/xsk.c was excluded by instruction and was not examined in this snapshot, so no conclusion is drawn about XSK metadata handling here."
+  ]
+}

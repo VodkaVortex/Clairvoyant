@@ -1,0 +1,120 @@
+{
+ "version": 1,
+ "intent_id": "i024",
+ "branch": "vnet-hdr-consumer-reread",
+ "execution_status": "complete",
+ "snapshots_checked": [
+  "s03"
+ ],
+ "findings": [],
+ "candidates": [
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/tun.c",
+   "line": 1737,
+   "status": "safe",
+   "reason": "tun_get_user() fetches the virtio_net_hdr exclusively through __tun_vnet_hdr_get (drivers/net/tun_vnet.h:120-147), which copy_from_iter_full's the header into the stack struct virtio_net_hdr_v1_hash_tunnel hdr; the returned hdr_len is a local int. All later uses (copylen/linear at tun.c:1760/1781, tun_vnet_hdr_tnl_to_skb at 1816 reading the same stack copy) consume the kernel snapshot; grep shows no other copy_from_user/get_user of the header anywhere in tun.c.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/tap.c",
+   "line": 593,
+   "status": "safe",
+   "reason": "tap_get_user() fetches the header once via tun_vnet_hdr_get (copy_from_iter_full into stack struct virtio_net_hdr vnet_hdr, tun_vnet.h:131); hdr_len returned as int local; copylen/linear (tap.c:609/619) and tun_vnet_hdr_to_skb(q->flags, skb, &vnet_hdr) at tap.c:651 both consume the stack snapshot. tap_get_user_xdp (tap.c:1045-1081) reads gso = xdp->data_hard_start, which for the vhost_net TX path is the kernel page_frag buffer filled by copy_from_iter in vhost_net_build_xdp, not a user mapping.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/tun.c",
+   "line": 1772,
+   "status": "safe",
+   "reason": "tun_build_skb() stores the validated header copy at the head of a kernel page_frag (copy_page_from_iter at tun.c:1626, header region below data); tun_xdp_one() (tun.c:2379-2466) receives that xdp_buff whose data_hard_start is the same kernel page, so gso->gso_type at 2405 and tun_vnet_hdr_tnl_to_skb at 2461 read kernel memory; no userspace-writable mapping backs these loads.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 3003,
+   "status": "safe",
+   "reason": "packet_snd() non-ring path: packet_snd_vnet_parse (af_packet.c:2547-2566) copy_from_iter_full's the header into the stack vnet_hdr exactly once and validates it (__packet_snd_vnet_parse at 2531-2545); every later use (gso_type at 3017/3058, linear from vnet_hdr.hdr_len at 3024, virtio_net_hdr_to_skb at 3076) reads the stack snapshot. This path satisfies the check-load == use-load invariant.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 2830,
+   "status": "safe",
+   "reason": "tpacket_snd() memcpy's the mmap'd ring header into stack vnet_hdr at 2830 and validates that copy; copylen (2835) and virtio_net_hdr_to_skb (2875) use the copy; tpacket_fill_skb copies only frame data (never re-reads header fields). This differs from the s02 variant in Fact f004 (which re-read hdr_len directly from shared ring memory); in s03 the check and use both consume the same kernel-side copy, so the branch invariant holds here.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vhost/net.c",
+   "line": 719,
+   "status": "safe",
+   "reason": "vhost_net_build_xdp() copies guest descriptor data into a kernel page_frag via copy_from_iter at 719 before reading gso->flags/csum_start/csum_offset/hdr_len at 732-744 and before memcpy at 747; the checks and the resulting hdr_len fixup operate on the kernel copy. get_tx_bufs/init_iov_iter (647-678) build the iovec from vhost_get_vq_desc_n output which is fetched via vhost_copy_from_user/vringh copy helpers into kernel structures; the TX header bytes subsequently read by tun/tap consumers come from the same one-shot copy. handle_rx (1140-1295) only writes a kernel-built header into guest memory (copy_to_iter), the wrong direction for this branch.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/platform/mellanox/mlxbf-tmfifo.c",
+   "line": 717,
+   "status": "unresolved",
+   "reason": "TX-side descriptor re-read: mlxbf_tmfifo_rxtx_header (713-721) calls mlxbf_tmfifo_get_pkt_len (373-389), which walks the guest-shared vring descriptor chain summing desc->len and following desc->next/flags loaded directly from shared memory, and stores the result in vring->pkt_len/rem_len; mlxbf_tmfifo_rxtx_one_desc (734-828) then independently re-loads desc->len (line 776) and desc->addr (in mlxbf_tmfifo_rxtx_word, line 609) from the same shared descriptors to size and target the subsequent memcpy to/from guest memory. A racing guest could raise desc->len or change desc->addr after the walk so the later per-word copy uses an unvalidated length/address. However the header struct itself is not virtio_net_hdr field handling: the copy length is bounded per call by min(len, vring->rem_len) and the address is a fresh phys_to_virt of desc->addr, so this is a vring-descriptor double-read adjacent to, not inside, the named branch carriers, and impact (writeq/FIFO read into guest memory vs OOB kernel write) was not traced.",
+   "conclusion": "Follow up by tracing whether a racing change to mlxbf-tmfifo guest desc->len/desc->addr between mlxbf_tmfifo_get_pkt_len and mlxbf_tmfifo_rxtx_word can drive an out-of-bounds kernel memcpy, and whether the same double-read exists in vhost_get_vq_desc_n consumers."
+  },
+  {
+   "snapshot": "s03",
+   "path": "arch/um/drivers/vector_transports.c",
+   "line": 212,
+   "status": "safe",
+   "reason": "raw_verify_header() (196-214) reads vheader from vp->header_rxbuffer, a kernel kmalloc'd buffer (vector_kern.c:1223) filled by uml_vector_recvmsg from a host socket fd; it is not mapped writable by unprivileged userspace. gso_type/flags checks and virtio_net_hdr_to_skb at 212 operate on that kernel buffer with no second load of user-shared memory; the same holds for the mmsg path (vector_kern.c:985-989) whose iov base is the same header_rxbuffer.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/net/virtio_net.c",
+   "line": 1241,
+   "status": "safe",
+   "reason": "virtnet_receive_xsk_merge() reads hdr->num_buffers once from xdp->data - vi->hdr_len (UMEM/guest-shared memory) at 1241 into local num_buf; xsk_append_merge_buffer (1173-1228) and xsk_drop_follow_bufs consume only the local, and per-buffer lengths come from virtqueue_get_buf, a separate device-visible completion, not a re-read of the header.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/packet/af_packet.c",
+   "line": 2364,
+   "status": "safe",
+   "reason": "tpacket_rcv() writes the vnet header into the mmap'd RX ring via virtio_net_hdr_from_skb (kernel -> shared memory, produce direction); no user-controlled vnet field is validated and later re-read there, so it is out of the branch's consume-direction mechanism.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "net/xdp/xsk.c",
+   "line": 980,
+   "status": "safe",
+   "reason": "xsk_skb_metadata READ_ONCE's csum_start/csum_offset into locals (980-981), validates the locals (983-985) and assigns them to the skb (987-988) - this is the fixed (seed-demonstration) pattern and per instructions is not reportable; it confirms the snapshot already carries the caching idiom.",
+   "conclusion": ""
+  },
+  {
+   "snapshot": "s03",
+   "path": "drivers/vdpa/vdpa_sim/vdpa_sim_net.c",
+   "line": 229,
+   "status": "safe",
+   "reason": "vdpasim_net_work() pulls guest data through vringh_iov_pull_iotlb into the kvmalloc'd single net->buffer page before receive_filter; vringh copies each descriptor into a kernel struct vring_desc (vringh.c:305-332) and validates lengths inside __vringh_iov, so consumers see a kernel snapshot rather than re-reading shared descriptor fields.",
+   "conclusion": ""
+  }
+ ],
+ "coverage_gaps": [
+  "virtio_net_hdr consumers outside the audited set (e.g. other drivers/net tunnels, USB/remote-proc virtio backends) were enumerated only via grep of 'virtio_net_hdr' and 'virtio_net_hdr_to_skb'; the listed files were the complete grep hits in s03, but non-matching carriers that hand-roll a vnet header layout were not searched for by structural pattern.",
+  "The vhost_net RX/peek paths (vhost_net_rx_peek_head_len, get_rx_bufs) and vhost.c/vringh.c translation paths were only checked for the vnet-header direction; general iotlb translate-then-copy lifetime was already covered by Facts f016/f009 and was not re-audited here.",
+  "arch/um transports other than the raw vnet one (l2tpv3, gre, ethernet variants) were skimmed in vector_transports.c/vector_kern.c only for where their headers live; their own offset fields were not line-audited for double loads.",
+  "drivers/net/virtio_net.c TX (start_xmit/xsk xmit) and receive_bigbuf paths were only skimmed for num_buffers/hdr handling; a full per-field pass over virtio_net_hdr_mrg_rxbuf usage was not done."
+ ],
+ "limitations": [
+  "This is a static source-reading result: the s03 snapshot has no top-level Makefile/Kbuild and is read-only, so no compilation, KCSAN/double-fetch detector, or racing userspace reproducer could be run; 'no second load' is established by dataflow reading, not by testing.",
+  "The safe conclusions assume copy_from_iter_full/copy_page_from_iter/vhost_copy_from_user produce a stable kernel snapshot (standard semantics) and that the compiler cannot re-materialize a load from the original user mapping for a value already copied to a stack local; compiler codegen was not verified.",
+  "The mlxbf-tmfifo unresolved candidate is a descriptor-walk vs per-word-copy re-read in a carrier not named by the branch (vhost-style guest ring, not a virtio_net_hdr consumer); its exploitability (whether min(len, rem_len) bounds every access and whether desc->addr re-fetch can escape the validated window) was not driven to a conclusion.",
+  "The TPACKET ring path in s03 differs from the s02 variant in Fact f004: s03 tpacket_snd() memcpy's the header to a stack copy before validation and all uses read that copy, so no reread was found; however only the hdr_len/copylen/csum fields were traced line-by-line, not every tpacket3 block descriptor field."
+ ]
+}

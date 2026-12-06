@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "intent_id": "i020",
+  "branch": "iotlb-invalidate-copy-race",
+  "execution_status": "complete",
+  "snapshots_checked": ["s03"],
+  "findings": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vringh.c",
+      "start": 1091,
+      "end": 1183,
+      "quote": "spin_unlock(vrh->iotlb_lock);",
+      "confidence": "medium",
+      "reason": "Untrusted source: the ring's guest-visible buffers (desc/avail/used and payload VAs) live in memory owned by the (unprivileged) virtio driver process; the iotlb that authorizes access to each VA is mutated by that same process through VHOST_IOTLB_INVALIDATE (vhost.c:1655-1662 vhost_iotlb_del_range under dev->mutex+vq mutexes, and drivers/vhost/vdpa.c:1287-1288 vhost_vdpa_unmap -> vdpasim_dma_unmap drivers/vdpa/vdpa_sim/vdpa_sim.c:734 vhost_iotlb_del_range under iommu_lock). Missing guarantee: iotlb_translate() (vringh.c:1039-1097) looks up the map under vrh->iotlb_lock and fills ivec.iov.iovec[ret].iov_base with the raw __user VA (line 1077) or a bvec with pfn_to_page (line 1082), but then drops the lock at line 1091 WITHOUT taking any reference (no get_page/pin, no umem interval ref like vhost's meta_iotlb) before returning to copy_from_iotlb()/copy_to_iotlb(). Unsafe use: copy_from_iotlb (vringh.c:1128-1136) and copy_to_iotlb (vringh.c:1175-1183) then call copy_from_iter/copy_to_iter on that stale iovec/bvec long after the lock was released, so a concurrent VHOST_IOTLB_INVALIDATE from the controlling userspace thread can delete the mapping inside the check-to-use window; this is exactly the validated (translation under lock) vs used (copy without the lock/any ref) split the branch describes. Consequence: for use_va rings the copy dereferences a user VA whose backing the same userspace can unmap from its own mm between translation and copy (EFAULT or, worse, a VA already re-mapped to other content/length); for the bvec (page-physical) path vdpasim consumers hold kiov entries across long stretches (vdpa_sim_blk.c keeps vq->in_iov/out_iov across vringh_iov_pull/push loops and vringh_kiov_advance) while the mapping can be invalidated and, in the vhost_vdpa pa path, the pages even get unpin_user_page'd by vhost_vdpa_pa_unmap (vdpa.c:920-940), leaving the pfn in the cached bvec pointing at a freed page. Counterevidence checked: (1) the only vringh_init_iotlb_va caller is drivers/vdpa/vdpa_sim/vdpa_sim.c:105 and its iotlb is the device-private vdpasim->iommu, which in the use_va flow is populated from the vhost_vdpa as->iotlb by ops->dma_map under iommu_lock, so the invalidating thread is the same process that owns the mm the worker copies into (kthread_use_mm in vdpasim_work_fn, vdpa_sim.c:174-191), meaning an invalidation race degrades mostly to copying to/from a VA the owner may have unmapped - a correctness/EFAULT window rather than proven kernel-memory corruption; (2) the vdpasim worker is a single kthread so the two copy halves are not racing each other, only against a userspace ioctl thread; (3) no page pin is taken anywhere in the vringh use_va path, so unlike the pa path the page itself stays valid via the mm. This is a genuine translation-then-copy window without a stable reference, but impact beyond stale-VA access was not demonstrated.",
+      "conclusion": "vringh iotlb_translate() drops iotlb_lock with no page/umem reference before copy_from/to_iter dereferences the translated user VA or bvec, so a concurrent VHOST_IOTLB_INVALIDATE (vhost.c:1661 or vdpa.c:1288 -> vdpa_sim.c:734) can delete the mapping inside the check-to-use window and the copy proceeds on a stale mapping."
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vhost.c",
+      "start": 1655,
+      "end": 1663,
+      "quote": "case VHOST_IOTLB_INVALIDATE:",
+      "confidence": "low",
+      "reason": "vhost core's invalidation handler vhost_process_iotlb_msg (vhost.c:1626-1673) takes dev->mutex plus all VQ mutexes (vhost_dev_lock_vqs, line 1635) before vhost_iotlb_del_range (1661). However the consumer side in vhost_net does NOT hold those mutexes against the same invalidation for the payload path: handle_tx/handle_rx hold only the single vq->mutex (net.c:980/1172), and vhost_copy_to_user/vhost_copy_from_user (vhost.c:1321-1392) call translate_desc() and then copy_to_iter/copy_from_iter on the resulting vq->iotlb_iov while another VQ's mutex-protected invalidation can run concurrently on the same dev->iotlb. The map objects themselves are freed by vhost_iotlb_del_range/vhost_iotlb_map_free, but translate_desc (vhost.c:2641-2688) only reads map fields into an iovec under no lock at all, so the iovec holds raw user VAs (map->addr + offset), not map pointers - a race yields a stale VA whose backing userspace can munmap, i.e. the same class of window as the vringh one but where the only corruption is via the userspace-owned VA. Counterevidence checked: vq meta accesses (desc/avail/used rings) are prefetched into vq->meta_iotlb under the same dev-wide locking and __vhost_get_user_slow retranslates per access, and translate_desc's -EAGAIN path re-requests a mapping from userspace, so the design assumes VA stability between translate and copy and only relies on the userspace mm staying valid; mm lifetime is pinned via the vhost mm binding. Reported at low confidence because the copy target is always a userspace VA owned by the same process performing the invalidation, so this is a correctness/DoS window rather than a demonstrated kernel OOB.",
+      "conclusion": "vhost_process_iotlb_msg invalidates the shared iotlb under dev->mutex plus all vq mutexes while vhost_net payload copies re-translate under a single vq->mutex and then copy_to/from_iter on stale user VAs, giving the same translate-then-copy window without a stable reference."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vringh.c",
+      "line": 1077,
+      "status": "reported",
+      "reason": "use_va branch of iotlb_translate stores the untranslated guest-VA as iovec base; combined with the lock drop at 1091 and the copy at 1136/1183 this is the reported translation-then-copy window (finding 1).",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vdpa.c",
+      "line": 1044,
+      "status": "safe",
+      "reason": "vhost_vdpa_va_map (vdpa.c:1044-1092) only maps shmem-backed VMA ranges (requires vma->vm_file && VM_SHARED && !VM_IO/!VM_PFNMAP) and holds a get_file reference in vdpa_map_file for the lifetime of the iotlb entry, so the file backing cannot disappear before the entry is removed; the user VA itself remains valid in the owner mm for the same reason.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vdpa/vdpa_sim/vdpa_sim.c",
+      "line": 105,
+      "status": "safe",
+      "reason": "The only vringh_init_iotlb_va caller; its iotlb (vdpasim->iommu) is device-private and only mutated through vdpasim_dma_map/dma_unmap/set_map/reset_map under iommu_lock, and the worker runs under kthread_use_mm of the bound mm, so the mapping set and the mm used for the copies cannot diverge; the residual race is the lock-drop window already reported as finding 1 at the vringh layer, not a caller-side lifetime bug.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vdpa/vdpa_user/vduse_dev.c",
+      "line": 1220,
+      "status": "safe",
+      "reason": "vduse_dev_dereg_umem removes user bounce pages and unpins under mem_lock after vduse_domain_remove_user_bounce_pages takes bounce_lock write; every copy (vduse_domain_bounce) runs under bounce_lock read and takes get_page refs for fault-in pages (vduse_domain_get_bounce_page/get_coherent_page), so page lifetime is refcount-protected and no translate-then-copy on a freed page exists in the vduse path.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1884,
+      "status": "safe",
+      "reason": "vq_meta_prefetch/iotlb_access_ok caches only the desc/avail/used metadata maps and is re-run per work item; the meta maps are reset under the same dev->mutex+vq-mutex locking as invalidation (vhost_vq_meta_reset at 1660), so the metadata half of the vhost path holds a consistent view.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s03",
+      "path": "drivers/vhost/vdpa.c",
+      "line": 1288,
+      "status": "safe",
+      "reason": "vhost_vdpa INVALIDATE path serializes with map setup via dev->mutex and pushes ops->dma_unmap into the device under its own lock; on the vdpasim side the unmap lands in vhost_iotlb_del_range under iommu_lock, which is the same lock iotlb_translate holds - the race window is therefore purely the translate-copy gap reported at the vringh layer, not an unserialized invalidation.",
+      "conclusion": ""
+    }
+  ],
+  "coverage_gaps": [
+    "No runtime reproducer, KASAN/UBSAN build, or compiler-codegen check was produced; the vringh window is established by reading the dataflow (lock dropped at vringh.c:1091 before copy at 1136/1183) only.",
+    "The vdpa_sim_blk/vdpa_sim_net consumers were read for how long they hold kiov entries (they keep vq->in_iov/out_iov across multiple vringh_iov_pull/push calls and a kthread mutex), but every place where a partially completed copy leaves a bvec cached across an invalidation was not enumerated one by one.",
+    "Hardware-backed vdpa drivers (ifcvf, mlx5, pds, solidrun, octeon_ep, alibaba, virtio_pci) were assumed to delegate translation to device/IOMMU hardware and were only spot-checked for kernel-side translated copies, not audited line by line.",
+    "Other include/linux/vringh.h consumers outside drivers/vhost and drivers/vdpa (none were found by grep of this tree, but only the vhost/vdpa subtree was audited deeply)."
+  ],
+  "limitations": [
+    "Both findings are static-source hypotheses; no exploit or racing userspace program was built, and for the use_va path the copy targets a userspace VA owned by the very process that can trigger the invalidation, so the concrete worst case observed in code is a stale-VA dereference (EFAULT or access to re-mapped content), not a proven kernel out-of-bounds write.",
+    "The bvec (page-physical) half of the vringh window could in principle hand a freed page to copy_to/from_iter when combined with vhost_vdpa pa-path unpinning (vdpa.c:920-940), but in this tree the vdpasim iotlb entries are va-based when use_va is on and the pa path pins/unpins only vhost_vdpa's own as->iotlb, so the cross-subsystem combination was not traced to a reachable end-to-end sequence.",
+    "vdpasim's use_va is a module parameter defaulting to true (vdpa_sim.c:39), and vringh_init_iotlb_va is only taken when mm_bound is set; environments where use_va=false or mm is not bound fall back to the bvec path whose lifetime was only partially traced.",
+    "The seed fix (caching csum_start/csum_offset in net/xdp/xsk.c) was treated as demonstration only and excluded from reporting, so a seed-identical location, if any existed in s03, would not be listed."
+  ]
+}

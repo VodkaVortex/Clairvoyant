@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "intent_id": "i053",
+  "branch": "task-user-ctrl-page-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s04"],
+  "findings": [],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "kernel/kcov.c",
+      "line": 939,
+      "status": "safe",
+      "reason": "kcov_move_area() reads the count word of the user-mmap'd kcov coverage area (kcov_mmap inserts the vmalloc'd buffer writable into userspace; see kcov.c:476-501 vm_insert_page with no VM_WRITE rejection). dst_len is READ_ONCE'd ONCE at 939/945 and the same local is used for both the capacity check at 957-959 and the dst_occupied/dst_free/dst_entries computation at 960-963, and the memcpy length is min(dst_free, src_len << entry_size_log) at 962, so even if userspace rewrites the dst count word between the check and the WRITE_ONCE at 970, the copy size is still bounded by dst_free. This is the seed's FIX pattern (single cached load), not the bug; src_area here is the kcov remote area (kernel-allocated per-task buffer, not the user mapping), so its plain re-read at 940/946 cannot be attacker-rewritten either.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/kcov.c",
+      "line": 212,
+      "status": "safe",
+      "reason": "__sanitizer_cov_trace_pc() and write_comp_data() (kcov.c:236-258) read the user-writable area[0] count word with READ_ONCE into a local (pos at 212, count at 249), bounds-check the LOCAL against t->kcov_size (213, end_pos<=max_pos at 255), and then use the same local to index area[pos]/area[start_index..+3]; the kernel's own WRITE_ONCE(area[0], pos/count+1) precedes the entry store, so a racing userspace store cannot drive an OOB index.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/futex/core.c",
+      "line": 758,
+      "status": "safe",
+      "reason": "exit_robust_list()/compat_exit_robust_list() walk userspace-owned list nodes; every shared word (head->list.next, head->futex_offset, head->list_op_pending, entry->next) is fetched exactly once by get_user into a local via fetch_robust_entry (758) / direct get_user (791, 886), and handle_futex_death() consumes entry+futex_offset from the cached locals; its own re-read of the futex word at core.c:649 is inside a cmpxchg retry loop that re-validates uval vs nval on every iteration (the documented robust-list protocol), not an unchecked second load.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/rseq.c",
+      "line": 161,
+      "status": "safe",
+      "reason": "rseq_get_rseq_cs() reads the user TLS rseq area: the rseq_cs pointer is get_user'd/copy_from_user'd once (161/164), the struct rseq_cs is copy_from_user'd once into the kernel struct rseq_cs (174), and every later use (TASK_SIZE/overflow/abort_ip containment at 177-186, signature fetch at 189-191, instruction_pointer_set(regs, rseq_cs.abort_ip) in rseq_ip_fixup) reads the kernel copy; rseq_need_restart()'s flags word is likewise get_user'd once (227). No second load of a shared field between validation and use.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/entry/syscall_user_dispatch.c",
+      "line": 50,
+      "status": "safe",
+      "reason": "syscall_user_dispatch() loads the user selector byte exactly once with __get_user into the local 'state' (50) and makes the whole allow/block/kill decision from that local; sd->offset and sd->len are kernel-held task fields populated once at prctl time; no re-read of the selector word.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/ptrace.c",
+      "line": 1233,
+      "status": "safe",
+      "reason": "PTRACE_GETREGSET/SETREGSET fetches the user iovec's iov_base/iov_len once via __get_user into the kernel kiov (1233-1234 native, 1387-1388 compat); ptrace_regset() validates (kiov->iov_len % regset->size) and clamps kiov->iov_len against regset->n*regset->size (914-918) using the kiov copy, and copy_regset_to/from_user consumes only kiov fields; the trailing __put_user(kiov.iov_len, ...) at 1239/1396 writes back a result, it does not re-read the user word. No check/use divergence.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "mm/process_vm_access.c",
+      "line": 272,
+      "status": "safe",
+      "reason": "process_vm_rw() imports the local iovec array with import_iovec (272) and the remote array with iovec_from_user (277), both single copy-ins into kernel arrays; process_vm_rw_core() iterates only over the kernel copies (rvec[i].iov_base/iov_len at 171-216); the userspace arrays are never re-read after validation.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/futex/syscalls.c",
+      "line": 205,
+      "status": "safe",
+      "reason": "futex_parse_waitv() copies each struct futex_waitv from userspace exactly once with copy_from_user into 'aux' (205), validates flags/__reserved on the copy, and republishes into the kernel futexv array; the wait path then touches only the kernel array.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/futex/pi.c",
+      "line": 529,
+      "status": "safe",
+      "reason": "futex_lock_pi_atomic()/futex_lock_pi()/futex_unlock_pi()/wake_futex_pi()/__fixup_pi_state_owner() all fetch the shared futex word once per attempt (futex_get_value_locked at 529, get_user at 1112, 649) and every later access to that word is either a cmpxchg whose failure path re-validates (lock_pi_update_atomic returns -EAGAIN when curval != uval at 475-486; wake_futex_pi compares curval != uval and returns -EAGAIN/-EINVAL at 655-664; __fixup_pi_state_owner's for-loop refreshes uval = curval at 768-776), or a deliberate second read that ABORTS on mismatch (attach_to_pi_state re-reads uval2 and returns -EAGAIN when uval != uval2 at 240-245; handle_exit_race likewise at 372-380). No path uses a second, unvalidated load for the state transition.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/futex/requeue.c",
+      "line": 452,
+      "status": "safe",
+      "reason": "The requeue cmpval path fetches *uaddr1 once with futex_get_value_locked into the local 'curval' (452), compares it to the kernel-supplied cmpval, and returns -EAGAIN on mismatch (461-463); the -EFAULT retry re-does the full locked fetch+compare. futex_proxy_trylock_atomic's curval load at 276 is likewise consumed only inside futex_lock_pi_atomic's validated cmpxchg protocol.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "kernel/futex/waitwake.c",
+      "line": 609,
+      "status": "safe",
+      "reason": "futex_wait_setup() fetches the futex word once with futex_get_value_locked under the hash-bucket lock (609), compares against the caller's val, and returns -EWOULDBLOCK on mismatch (624); the page-fault retry re-executes the locked fetch+compare from scratch. futex_wait_multiple_setup() (441-473) uses the identical once-per-attempt pattern per vector entry.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/ipv4/tcp.c",
+      "line": 2191,
+      "status": "unresolved",
+      "reason": "All zc fields (address, length, copybuf_address, copybuf_len, flags, msg_control/len) come from ONE copy_from_sockptr snapshot in do_tcp_getsockopt (tcp.c:4329), and receive_fallback_to_copy/tcp_copy_straggler_data re-check the copy_address snapshot equality (2001, 2035), so there is no userspace-rewrite window on the zc struct itself. The remaining question is the mmap'd vma state: tcp_zerocopy_receive runs under lock_sock (sockopt_lock_sock at tcp.c:4340), which serializes concurrent TCP_ZEROCOPY_RECEIVE calls on the same socket, but zap_page_range_single (2240) and vm_insert_pages batches (2290, 2301) mutate PTEs of a vma shared with other threads of the same mm; whether another thread racing munmap/mremap/fault on that vma (serialized only by mmap_read_lock) can desync the page-batch rollback accounting (tcp_zerocopy_vm_insert_batch_error's *length/*seq unroll) was not traced to completion.",
+      "conclusion": "Follow up whether a non-socket syscall (munmap/mremap/gup fault) on the TCP zerocopy vma racing tcp_zerocopy_receive under only mmap_read_lock can desync the vm_insert_pages rollback of length/seq/recv_skip_hint, since the zc struct itself is a single snapshot and the socket lock does not serialize other-mm threads."
+    }
+  ],
+  "coverage_gaps": [
+    "Signal-delivery and rt-signal frame consumers of the rseq area beyond kernel/rseq.c (arch/x86/kernel/signal.c only sets the event mask; no other rseq dereference found via tree-wide grep of '->rseq->', but arch-specific frame setup paths were only grep-verified).",
+    "compat variants beyond the audited ones: compat PTRACE_GET/SETREGSET and compat robust-list walk were read, but compat futex_waitv/compat process_vm and the x32 syscall_user_dispatch path were only grep-checked, not line-audited.",
+    "Other per-task user-mapped control areas named in the branch's family but not present as separate surfaces in this audit: kcov per-mode consumers beyond TRACE_PC/TRACE_CMP/move_area (kcov_remote_start/stop were read for mode/size plumbing only), and perf BPF ring control pages are out of this branch (covered by sibling intents).",
+    "The tcp_zerocopy_receive vma-state concurrency question (candidate at net/ipv4/tcp.c:2191) was left unresolved because tracing mm-level PTE races across zap_page_range_single/vm_insert_pages against concurrent munmap/mremap exceeded the time budget."
+  ],
+  "limitations": [
+    "This is a static source review of the read-only s04 snapshot (no top-level Makefile/Kbuild): no compilation, KCSAN/double-fetch detector, or racing-userspace reproducer could be run, so 'single load'/'re-validating' classifications rest on C-source reading, not generated code.",
+    "Nothing in the C source forces two plain loads of the same word to remain distinct machine loads; conversely nothing prevents the compiler from merging a plain load with a READ_ONCE. All conclusions about load separation are source-level arguments; codegen was not verified.",
+    "The negative result is bounded to the enumerated surfaces: kcov.c (mmap, trace_pc/trace_cmp, remote start/stop, move_area), rseq.c (full file), syscall_user_dispatch.c (full file), futex core/requeue/pi/waitwake/syscalls (all user-word fetch sites enumerated by grepping get_user/__get_user/copy_from_user/futex_get_value_locked), ptrace.c regset paths, process_vm_access.c, and tcp_zerocopy_receive plus its helpers; a double load hidden behind an inline helper or a file outside these sets would not have been found.",
+    "For kcov, exploit-relevant reachability was assumed: the mmap'd kcov area is writable by the owning (unprivileged) userspace, but the audited consumers were found to cache the count word before bounds checks, so no report was filed; no attempt was made to prove whether debugfs /sys/kernel/debug/kcov is world-writable on a default config.",
+    "The seed fix location (net/xdp/xsk.c csum_start/csum_offset caching) was treated as demonstration only and never searched for or reported under this branch, per instructions."
+  ]
+}

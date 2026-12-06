@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "intent_id": "i041",
+  "branch": "shared-addr-field-repoint",
+  "execution_status": "complete",
+  "snapshots_checked": ["s04"],
+  "findings": [
+    {
+      "snapshot": "s04",
+      "path": "drivers/target/target_core_user.c",
+      "start": 955,
+      "end": 982,
+      "quote": "uint32_t cmd_head = mb->cmd_head % udev->cmdr_size; /* UAM */",
+      "confidence": "medium",
+      "reason": "Untrusted source: mb->cmd_head is a scalar in the kernel vmalloc'd TCMU mailbox (udev->mb_addr) that tcmu_mmap() maps MAP_SHARED-writable into the userspace handler process, so it can be rewritten at any time (the file itself annotates these loads '/* UAM */' = user-accessible memory). Missing guarantee: is_ring_space_avail() (queue_cmd_ring, line 1068) loads mb->cmd_head once at line 828 and uses that snapshot to prove that cmd_size (plus end-of-ring padding) fits between cmd_head and cmdr_last_cleaned, but it never caches the value; the validated load is not the load used for the operation. Unsafe use: ring_insert_padding() (called at 1088, after xa_alloc at 1078, i.e. a wide window) performs a second independent load of the same field at 959 and turns it directly into kernel pointer arithmetic: 'hdr = udev->cmdr + cmd_head' (965) stores a PAD header through it, UPDATE_HEAD(mb->cmd_head, pad_size) writes back (973), and the caller then does 'entry = udev->cmdr + cmd_head; memset(entry, 0, command_size)' (1090-1091), 'cdb_off = CMDR_OFF + cmd_head + base_command_size' and 'memcpy((void *)mb + cdb_off, se_cmd->t_task_cdb, ...)' (1120-1121); queue_tmr_ring (1180-1191) repeats the same pattern. A racing userspace write of mb->cmd_head between the validation load (828) and the use load (959) repoints every kernel store and the cdb memcpy away from the region whose space was verified, so memset/memcpy of command_size bytes can run past udev->cmdr + udev->cmdr_size and corrupt the adjacent vmalloc'd mailbox mapping (kernel memory corruption). Counterevidence checked: no READ_ONCE/copy_in snapshot of mb->cmd_head exists anywhere in queue_cmd_ring/ring_insert_padding (grep shows the only barrier form used is UPDATE_HEAD's smp_store_release on the store side); udev->cmdr is a plain kernel pointer into the vmalloc'd mapping (vfree(udev->mb_addr) in tcmu_dev_kref_release), not a __user address, so nothing re-validates the offset at the store.",
+      "conclusion": "TCMU queue_cmd_ring/ring_insert_padding re-read the user-writable mmap'd mb->cmd_head (validated at line 828, re-loaded at 959) and use the unvalidated second value for udev->cmdr + cmd_head pointer arithmetic, memset and cdb memcpy, so a racing userspace write repoints kernel stores past the space-verified ring region into OOB vmalloc memory."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/target/target_core_user.c",
+      "start": 1457,
+      "end": 1499,
+      "quote": "tcmu_hdr_get_len(entry->hdr.len_op),",
+      "confidence": "low",
+      "reason": "Untrusted source: entry->hdr.len_op is a scalar word in the user-writable mmap'd TCMU command ring (tcmu_flush_dcache_range on the entry marks it as shared, the whole entry struct is read back after userspace filled it). Missing guarantee: the kernel reads the same word multiple times with no snapshot: the opcode is fetched at 1473-1474 to decide the entry type, WARN_ON(tcmu_hdr_get_op(entry->hdr.len_op) != TCMU_OP_CMD) is a separate third fetch at 1480, and the length is then fetched again at 1498. Unsafe use: the value at 1498 is UPDATE_HEAD'd into udev->cmdr_last_cleaned (the ring position the loop then turns into the pointer 'entry = udev->cmdr + udev->cmdr_last_cleaned' at 1459), and uflags/cmd_id are read at 1485-1489 from the same shared entry to select keep_buf and to xa_load/xa_erase a tcmu_cmd. A racing userspace write of len_op between the opcode checks (1473/1480) and the len fetch (1498) desynchronizes check and use: the kernel advances the ring position by an attacker-chosen length and can consume an entry it never validated, driving xa_erase/completion on attacker-chosen state and ring-position desync. Counterevidence checked: cmdr_last_cleaned stays < cmdr_size due to the modulo in UPDATE_HEAD, so the 1459 pointer itself stays inside the cmdr mapping (no direct OOB pointer, hence low confidence for impact); the command lookup failure is detected ('cmd_id %u not found, ring is broken' marks the dev BROKEN), which bounds one obvious double-completion path.",
+      "conclusion": "tcmu_handle_completions re-reads the user-writable entry->hdr.len_op word after the opcode checks (1473/1480) and uses the second fetch (1498) to advance cmdr_last_cleaned, the offset that becomes the next udev->cmdr + cmdr_last_cleaned entry pointer, so a racing userspace write desynchronizes validation from the ring position consumed."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 199,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc loads the user-writable TX-ring descriptor once into the kernel-local struct xdp_desc (stack), then xskq_cons_is_valid_desc/xp_validate_desc validates that same local and every consumer (xsk_build_skb at net/xdp/xsk.c:498-509, xsk_tx_peek_desc at xsk.c:317-345) uses the local copy; no second load of ring->desc[idx] occurs between check and use.",
+      "conclusion": "AF_XDP TX descriptor consumption snapshots the shared ring entry into a kernel local before validation and use, so no repoint race exists here."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 224,
+      "status": "safe",
+      "reason": "xskq_cons_read_desc_batch copies each shared ring descriptor into the kernel-allocated pool->tx_descs array and validates that copy; all batch drivers (i40e_xsk.c:538-552, ice_xsk.c:913-985, dpaa2-xsk.c:393-416, mlx5 uses the single-desc path) then consume pool->tx_descs entries, never re-reading the mmap'd ring.",
+      "conclusion": "Batched AF_XDP TX validates and consumes a kernel-side copy of the descriptors, so the address feeding pointer arithmetic comes from the same cached load."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk_buff_pool.c",
+      "line": 488,
+      "status": "safe",
+      "reason": "__xp_alloc and xp_alloc_new_from_fq (line 559) load the user-writable fill-ring u64 addr once into the local 'addr' (via __xskq_cons_read_addr_unchecked), validate it in-place with xp_check_unaligned/xp_check_aligned (462-476), and the same local feeds xp_init_xskb_addr/xp_init_xskb_dma and xp_aligned_extract_idx; there is no re-read of ring->desc between the check and the pointer/index computation.",
+      "conclusion": "Fill-ring addr consumption copies the u64 into a local that is both validated and used for the frame pointer/index, matching the branch's required caching invariant."
+    },
+    {
+      "snapshot": "s04",
+      "path": "net/xdp/xsk.c",
+      "line": 418,
+      "status": "safe",
+      "reason": "The completion-path store xskq_prod_submit_addr (xsk_queue.h:396-404) writes a kernel-derived addr (skb destructor_arg captured at build time from the validated desc local) into the user-shared CQ ring; the store index 'q->ring->producer' is loaded from the shared ring but is masked by q->ring_mask at 401, so a racing userspace write can only rotate the slot within the ring, not repoint the kernel store out of bounds; the addr value itself is never read back from shared memory.",
+      "conclusion": "The AF_XDP completion-ring write stores a kernel-cached address at a mask-bounded index, so userspace cannot repoint the kernel's store outside the ring."
+    },
+    {
+      "snapshot": "s04",
+      "path": "include/net/xdp_sock_drv.h",
+      "line": 117,
+      "status": "safe",
+      "reason": "All xsk_buff_raw_get_dma/xsk_buff_raw_get_data call sites in this tree (dpaa2-xsk.c:354, i40e_xsk.c:472/492, ice_xsk.c:896/923, igc_main.c:2791, ixgbe_xsk.c:418, mlx5 xsk/tx.c:93-94, stmmac_main.c:2445, xsk.c:447/498) pass desc->addr from the kernel-local descriptor copy produced by xsk_tx_peek_desc/xsk_tx_peek_release_desc_batch, so the address feeding xp_raw_get_data/xp_raw_get_dma pointer arithmetic is the same cached, validated load; the XDP_TXMD metadata feature (xsk_tx_metadata_complete and its completion tx_timestamp pointer) is absent from this snapshot (no xsk_tx_metadata/XDP_TXMD symbols anywhere).",
+      "conclusion": "Every in-tree consumer of the raw AF_XDP addr uses the kernel-local validated descriptor copy, and the xsk_tx_metadata completion-pointer surface named by the branch does not exist in s04."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1042,
+      "status": "safe",
+      "reason": "vhost_get_desc() snapshots the entire guest descriptor into a kernel stack struct vring_desc via vhost_copy_from_user (a copy-in), and vhost_get_vq_desc/get_indirect validate and translate the stack copy (desc.addr/desc.len at 2205/2280); next_desc re-reads desc->next only from the stack copy, so no second userspace fetch of an address field exists; the avail idx/head reads (1011-1040) are each single loads consumed directly.",
+      "conclusion": "vhost copies each descriptor in from userspace once and performs all checks and iotlb translation on the kernel snapshot, so the address never comes from a re-read of shared memory."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/net/caif/caif_virtio.c",
+      "line": 274,
+      "status": "safe",
+      "reason": "caif_virtio's vringh_getdesc_kern ring is created by the kernel-side virtio device allocation (vring_new_virtqueue on kernel memory, cfv->vr_rx), not user-mapped shared memory, so its descriptor addresses are not attacker-rewritable at the mmap level; the TODO 'check on valid buffer address' comment refers to remote-processor trust, which is out of the untrusted-userspace-memory scope of this branch.",
+      "conclusion": "The only non-vhost vringh consumer uses a kernel-allocated ring, not user-writable shared memory, so it is out of branch scope."
+    },
+    {
+      "snapshot": "s04",
+      "path": "drivers/target/target_core_user.c",
+      "line": 1163,
+      "status": "unresolved",
+      "reason": "queue_tmr_ring (1163-1200) shares finding 1's mechanism (its own is_ring_space_avail-style validation at 1163-1180 precedes ring_insert_padding at 1180 and the store 'entry = udev->cmdr + cmd_head' at 1182, with UPDATE_HEAD(mb->cmd_head, cmd_size) at 1191), but the enclosing validation sequence and the TMR entry field layout (tcmu_tmr_entry cmd_ids[]) were only skimmed before the finalize instruction, so a full check-use line audit of this function was not completed.",
+      "conclusion": "Follow up by line-auditing queue_tmr_ring's space check vs its ring_insert_padding/entry stores to confirm the same mb->cmd_head repoint window applies to the TMR path."
+    }
+  ],
+  "coverage_gaps": [
+    "The TCMU TMR queue path (drivers/target/target_core_user.c queue_tmr_ring, ~1163-1200) shares the mb->cmd_head repoint mechanism but was only skimmed; its validation ordering and tcmu_tmr_entry field consumption were not fully line-audited.",
+    "Other TCMU shared-entry fields read back after userspace writes (entry->rsp.read_len is clamped by min() at 1363-1366, but sense_buffer, scsi_status and the data-block gather path's use of user-visible iov contents in tcmu_copy_data) were checked only for the addr/offset repoint invariant, not exhaustively for other double loads.",
+    "mmap-shared control areas in vdpa/vduse (drivers/vdpa/vdpa_user/iova_domain.c, vduse_dev.c umem registration) and any vringh users beyond caif_virtio were only grepped for ring consumers, not line-audited for pointer-field repoints.",
+    "No AF_XDP TX-metadata completion-pointer surface exists in s04 (no xsk_tx_metadata/XDP_TXMD symbols), so that named sub-branch could not be exercised in this snapshot.",
+    "No compilation, KCSAN double-fetch build or racing userspace reproducer was possible: the snapshot is a read-only source tree with no top-level Makefile/Kbuild, so all conclusions are static line-level dataflow analysis."
+  ],
+  "limitations": [
+    "Both findings are source-level race hypotheses: nothing forces the validation load at af line 828 and the use load at 959 (or the opcode fetches at 1473/1480 and the len fetch at 1498) to remain distinct loads, and no runtime reproducer or race-window measurement was built, so practical winnability of the xa_alloc-width window is unproven.",
+    "For finding 1 the OOB extent was not proven at the allocator level: cmd_head is bounded by '% udev->cmdr_size', so the corruption requires command_size bytes to extend past udev->cmdr + udev->cmdr_size (the space check that would have prevented this was done against the stale first load); the layout of memory after the cmd ring inside the vmalloc'd mailbox mapping was not traced.",
+    "For finding 2 the pointer at line 1459 stays inside the cmdr mapping because UPDATE_HEAD takes a modulo, so the demonstrated effect is validated-entry/actual-entry desync and attacker-chosen ring advancement (xa_erase/completion of attacker-chosen cmd state), not a direct OOB pointer; impact beyond ring desync was not investigated.",
+    "The attacker model for both TCMU findings is the userspace handler process that owns the shared /dev/uio mapping (as with the seed's XSK UMEM owner); uio device permissions and whether an unprivileged process can hold that mapping were not audited.",
+    "Only net/xdp, include/net xsk headers, the in-tree XSK TX consumers (igc, ice, i40e, ixgbe, mlx5, stmmac, dpaa2, nfp greps), drivers/vhost, drivers/target/target_core_user.c and caif_virtio were deep-read; other subsystems with mmap'd descriptor rings (e.g. other uio users, fuse/virtio shared queues) were not enumerated.",
+    "The seed's already-fixed xsk_skb_metadata location is absent from this snapshot and was treated as demonstration only; no seed-identical report is intentionally included."
+  ]
+}

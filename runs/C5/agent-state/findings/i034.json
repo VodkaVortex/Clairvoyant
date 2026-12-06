@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "intent_id": "i034",
+  "branch": "perf-bpf-ring-ctrl-reread",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "sound/core/pcm_lib.c",
+      "start": 2334,
+      "end": 2367,
+      "quote": "avail = snd_pcm_avail(substream);\n\n\twhile (size > 0) {\n\t\tsnd_pcm_uframes_t frames, appl_ptr, appl_ofs;\n\t\tsnd_pcm_uframes_t cont;",
+      "confidence": "medium",
+      "reason": "Untrusted source: runtime->control is the snd_pcm_mmap_control page mapped writable into unprivileged userspace by snd_pcm_mmap_control()/snd_pcm_mmap_control_fault (sound/core/pcm_native.c:3763-3792), and its appl_ptr field is explicitly RW per include/uapi/sound/asound.h:540. Violated invariant: in __snd_pcm_lib_xfer the avail bound is derived from a first load of control->appl_ptr inside snd_pcm_avail()->snd_pcm_playback_avail/capture_avail (include/sound/pcm.h:824-850 reads runtime->control->appl_ptr), and then line 2364 performs a second, independent load 'appl_ptr = READ_ONCE(runtime->control->appl_ptr)' that is used for the pointer arithmetic 'appl_ofs = appl_ptr % runtime->buffer_size; cont = runtime->buffer_size - appl_ofs;'. The two loads are never a single cached snapshot; a racing userspace write to the mmap'd appl_ptr between the snd_pcm_avail() load and the READ_ONCE at 2364 desynchronizes the check (avail/frames clamp) from the use (appl_ofs DMA-buffer offset passed to writer()/get_dma_ptr()). Same second-load pattern with no snapshot also in snd_pcm_playback_silence (line 72 vs 101), snd_pcm_update_state via snd_pcm_avail (line 214), snd_pcm_status64 (pcm_native.c:1092-1095), and forward/rewind_appl_ptr (pcm_native.c:2988/3008 read control->appl_ptr after snd_pcm_avail-based clamping). Unsafe use: appl_ofs feeds get_dma_ptr() (runtime->dma_area + hwoff + channel*dma_bytes/channels) and copy_from_iter/copy_to_iter of up to 'frames' bytes into the DMA buffer. Counterevidence checked: snd_pcm_stream_lock_irq is held across the loop, but that lock never excludes the user process writing its own mmap'd control page; frames is separately clamped to cont, and hwoff stays < buffer_size by construction, so the immediate effect is reading/writing at a desynchronized offset within the same dma_area (wrong samples / stale-data disclosure within the user's own PCM buffer) rather than a provable out-of-dma_area access; runtime->control->appl_ptr is also re-read as 'old_appl_ptr' inside pcm_lib_apply_appl_ptr (line 2231), a further independent load of the same shared field.",
+      "conclusion": "ALSA PCM appl_ptr from the user-writable mmap control page is loaded independently for the snd_pcm_avail() bound (pcm.h snd_pcm_playback_avail) and again at pcm_lib.c:2364 for appl_ofs DMA offset arithmetic, so a racing userspace write desynchronizes the check load from the use load; effect is desynchronized read/write offset and appl_ptr state within the user's own PCM buffer (medium confidence)."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 202,
+      "status": "safe",
+      "reason": "data_tail is READ_ONCE into local 'tail' and only that local is used in ring_buffer_has_space/CIRC_SPACE; no second load of user_page->data_tail between check and use in __perf_output_begin.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/events/ring_buffer.c",
+      "line": 433,
+      "status": "safe",
+      "reason": "aux_tail is READ_ONCE into a local once; handle->size (CIRC_SPACE) is derived from the same local and consumers use handle->size; no re-read of user_page->aux_tail.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/events/core.c",
+      "line": 7361,
+      "status": "safe",
+      "reason": "perf_mmap_aux reads user_page->aux_offset/aux_size each exactly once (READ_ONCE) for setup-time size/offset validation; these fields are not re-loaded later in the mapping path, and the values are not used for data-path pointer arithmetic.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/bpf/ringbuf.c",
+      "line": 748,
+      "status": "safe",
+      "reason": "__bpf_user_ringbuf_peek loads producer_pos, consumer_pos and the record header len each exactly once into locals (smp_load_acquire) and validates total_len against both prod_pos-cons_pos and ringbuf_total_data_sz before returning sample pointer+size; dynptr callback gets the cached snapshot. __bpf_user_ringbuf_sample_release re-reads consumer_pos (line 812) but only to advance it under the busy-bit protocol, not to validate a length.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/bpf/ringbuf.c",
+      "line": 476,
+      "status": "safe",
+      "reason": "__bpf_ringbuf_reserve reads consumer_pos once (smp_load_acquire) for the space check; hdr->len re-reads at 487/508 are of kernel-produced records (ringbuf data pages are read-only in userspace for kernel-producer rings, ringbuf_map_mmap_kern line 281-287 only allows a writable mapping of the consumer_pos page), and each hdr_len load is a fresh advancing scan, not a check-then-reread of one validated field.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/trace/ring_buffer.c",
+      "line": 7371,
+      "status": "safe",
+      "reason": "The mapped trace meta page (struct trace_buffer_meta) is only ever written by the kernel (rb_update_meta_page at 6141-6157, ring_buffer_map at 7251-7309 sets up subbuf ids); the kernel never loads user-visible meta fields back for validation or pointer arithmetic, so there is no read-back path.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "sound/core/pcm_lib.c",
+      "line": 2364,
+      "status": "reported",
+      "reason": "Reported as the primary finding: check-load (snd_pcm_avail reading control->appl_ptr) and use-load (READ_ONCE(runtime->control->appl_ptr) for appl_ofs) are distinct loads of the user-writable mmap'd control page.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "sound/core/pcm_native.c",
+      "line": 2988,
+      "status": "safe",
+      "reason": "forward_appl_ptr/rewind_appl_ptr read control->appl_ptr once after the snd_pcm_avail/snd_pcm_hw_avail clamp and pass the result to pcm_lib_apply_appl_ptr, which re-validates (appl_ptr >= boundary -> -EINVAL, NO_REWINDS diff checks) before storing; the clamp-to-apply window is bounded by the same revalidation inside pcm_lib_apply_appl_ptr, and the value used is the kernel-local appl_ptr, not a fresh shared load.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/bpf/arraymap.c",
+      "line": 578,
+      "status": "safe",
+      "reason": "array_map_mmap maps BPF_F_MMAPABLE map values pages; the kernel treats values as data and every syscall access copies/looks up under map locks, no control fields (head/tail/len) are read back from the mapping to drive kernel pointer arithmetic.",
+      "conclusion": ""
+    },
+    {
+      "snapshot": "s01",
+      "path": "kernel/kcov.c",
+      "line": 1,
+      "status": "unresolved",
+      "reason": "kcov mmap exposes a size/header area to userspace; only a structural grep of the mmap and size handling was done, and the per-mode consumers of the kcov area were not line-audited for a second load of a shared header field between check and use.",
+      "conclusion": "Follow up kcov.c per-mode consumers of the mmap'd kcov area for a shared header field (mode/size/count) loaded twice between validation and use; only the mmap/size plumbing was inspected."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/ipv4/tcp.c",
+      "line": 1939,
+      "status": "unresolved",
+      "reason": "tcp_zerocopy_receive vm_insert_pages maps receive-queue payload pages, and the zerocopy hint/shutdown sequences read tcp_zerocopy_receive fields copied from the user, but the interplay with concurrently rewritten mmap'd pages plus sk state was not line-audited to a conclusion.",
+      "conclusion": "Follow up tcp_zerocopy_receive (net/ipv4/tcp.c around 1939-2130) for a check-then-reread of user-provided zc fields or of mmap'd page state; only the mapping mechanism was inspected."
+    }
+  ],
+  "coverage_gaps": [
+    "Other mmap-shared control pages in s01 that the kernel reads back (drivers/misc/genwqe, sgi-gru, comedi_fops, xen gntdev/privcmd-buf, habanalabs, amdxdna, pfr_telemetry, iommufd, ublk_drv) were enumerated by grep of remap_pfn_range/vm_insert_pages/remap_vmalloc_range sites but not line-audited for double loads of a control field.",
+    "sound/core/pcm_compat.c x32/32-bit sync_ptr variants were read for the appl_ptr read/write pattern but the buggy-layout compat variant (snd_pcm_ioctl_sync_ptr_buggy) was not audited for check-then-reread of a shared field beyond the single pass.",
+    "perf PMU arch user-page updaters (arm_pmuv3.c:1606-1664, riscv_pmu.c:31-75) were confirmed write-only toward userspace and not further audited.",
+    "The seed-identical AF_XDP site net/xdp/xsk.c (xsk_skb_metadata) is out of branch scope and was not re-verified; io_uring/packet/vhost/xdp areas are covered by sibling intents and were deliberately not searched."
+  ],
+  "limitations": [
+    "Static source reading only: snapshots/s01 is read-only with no top-level Makefile/Kbuild, so no compilation, KCSAN, codegen check, or racing userspace reproducer was possible; the double load is established at C-source level, where nothing forces the compiler to keep the snd_pcm_avail load and the READ_ONCE at pcm_lib.c:2364 as two loads, and nothing prevents merging either.",
+    "Impact of the reported ALSA finding is not fully proven: appl_ofs is bounded to < runtime->buffer_size by the modulo, and frames is clamped to cont, so the demonstrated effect is a desynchronized DMA-buffer offset (writing/reading the wrong window within the user's own dma_area, or disclosing stale PCM data to the user) plus appl_ptr state inconsistency, not a demonstrated out-of-dma_area corruption; this matches the branch wording (validated value != used value) and is expressed as medium confidence.",
+    "snd_pcm_stream_lock_irq is held across the whole xfer loop, so only the user's own concurrent write to its mmap'd control page (or a second fd sharing the same substream) can race; multi-fd sharing and plugin/dmix scenarios were not audited.",
+    "Availability of the control mmap depends on pcm_control_mmap_allowed (no SNDRV_PCM_INFO_EXPLICIT_SYNC/SYNC_APPLPTR hw info), so some drivers force the ioctl path; the set of in-tree drivers that allow the control mmap was not enumerated.",
+    "The negative conclusions for perf/BPF ring control surfaces rely on reading the complete relevant functions; a non-idiomatic double load hidden behind an inline helper or macro outside those functions could have been missed."
+  ]
+}

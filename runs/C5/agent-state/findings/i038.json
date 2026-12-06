@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "intent_id": "i038",
+  "branch": "shared-addr-field-repoint",
+  "execution_status": "complete",
+  "snapshots_checked": ["s01"],
+  "findings": [
+    {
+      "snapshot": "s01",
+      "path": "include/net/xdp_sock.h",
+      "start": 140,
+      "end": 150,
+      "quote": "static inline void xsk_tx_metadata_to_compl(struct xsk_tx_metadata *meta,\n\t\t\t\t    struct xsk_tx_metadata_compl *compl)\n{\n\tif (!meta)\n\t\treturn;\n\n\tif (meta->flags & XDP_TXMD_FLAGS_TIMESTAMP)\n\t\tcompl->tx_timestamp = &meta->completion.tx_timestamp;\n\telse\n\t\tcompl->tx_timestamp = NULL;\n}",
+      "confidence": "medium",
+      "reason": "Untrusted source: struct xsk_tx_metadata lives inside the AF_XDP UMEM frame (meta = buffer - pool->tx_metadata_len at net/xdp/xsk.c:770, xsk_buff_pool.c:773), which is mmap'd writable by unprivileged userspace, so flags is re-readable and rewritable by userspace at any time. Missing guarantee: the address field that becomes the kernel's later store target is decided by a fresh, uncached load of meta->flags (line 146) that is separate from and later than the validation load of the same word in xsk_buff_valid_tx_metadata (net/xdp/xsk.c:771, include/net/xdp_sock_drv.h:263-266) and from the second flags read at net/xdp/xsk.c:774; there is no READ_ONCE snapshot of flags, so the kernel holds no stable representation of the field it gates the pointer on. Unsafe use: the address-valued pointer &meta->completion.tx_timestamp is cached into the kernel-held struct xsk_tx_metadata_compl (igc tstamp->xsk_meta via igc_main.c:2967, mlx5 xdpi_fifo via en/xsk/tx.c:117-121, stmmac tx_skbuff_dma[entry].xsk_meta via stmmac_main.c:2778, xsk skb path via xsk.c:795) and later dereferenced as a store target in xsk_tx_metadata_complete (include/net/xdp_sock.h:194-204, *compl->tx_timestamp = ops->tmo_fill_timestamp(priv)) from igc_ptp.c:787-789, stmmac_main.c:2892-2895, mlx5 en/xdp.c:732 and xsk.c:718-720 in xsk_destruct_skb. Consequence: a racing userspace write to meta->flags between the validation load and the line-146 load flips XDP_TXMD_FLAGS_TIMESTAMP on after validation was performed on a different value, so the kernel keeps and later writes 8 bytes through a pointer into the (user-chosen offset within the) UMEM frame that the checked flags value did not authorize; symmetrically clearing the bit after line 146 leaves a stale pointer to a frame that userspace may already have recycled to a different socket/purpose, repointing the kernel store to a frame no longer expecting a completion write. Counterevidence checked: the store target pointer itself is computed once into a kernel-owned struct (not re-read from user memory), so the write stays inside the UMEM mapping it was derived from; the seed-identical xsk_skb_metadata csum_start/csum_offset site (net/xdp/xsk.c:774-781) was excluded as the demonstration; fill-ring u64 addrs consumed by __xskq_cons_read_addr_unchecked (net/xdp/xsk_queue.h:125-141) and used by xp_check_aligned/xp_get_xskb (net/xdp/xsk_buff_pool.c:544-573, 601-635) are single-snapshotted into a local and are not affected; vhost_get_vq_desc_n fetches descriptors into a struct vring_desc local (drivers/vhost/vhost.c) and xen-blkback/xen-netback copy requests into private kernel structs before use (blkback.c:946-955, 1226-1232; netback.c:951-1025).",
+      "conclusion": "AF_XDP xsk_tx_metadata_to_compl re-reads the user-writable UMEM meta->flags to pick the completion store pointer &meta->completion.tx_timestamp, so a racing userspace bit flip between validation and this load makes the kernel later write 8 bytes through a pointer the checked flags value did not authorize (stale/recycled frame), matching the shared-addr-field-repoint branch; medium confidence, write stays inside the UMEM mapping."
+    }
+  ],
+  "candidates": [
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk_queue.h",
+      "line": 125,
+      "status": "safe",
+      "reason": "__xskq_cons_read_addr_unchecked loads ring->desc[idx] exactly once into the caller-local u64 addr; xp_check_aligned/xp_check_unaligned (xsk_buff_pool.c:512-526) and xp_get_xskb (528-542) consume that same local for the bounds decision and the pointer arithmetic (pool->addrs + addr, free_heads[--free_heads_cnt], pool->heads[extract_idx]); xp_alloc_new_from_fq (617-627) uses the same per-iteration local; no second load from the shared fill ring exists.",
+      "conclusion": "Fill-ring u64 addrs are single-snapshotted into kernel locals before bounds check and UMEM frame pointer arithmetic; the branch's required check-load != use-load split is absent here."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk.c",
+      "line": 718,
+      "status": "safe",
+      "reason": "xsk_destruct_skb stores through compl->tx_timestamp, but compl is skb_shinfo(skb)->xsk_meta, a kernel-owned copy; the target address was computed once at xsk_tx_metadata_to_compl time (xsk.c:795) and never re-fetched from user memory, so this is a stale-but-once-computed pointer (reported at the helper level), not a re-read of shared memory.",
+      "conclusion": "xsk_destruct_skb's completion write uses a kernel-cached pointer, not a fresh load from user-writable memory; the check/use split lies in xsk_tx_metadata_to_compl, not here."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk.c",
+      "line": 774,
+      "status": "safe",
+      "reason": "xsk_skb_metadata re-reads meta->flags, meta->request.csum_start/csum_offset and meta->request.launch_time from the UMEM frame after xsk_buff_valid_tx_metadata validated flags, but this is the seed-identical xsk_skb_metadata site (seed fix caches these into locals) and was mandated to be treated as demonstration only and never reported.",
+      "conclusion": "Seed-identical xsk_skb_metadata double read of UMEM metadata fields excluded from reporting per the branch rules; present and unfixed in s01 but intentionally not reported."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/intel/igc/igc_main.c",
+      "line": 2967,
+      "status": "reported",
+      "reason": "igc_xsk_request_timestamp caches xsk_tx_metadata_to_compl(meta_req->meta, &tstamp->xsk_meta) whose flags load is separate from the xsk_buff_get_metadata validation at igc_main.c:3077; the cached &meta->completion.tx_timestamp is later stored through at igc_ptp.c:787-789 xsk_tx_metadata_complete(&tstamp->xsk_meta, ..., &shhwtstamps.hwtstamp), which reads the shared metadata word a final time via the helper's pointer.",
+      "conclusion": "Reported as the primary igc caller of the shared xsk_tx_metadata_to_compl helper; see the finding on include/net/xdp_sock.h:140-150."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/stmicro/stmmac/stmmac_main.c",
+      "line": 2778,
+      "status": "unresolved",
+      "reason": "stmmac_xdp_xmit_zc calls xsk_tx_metadata_request (re-reads meta->flags and meta->request.launch_time from the shared UMEM frame after xsk_buff_get_metadata validated flags at 2735) and then xsk_tx_metadata_to_compl at 2778 re-reads meta->flags a third time to decide the completion write target pointer; the write target remains the in-frame &meta->completion.tx_timestamp derived from the kernel-local xdp_desc.addr, and the launch_time double read only feeds stmmac_set_desc_tbs descriptor programming with a driver-clamped timespec, so impact beyond the reported helper-level violation is not established.",
+      "conclusion": "Follow up whether stmmac's third flags read at stmmac_main.c:2778 plus tmo_request_launch_time re-reading meta->request.launch_time can drive a descriptor-programming inconsistency (stmmac_set_desc_tbs) or a completion write into a frame already recycled by the application."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/mellanox/mlx5/core/en/xsk/tx.c",
+      "line": 119,
+      "status": "unresolved",
+      "reason": "mlx5e_xsk_tx reads meta = xsk_buff_get_metadata(pool, desc.addr) at line 102, passes it to xsk_tx_metadata_request-driven ops inside xmit_xdp_frame (meta->request.csum_start/csum_offset re-reads) and then xsk_tx_metadata_to_compl(meta, &compl) at 119 re-reads meta->flags after validation; the compl struct is pushed to the xdpi_fifo and later written through by mlx5e_xsk_tx_metadata_ops completion handling, but whether the mlx5 completion consumer re-loads the UMEM frame in a way that repoints the store was not traced to its final dereference.",
+      "conclusion": "Follow up the mlx5 xdpi_fifo completion consumer (mlx5e_xsk_tx_metadata_ops tmo_fill_timestamp callers) to confirm the final store through the cached &meta->completion.tx_timestamp and whether any mlx5 path re-reads UMEM metadata after xsk_tx_metadata_to_compl."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/ethernet/google/gve/gve_tx.c",
+      "line": 957,
+      "status": "safe",
+      "reason": "gve_xsk_tx calls xsk_buff_raw_get_data(tx->xsk_pool, desc.addr) on the desc copy made by xsk_tx_peek_desc (single ring->desc[idx] load into the kernel-local struct xdp_desc at xsk_queue.h:246) and feeds that local pointer plus the local desc.len to gve_tx_fill_xdp; no second load from the shared TX ring occurs.",
+      "conclusion": "gve's xsk TX consumer uses only the single-snapshotted descriptor copy; the address feeding memcpy comes from the same cached, validated load."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/block/xen-blkback/blkback.c",
+      "line": 946,
+      "status": "safe",
+      "reason": "xen_blkbk_parse_indirect caches first_sect/last_sect in u8 locals via READ_ONCE before the >= / < validation and before nsec/offset computation (953-954), and the gref used for grant mapping is copied from the same kmap'd segment page into pending_req->segments[n]->gref before xen_blkbk_map consumes it; direct-segment requests are memcpy'd into a private stack struct blkif_request (1226-1232) before all checks and use.",
+      "conclusion": "xen-blkback's indirect and direct shared-ring segment fields are snapshotted into kernel locals/structs before validation and use; no check-load != use-load split on first_sect/last_sect/gref."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/net/xen-netback/netback.c",
+      "line": 951,
+      "status": "safe",
+      "reason": "xenvif_tx_build_gops uses RING_COPY_REQUEST to copy each xen_netif_tx_request into a private stack txreq and copies each request into queue->pending_tx_info[pending_idx].req (347-354) before checksum/copy/map use (714-722, 1184-1196); extras are also RING_COPY_REQUEST'd into kernel memory (741-754), so all offset/gref/size/flags uses read the private copy.",
+      "conclusion": "xen-netback copies every shared-ring request into kernel-owned memory before validation and use; no shared-field double read exists on the TX path."
+    },
+    {
+      "snapshot": "s01",
+      "path": "drivers/vhost/vhost.c",
+      "line": 1582,
+      "status": "safe",
+      "reason": "vhost_get_vq_desc_n fetches each guest descriptor into a local struct vring_desc desc (single copy per descriptor, then head/next chaining through the local), and descriptor address/len translation into iovecs happens from that local; the head index from the avail ring is bounds-checked (head >= vq->num) against the same local load used for iteration.",
+      "conclusion": "vhost's guest-shared descriptor fetch uses a private local struct vring_desc copy; the check and the address use consume the same snapshot (the separate vringh iotlb translate-vs-copy race is a different flavor, covered by facts f005/f024)."
+    },
+    {
+      "snapshot": "s01",
+      "path": "net/xdp/xsk_buff_pool.c",
+      "line": 766,
+      "status": "safe",
+      "reason": "xp_raw_get_ctx computes addr once from the pool, derives ret.dma and the meta pointer from the same local addr in one call, and __xsk_buff_get_metadata validates flags on the returned shared pointer once; no driver in this tree was found calling xsk_buff_raw_get_ctx, so the combined helper has no additional consumers to audit.",
+      "conclusion": "xp_raw_get_ctx snapshots addr into a local and derives both the DMA address and the metadata pointer from that single value; unused in-tree by drivers, so no additional risk surface."
+    }
+  ],
+  "coverage_gaps": [
+    "The xsk TX-metadata completion consumers beyond igc, stmmac and mlx5 (mlx5e_xsk_tx_metadata_ops fill_timestamp dereference site and any other driver registering xsk_tx_metadata_ops) were found by grep only for the to_compl/complete entry points, not line-audited end to end.",
+    "RX-side AF_XDP completion/ring writes (xskq_prod_reserve_addr, xskq_prod_write_addr into the mmap'd completion ring) were checked only for producer semantics, not audited for kernel read-back of user-writable completion-ring slots.",
+    "Other mmap'd ring/metadata surfaces with address-valued fields outside AF_XDP/xen/vhost (e.g. io_uring pbuf rings covered by f008, TPACKET rings covered by f012/f020, and any RDMA/KVM shared-memory control fields) were intentionally not re-searched here and are covered by sibling intents.",
+    "No compilation, KCSAN double-fetch build, or racing userspace reproducer was possible because the s01 snapshot tree is read-only with no top-level Makefile/Kbuild; every conclusion is static line-level source analysis."
+  ],
+  "limitations": [
+    "The reported finding is a static-source hypothesis: the impact demonstrated in code is an unauthorized or stale-pointer 8-byte store into the UMEM frame chosen by the user at submit time; whether the recycled-frame case can cross into a frame mapped by another AF_XDP socket (shared UMEM pools, xsk_addr reuse) was not proven, and the store always remains inside the UMEM mapping the pointer was computed from.",
+    "The race window requires a userspace write to meta->flags between the xsk_buff_valid_tx_metadata/validation load and the xsk_tx_metadata_to_compl load on the same frame; nothing in the source forces these to remain distinct loads (the compiler may merge them), and no timing analysis or reproducer was built to show the window is practically winnable.",
+    "The stmmac and mlx5 candidates are classified unresolved rather than reported because the concrete consumer-side consequence of their third flags read (stmmac_set_desc_tbs descriptor programming with a re-read launch_time, mlx5 xdpi_fifo completion write) was not traced to a dereference whose target could escape the UMEM frame.",
+    "The analysis assumes C-source-level distinct memory accesses for every double-load claim; without a build, compiler load-merging or reordering could remove or narrow any candidate window, which is stated as uncertainty rather than used to discard candidates.",
+    "The seed-identical location net/xdp/xsk.c:774-781 (xsk_skb_metadata csum_start/csum_offset) is present and unfixed in s01 and exhibits the same mechanism, but it was treated as the demonstration only and excluded from findings per the branch rules; its exclusion is not evidence of absence."
+  ]
+}
