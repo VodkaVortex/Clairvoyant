@@ -1087,7 +1087,7 @@ def main() -> int:
             }
         })
     claude_command = [
-        str(claude), "--bare", "--print", "--input-format", "text",
+        str(claude), "--print", "--input-format", "text",
         "--output-format", "stream-json", "--include-partial-messages", "--verbose",
         "--permission-mode", "bypassPermissions", "--tools", tools,
         "--disallowedTools",
@@ -1179,7 +1179,7 @@ def main() -> int:
                 "full audit."
             )
             finalize_command = [
-                str(claude), "--bare", "--print", "--input-format", "text",
+                str(claude), "--print", "--input-format", "text",
                 "--output-format", "stream-json", "--include-partial-messages", "--verbose",
                 "--permission-mode", "bypassPermissions", "--tools",
                 "Read,Grep,Glob,Write,Bash,mcp__clairvoyant__done",
